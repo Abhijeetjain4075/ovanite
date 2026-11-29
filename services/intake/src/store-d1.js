@@ -183,16 +183,31 @@ export function createD1Store(db) {
       return Number(row?.count ?? 0);
     },
 
-    async list(limit) {
+    async list(limit, offset = 0) {
       const result = await db
         .prepare(
           `SELECT id, kind, name, email, message, note, project, stack,
                   repository, status, created_at, source_origin
-           FROM intake ORDER BY created_at DESC LIMIT ?`,
+           FROM intake ORDER BY created_at DESC LIMIT ? OFFSET ?`,
         )
-        .bind(limit)
+        .bind(limit, Math.max(0, Number(offset) || 0))
         .all();
       return result.results ?? [];
+    },
+
+    /** Total stored submissions. Used by the operator status view. */
+    async count() {
+      const row = await db
+        .prepare("SELECT COUNT(*) AS total FROM intake")
+        .first();
+      return Number(row?.total ?? 0);
+    },
+
+    async countFiles() {
+      const row = await db
+        .prepare("SELECT COUNT(*) AS total FROM intake_file")
+        .first();
+      return Number(row?.total ?? 0);
     },
 
     async ping() {

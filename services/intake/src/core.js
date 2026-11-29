@@ -282,6 +282,51 @@ async function prepareAttachments(files) {
 }
 
 /**
+ * Copies one stored submission to the off-host mirror.
+ *
+ * Fire-and-forget when the runtime offers `waitUntil` (the visitor must not wait
+ * for a second database round trip), awaited otherwise. Every failure is logged
+ * and swallowed: the submission is already durable, and the sync command can
+ * replay it.
+ */
+async function mirrorSubmission(deps, payload) {
+  if (!deps.mirror) return;
+
+  const run = async () => {
+    try {
+      const result = await deps.mirror.store(payload);
+      if (Array.isArray(result?.skipped) && result.skipped.length > 0) {
+        console.error(
+          JSON.stringify({
+            level: "warn",
+            event: "intake_mirror_quota_reached",
+            requestId: deps.requestId ?? null,
+            skipped: result.skipped.length,
+            mirroredBytes: result.bytes,
+          }),
+        );
+      }
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: "warn",
+          event: "intake_mirror_failed",
+          requestId: deps.requestId ?? null,
+          status: typeof error?.status === "number" ? error.status : null,
+          message: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+    }
+  };
+
+  if (typeof deps.waitUntil === "function") {
+    deps.waitUntil(run());
+  } else {
+    await run();
+  }
+}
+
+/**
  * POST /api/intake
  */
 export async function handleSubmission(request, deps) {
@@ -352,6 +397,8 @@ export async function handleSubmission(request, deps) {
   const id = crypto.randomUUID();
   const stored = [];
   const fileRows = [];
+  const mirrorObjects = [];
+  let record;
 
   try {
     for (const file of prepared) {
@@ -362,6 +409,11 @@ export async function handleSubmission(request, deps) {
         submissionId: id,
       });
       stored.push(objectKey);
+      mirrorObjects.push({
+        key: objectKey,
+        bytes: file.bytes,
+        contentType: file.contentType,
+      });
       fileRows.push({
         id: crypto.randomUUID(),
         submissionId: id,
@@ -374,7 +426,7 @@ export async function handleSubmission(request, deps) {
       });
     }
 
-    const record = {
+    record = {
       id,
       kind,
       ...values,
@@ -422,6 +474,16 @@ export async function handleSubmission(request, deps) {
     );
     return json(500, { ok: false, error: "unavailable" });
   }
+
+  // The off-host copy is written after the submission is durable, so a mirror
+  // that is paused (the free plan does that), slow or full can never turn a
+  // stored submission into an error the visitor sees. A miss is logged and
+  // `--sync` replays it; every mirror write is an upsert, so replay is safe.
+  await mirrorSubmission(deps, {
+    record,
+    files: fileRows,
+    objects: mirrorObjects,
+  });
 
   // The response stays deliberately thin: a reference, plus the attachment
   // names when there are any. Nothing else from the request is echoed.
@@ -541,8 +603,67 @@ export async function handleList(request, deps) {
     200,
     Math.max(1, Number(new URL(request.url).searchParams.get("limit") ?? 50) || 50),
   );
-  const rows = await store.list(limit);
-  return json(200, { ok: true, count: rows.length, rows });
+  // `offset` lets the sync tool walk every stored record in pages without
+  // loading an unbounded list at once.
+  const offset = Math.min(
+    100_000,
+    Math.max(0, Number(new URL(request.url).searchParams.get("offset") ?? 0) || 0),
+  );
+  const rows = await store.list(limit, offset);
+  return json(200, { ok: true, count: rows.length, offset, rows });
+}
+
+/**
+ * GET /api/status — operator view of where the data is and whether the off-host
+ * copy is keeping up.
+ *
+ * Counts only: no names, no addresses, no attachment names. It exists so the
+ * free plan's storage ceiling and a paused mirror are visible as a number an
+ * operator can act on, instead of a silent gap in a second database.
+ */
+export async function handleStatus(request, deps) {
+  const denied = await authorizeOperator(request, deps);
+  if (denied) return denied;
+
+  const { store } = deps;
+  const read = async (method) =>
+    typeof store[method] === "function" ? await store[method]() : null;
+  const [submissions, attachments] = await Promise.all([
+    read("count"),
+    read("countFiles"),
+  ]);
+
+  let mirror = { configured: Boolean(deps.mirror) };
+  if (deps.mirror) {
+    try {
+      const state = await deps.mirror.status();
+      mirror = {
+        configured: true,
+        reachable: true,
+        records: state.records,
+        files: state.files,
+        objects: state.objects,
+        bytes: state.bytes,
+        quotaBytes: state.quotaBytes,
+        // A positive value is exactly the number of rows `--sync` still has to
+        // copy; an unknown count stays unknown rather than being shown as 0.
+        pending:
+          submissions === null || state.records === null
+            ? null
+            : Math.max(0, submissions - state.records),
+      };
+    } catch {
+      mirror = { configured: true, reachable: false, pending: null };
+    }
+  }
+
+  return json(200, {
+    ok: true,
+    store: deps.storeName ?? "d1",
+    submissions,
+    attachments,
+    mirror,
+  });
 }
 
 /**
@@ -575,6 +696,10 @@ export async function handleFileList(request, deps) {
       size: file.size,
       contentType: file.contentType,
       createdAt: file.createdAt,
+      // Needed by `--sync` to place the off-host copy at the same generated
+      // key and to record the same digest. Operator-only, like this route.
+      objectKey: file.objectKey,
+      digest: file.digest,
     })),
   });
 }
@@ -601,12 +726,25 @@ export async function handleFileDownload(request, deps) {
     return json(404, { ok: false, error: "not_found" });
   }
 
+  let body = null;
   const object = await attachments.get(file.objectKey);
-  if (!object) {
+  if (object) {
+    body = object.body;
+  } else if (deps.mirror) {
+    // Recovery path: the off-host copy is a second source for the same bytes, so
+    // a lost or unreadable R2 object does not make an attachment unreachable.
+    try {
+      const mirrored = await deps.mirror.getObject(file.objectKey);
+      if (mirrored) body = mirrored.body;
+    } catch {
+      body = null;
+    }
+  }
+  if (!body) {
     return json(404, { ok: false, error: "not_found" });
   }
 
-  return new Response(object.body, {
+  return new Response(body, {
     headers: {
       "content-type": file.contentType,
       "content-length": String(file.size),
@@ -654,6 +792,29 @@ export async function handleDeleteSubmission(request, deps) {
     typeof store.listFiles === "function"
       ? await store.listFiles(reference)
       : [];
+
+  // Erasure has to reach the off-host copy too, or a deleted submission would
+  // survive in Supabase. It runs first and is idempotent, so a failure here
+  // leaves every local row in place for a clean retry.
+  if (deps.mirror) {
+    try {
+      await deps.mirror.remove(
+        reference,
+        files.map((file) => file.objectKey),
+      );
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "intake_mirror_erase_failed",
+          requestId: deps.requestId ?? null,
+          reference,
+          status: typeof error?.status === "number" ? error.status : null,
+        }),
+      );
+      return json(500, { ok: false, error: "unavailable" });
+    }
+  }
 
   if (attachments) {
     for (const file of files) {

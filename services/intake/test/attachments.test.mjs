@@ -304,7 +304,12 @@ describe("operator attachment routes", () => {
     const body = await allowed.json();
     assert.equal(body.count, 1);
     assert.equal(body.files[0].name, "release.zip");
-    assert.equal(body.files[0].objectKey, undefined);
+    // The operator projection now carries the generated object key and digest so
+    // `--sync` can place the off-host copy. Both are operator-only and neither
+    // is derived from visitor text.
+    assert.match(body.files[0].objectKey, /^intake\/2026\/11\/[0-9a-f-]{36}\.zip$/);
+    assert.equal(body.files[0].objectKey.includes("release"), false);
+    assert.match(body.files[0].digest, /^[0-9a-f]{64}$/);
   });
 
   it("downloads bytes as an attachment for the operator only", async () => {

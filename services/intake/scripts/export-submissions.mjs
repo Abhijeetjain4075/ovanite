@@ -20,6 +20,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { createSupabaseMirror } from "../src/mirror-supabase.js";
 import { DEFAULT_LIMITS, createZip, extractArchive } from "./archive.mjs";
 
 export const DEFAULT_ORIGIN = "https://ovanite-intake-gn5iks.freebuff.site";
@@ -93,12 +94,13 @@ export async function listSubmissions({
   token,
   fetcher = fetch,
   limit = 200,
+  offset = 0,
 } = {}) {
   requireToken(token);
   const base = new URL(origin).origin;
   const listing = await readJson(
     await fetcher(
-      `${base}/api/intake?limit=${encodeURIComponent(String(limit))}`,
+      `${base}/api/intake?limit=${encodeURIComponent(String(limit))}&offset=${encodeURIComponent(String(offset))}`,
       {
         headers: { authorization: `Bearer ${token}` },
         cache: "no-store",
@@ -107,6 +109,110 @@ export async function listSubmissions({
     "the submission list",
   );
   return Array.isArray(listing?.rows) ? listing.rows : [];
+}
+
+/**
+ * Copies every stored submission into the Supabase mirror.
+ *
+ * The mirror is a copy, so this is a replay, not a migration: each record is
+ * upserted by id, each object is written with `x-upsert`, and a second run
+ * changes nothing. It is the repair path for the windows when Supabase was
+ * paused, unreachable or over its free-plan storage ceiling.
+ *
+ * `mirror` is injected so the whole walk is testable without a network.
+ */
+export async function syncMirror({
+  origin = DEFAULT_ORIGIN,
+  token,
+  mirror,
+  fetcher = fetch,
+  pageSize = 100,
+  log = () => {},
+} = {}) {
+  requireToken(token);
+  if (!mirror || typeof mirror.store !== "function") {
+    throw new Error("A Supabase mirror is required to sync.");
+  }
+
+  const base = new URL(origin).origin;
+  const authorization = { authorization: `Bearer ${token}`, accept: "application/json" };
+  const totals = { records: 0, files: 0, objects: 0, bytes: 0, skipped: [] };
+
+  for (let offset = 0; ; offset += pageSize) {
+    const page = await listSubmissions({ origin: base, token, fetcher, limit: pageSize, offset });
+    for (const row of page) {
+      const reference = String(row.id ?? "");
+      const listing = await readJson(
+        await fetcher(
+          `${base}/api/files?submission=${encodeURIComponent(reference)}`,
+          { headers: authorization, cache: "no-store" },
+        ),
+        `the attachments of ${reference}`,
+      );
+      const files = Array.isArray(listing?.files) ? listing.files : [];
+
+      const objects = [];
+      const rows = [];
+      for (const file of files) {
+        const response = await fetcher(
+          `${base}/api/files/${encodeURIComponent(String(file.id))}`,
+          { headers: { authorization: `Bearer ${token}` }, cache: "no-store" },
+        );
+        if (!response.ok) {
+          throw new Error(
+            `Downloading ${file.name} of ${reference} failed with HTTP ${response.status}.`,
+          );
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        objects.push({
+          key: String(file.objectKey ?? ""),
+          bytes,
+          contentType: file.contentType ?? "application/octet-stream",
+        });
+        rows.push({
+          id: String(file.id),
+          submissionId: reference,
+          objectKey: String(file.objectKey ?? ""),
+          name: String(file.name ?? "attachment"),
+          size: Number(file.size ?? bytes.length),
+          contentType: String(file.contentType ?? "application/octet-stream"),
+          digest: String(file.digest ?? ""),
+          createdAt: String(file.createdAt ?? row.created_at ?? row.createdAt),
+        });
+      }
+
+      const result = await mirror.store({
+        record: {
+          id: reference,
+          kind: row.kind,
+          name: row.name,
+          email: row.email,
+          message: row.message ?? null,
+          note: row.note ?? null,
+          project: row.project ?? null,
+          stack: row.stack ?? null,
+          repository: row.repository ?? null,
+          status: row.status ?? null,
+          dedupeHash: null,
+          createdAt: row.created_at ?? row.createdAt,
+          sourceOrigin: row.source_origin ?? null,
+          requestId: null,
+        },
+        files: rows,
+        objects,
+      });
+
+      totals.records += 1;
+      totals.files += rows.length;
+      totals.objects += Number(result?.uploaded ?? objects.length);
+      totals.bytes += Number(result?.bytes ?? 0);
+      if (Array.isArray(result?.skipped)) totals.skipped.push(...result.skipped);
+      log(`  mirrored ${reference}  ${rows.length} attachment(s)`);
+    }
+    if (page.length < pageSize) break;
+  }
+
+  return totals;
 }
 
 async function writePrivateFile(path, data) {
@@ -356,6 +462,44 @@ function printTable(rows) {
   );
 }
 
+function megabytes(bytes) {
+  return `${(Number(bytes || 0) / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function printStatus(status) {
+  const mirror = status?.mirror ?? { configured: false };
+  console.log(`store        ${status?.store ?? "unknown"}`);
+  console.log(`submissions  ${status?.submissions ?? "?"}`);
+  console.log(`attachments  ${status?.attachments ?? "?"}`);
+  if (!mirror.configured) {
+    console.log("mirror       not configured");
+    return;
+  }
+  if (!mirror.reachable) {
+    console.log(
+      "mirror       unreachable — submissions are still stored; run --sync once it is back",
+    );
+    return;
+  }
+  const percent = mirror.quotaBytes
+    ? Math.round((Number(mirror.bytes ?? 0) / mirror.quotaBytes) * 100)
+    : null;
+  console.log(
+    `mirror       ok · ${mirror.records ?? "?"} records · ${mirror.files ?? "?"} files · ` +
+      `${megabytes(mirror.bytes)} of ${megabytes(mirror.quotaBytes)}` +
+      (percent === null ? "" : ` (${percent}%)`),
+  );
+  console.log(`pending      ${mirror.pending ?? "unknown"} record(s) still to copy`);
+  if ((mirror.pending ?? 0) > 0) {
+    console.log("             run --sync to copy them");
+  }
+  if (percent !== null && percent >= 90) {
+    console.log(
+      "             the free plan's 1 GB includes this copy: purge old submissions or move to a paid plan before it fills",
+    );
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const outDir = argument(argv, "--out") ?? "./intake-export";
@@ -376,6 +520,60 @@ async function main() {
 
   if (argv.includes("--list")) {
     printTable(await listSubmissionsWithCounts({ origin, token }));
+    return;
+  }
+
+  if (argv.includes("--status")) {
+    const status = await readJson(
+      await fetch(`${new URL(origin).origin}/api/status`, {
+        headers: { authorization: `Bearer ${token}` },
+        cache: "no-store",
+      }),
+      "the service status",
+    );
+    printStatus(status);
+    return;
+  }
+
+  if (argv.includes("--sync")) {
+    const supabaseUrl =
+      argument(argv, "--supabase-url") ?? process.env.SUPABASE_URL ?? "";
+    const keyFile = argument(argv, "--service-key-file");
+    const serviceKey = keyFile
+      ? (await readFile(keyFile, "utf8")).trim()
+      : (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
+    if (!supabaseUrl || !serviceKey) {
+      throw new Error(
+        "Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, or pass --supabase-url and " +
+          "--service-key-file <path>. Keep the service role key out of shell history and out of git.",
+      );
+    }
+    const mirror = createSupabaseMirror({
+      url: supabaseUrl,
+      serviceKey,
+      bucket: argument(argv, "--bucket") ?? process.env.SUPABASE_BUCKET ?? undefined,
+      quotaBytes:
+        Number(
+          argument(argv, "--quota-bytes") ??
+            process.env.SUPABASE_MIRROR_QUOTA_BYTES,
+        ) || undefined,
+    });
+    const result = await syncMirror({
+      origin,
+      token,
+      mirror,
+      log: (line) => console.log(line),
+    });
+    console.log(
+      `Mirrored ${result.records} submission(s), ${result.files} attachment row(s), ` +
+        `${megabytes(result.bytes)} uploaded.`,
+    );
+    if (result.skipped.length > 0) {
+      console.log(
+        `${result.skipped.length} object(s) did not fit under the ${megabytes(mirror.quotaBytes)} ` +
+          "mirror quota; the originals are safe in R2. Free space, then run --sync again.",
+      );
+    }
     return;
   }
 

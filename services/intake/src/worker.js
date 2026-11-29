@@ -12,8 +12,10 @@ import {
   handleFileDownload,
   handleFileList,
   handleList,
+  handleStatus,
   handleSubmission,
 } from "./core.js";
+import { mirrorFromEnv } from "./mirror-supabase.js";
 import { ensureSchema } from "./schema.js";
 import { createD1Store } from "./store-d1.js";
 
@@ -86,7 +88,7 @@ function createR2Attachments(bucket) {
 export { allowedOrigins, corsHeaders, refusalHeaders };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const allowlist = allowedOrigins(env);
     const origin = request.headers.get("origin");
@@ -119,13 +121,44 @@ export default {
 
     const store = createD1Store(env.DB);
     const attachments = env.FILES ? createR2Attachments(env.FILES) : null;
+
+    // Supabase is an off-host mirror, never the write path: D1 + R2 store the
+    // submission first. A paused project (the free plan pauses after a week
+    // without traffic), a full bucket or a bad key therefore degrades to "the
+    // copy is behind", which `--sync` repairs — never to a lost submission.
+    let mirror = null;
+    try {
+      mirror = mirrorFromEnv(env, {
+        log: (entry) => console.error(JSON.stringify({ ...entry, requestId })),
+      });
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "intake_mirror_config_invalid",
+          requestId,
+          message: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+      mirror = null;
+    }
+
     const operatorDeps = {
       store,
       attachments,
+      mirror,
+      storeName: "d1",
       token: env.INTAKE_ADMIN_TOKEN,
       rateSalt: env.RATE_SALT ?? "ovanite-intake",
       now: Date.now(),
       requestId,
+      // Only present when the runtime can keep the isolate alive after the
+      // response; otherwise the caller awaits the mirror and failures are still
+      // swallowed by the mirror wrapper.
+      waitUntil:
+        ctx && typeof ctx.waitUntil === "function"
+          ? (task) => ctx.waitUntil(task)
+          : undefined,
     };
 
     try {
@@ -133,10 +166,26 @@ export default {
 
       if (url.pathname === "/healthz") {
         await store.ping();
+        // The mirror is pinged too, so a daily health check keeps the free-plan
+        // project from being paused for inactivity. A missing mirror is
+        // reported, not hidden, and does not make the service unhealthy.
+        let mirrorState = "not_configured";
+        if (mirror) {
+          try {
+            await mirror.ping();
+            mirrorState = "ok";
+          } catch {
+            mirrorState = "unavailable";
+          }
+        }
         return Response.json(
-          { ok: true },
+          { ok: true, store: "d1", mirror: mirrorState },
           { headers: { ...cors, "cache-control": "no-store" } },
         );
+      }
+
+      if (url.pathname === "/api/status") {
+        return await handleStatus(request, operatorDeps);
       }
 
       if (url.pathname === "/api/files") {
@@ -167,10 +216,12 @@ export default {
             : await handleSubmission(request, {
                 store,
                 attachments,
+                mirror,
                 now: Date.now(),
                 rateSalt: env.RATE_SALT ?? "ovanite-intake",
                 allowedOrigins: allowlist,
                 requestId,
+                waitUntil: operatorDeps.waitUntil,
               });
         for (const [header, value] of Object.entries(
           allowlisted ? cors : refusal,

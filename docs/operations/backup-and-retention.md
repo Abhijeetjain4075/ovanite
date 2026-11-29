@@ -17,7 +17,7 @@ drills at least quarterly.
 | Motoko backend canister | All published and draft content (products, FAQs, site copy) plus admins and submissions policy in stable memory | Stable-memory snapshot on upgrade + periodic export through the admin query surface | Fund the canister, configure the owner principal, and rehearse an upgrade |
 | Frontend build artefact | Static bundle and publicly injected `env.json` | Git tag + immutable deploy artefact | Keep the deploy artefact for every released tag; never rebuild an old release from a moving branch |
 | Secrets | JWT signing key, OAuth credentials, DB URL, metrics token, webhook URL, `INTAKE_ADMIN_TOKEN` | Secret store only | Rotate on a schedule and after any suspected exposure; never back them up to the repository |
-| Intake submissions | Contact, waitlist and participant records in D1 plus attachments in R2 | Provider-managed durability; export on demand | Erasure and retention purge are implemented (see below); the export is `node services/intake/scripts/export-submissions.mjs` |
+| Intake submissions | Contact, waitlist and participant records in D1 plus attachments in R2, mirrored into Supabase (records table `intake`, objects in the private bucket `intake-attachments`) | Provider-managed durability; export on demand; off-host mirror with `--sync` | Erasure and retention purge are implemented (see below); the export is `node services/intake/scripts/export-submissions.mjs`; the free-plan mirror has no point-in-time backups, so the export is still the primary recovery artefact |
 
 ## Portal MySQL
 
@@ -211,6 +211,35 @@ node services/intake/scripts/delete-submission.mjs --older-than-days 365 --yes \
 Run it quarterly or monthly, keep the printed output as the deletion log, and
 remember that a cloud provider's own backups may retain a copy for their
 snapshot window — say so in the notice if that becomes material.
+
+### The off-host copy in Supabase
+
+The intake service mirrors every record and attachment into Supabase after the
+local write commits. It is a copy, not the system of record: on the free plan the
+project pauses after a week without traffic and holds no point-in-time backups,
+so it must never be the only place a submission exists.
+
+```bash
+# Coverage and storage used (counts only).
+node services/intake/scripts/export-submissions.mjs --status \
+  --token-file ~/.config/ovanite/intake-admin-token
+
+# Replay anything missing. Idempotent: every write is an upsert by record id.
+node services/intake/scripts/export-submissions.mjs --sync \
+  --token-file ~/.config/ovanite/intake-admin-token
+```
+
+`pending` greater than zero means the copy is behind — expected after a pause,
+an outage or hitting the 800 MiB object quota. The local copy is complete either
+way, and `--sync` repairs the mirror once the project is restored. Restore a
+paused project from the Supabase dashboard, then confirm `/healthz` reports
+`"mirror":"ok"`; while it reports `unavailable` the intake form keeps working.
+
+A restore drill for the mirror is: `--status` reports `pending` 0, the record
+count equals the stored count, and one attachment downloads from the Supabase
+dashboard. A drill has not been run against production data yet, so treat the
+mirror as validated by construction (schema, RLS and bucket verified; the write
+path is exercised in tests) rather than as a proven recovery path.
 
 ### Never publish the preview environment
 

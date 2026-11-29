@@ -76,8 +76,9 @@ A submission is stored in two places, both owned by this service:
 | --- | --- |
 | The record (name, email, message, project, stack, repository, status, origin, timestamps, reference) | D1 binding `DB`, table `intake` |
 | Attachments (up to 3, 25 MB total) | R2 binding `FILES`, key `intake/<year>/<month>/<uuid>.<ext>`, indexed by table `intake_file` |
+| Off-host copy (optional) | Supabase: records in table `intake`, attachments in the private bucket `intake-attachments`, at the same generated key |
 
-The public site never reads either. Both are reachable only with
+The public site never reads any of them. All are reachable only with
 `INTAKE_ADMIN_TOKEN`, which is why that token is required for an operator to see
 anything at all.
 
@@ -166,6 +167,61 @@ Remove the export when you are done with it, and follow
 [`docs/operations/backup-and-retention.md`](../../docs/operations/backup-and-retention.md)
 for deletion and retention.
 
+### Keep an off-host copy in Supabase
+
+Every submission is written to D1 and R2 first, then mirrored into a Supabase
+project: the record through PostgREST, its bytes through Storage. The copy exists
+so the records are queryable with SQL and survive losing the hosting account —
+without putting a second, publicly reachable read path in front of personal data.
+
+| Property | Value |
+| --- | --- |
+| Order | D1 + R2 commit first; the copy is written afterwards, after the visitor has been answered |
+| Failure mode | A paused, slow or full mirror never fails a submission. The submission stays stored and the copy is simply behind |
+| Repair | `--sync` replays every record and object; every write is an upsert, so a replay changes nothing |
+| Copied | the record row, its `intake_file` rows, and the bytes at the same generated key |
+| Deliberately not copied | `ip_hash` (the address digest) and the rate-limit counters, so the second copy holds less personal data than the first |
+| Access | RLS enabled with no policies; every grant revoked from `anon` and `authenticated`. Only the service-role key can read or write |
+| Bucket | `intake-attachments`, private, 20 MB per object |
+| Free-plan guard | object copies stop at 800 MiB (`SUPABASE_MIRROR_QUOTA_BYTES`); records keep copying |
+| Health | `GET /healthz` pings the mirror as well, so a daily health check also keeps the free project from pausing for inactivity |
+
+Apply `services/intake/supabase/001_intake_mirror.sql` once per project (SQL
+editor or `supabase db push`). It is idempotent, and it also creates the bucket.
+
+```bash
+# Is the copy keeping up? Counts only — never a name or an address.
+node services/intake/scripts/export-submissions.mjs --status \
+  --token-file ~/.config/ovanite/intake-admin-token
+
+# Copy whatever is missing. Safe to re-run; this is a replay, not a migration.
+SUPABASE_URL=https://<project>.supabase.co \
+SUPABASE_SERVICE_ROLE_KEY=... \
+node services/intake/scripts/export-submissions.mjs --sync \
+  --token-file ~/.config/ovanite/intake-admin-token
+```
+
+`--status` prints `pending`: how many stored records the copy does not have yet.
+A positive number after a mirror outage is expected, and `--sync` clears it. The
+same line shows how much of the quota is used; at 90% it warns, because the free
+plan's 1 GB is shared with the project's database, so purge with
+`delete-submission.mjs --older-than-days` rather than waiting for uploads to
+start failing.
+
+The free plan pauses a project after a week without traffic and does not include
+point-in-time backups. That is why the mirror is a copy and never the write path:
+a pause degrades the copy, not the intake form, and `--sync` repairs it when the
+project is restored.
+
+A manual recovery from the mirror, if the hosting account is ever lost, is the
+Supabase table export plus a download of the `intake-attachments` objects; the
+`intake_file.object_key` column names each object. There is deliberately no
+reverse-sync command, because a restore is not something to run by reflex.
+
+The service-role key bypasses RLS. It belongs in the deployment's secret store
+and in the operator's environment only — never in `env.json`, the frontend, a
+shell history, a commit or an export folder.
+
 ### Retrieve a single item without the script
 
 ```bash
@@ -212,7 +268,8 @@ request can ever read stored data**, and that the operator path is the only one.
 | `GET /api/intake` | `401` (or `404` when no token is configured) | record list, never the IP digest |
 | `GET /api/files?submission=` | `401` | attachment metadata |
 | `GET /api/files/<id>` | `401` | the bytes, as a download |
-| `DELETE /api/intake/<reference>` | `401` | erasure of the record and its objects |
+| `DELETE /api/intake/<reference>` | `401` | erasure of the record, its objects and the off-host copy |
+| `GET /api/status` | `401` (or `404` when no token is configured) | counts only: stored records, attachments, mirror coverage and mirror bytes used |
 | anything else, including `/` and `/env.json` | `404` | `404` |
 
 How those rules are enforced:
@@ -316,7 +373,16 @@ Submissions contain personal data: retention and deletion follow
 | `FILES` | for attachments | R2 binding; without it a submission carrying files is refused with `503` |
 | `ALLOWED_ORIGINS` | recommended | Comma-separated browser origins; defaults to `https://ovanite.vercel.app` |
 | `RATE_SALT` | recommended | Salt for the IP digest |
-| `INTAKE_ADMIN_TOKEN` | required to retrieve | ≥ 32 characters; enables the operator read path and attachments. Without it those routes answer `404` on purpose, so a misconfigured deployment exposes nothing |
+| `INTAKE_ADMIN_TOKEN` | required to retrieve | ≥ 32 characters; enables the operator read path, attachments and `/api/status`. Without it those routes answer `404` on purpose, so a misconfigured deployment exposes nothing |
+| `SUPABASE_URL` | optional | Project origin, e.g. `https://abcdefghijklmnop.supabase.co`; enables the off-host copy |
+| `SUPABASE_SERVICE_ROLE_KEY` | with `SUPABASE_URL` | Service-role key, server-side only; it bypasses RLS |
+| `SUPABASE_BUCKET` | optional | Object bucket for the copy; default `intake-attachments` |
+| `SUPABASE_MIRROR_QUOTA_BYTES` | optional | Stop copying objects above this many bytes; default `838860800` (800 MiB) |
+| `SUPABASE_MIRROR` | optional | `off` disables the copy while keeping the configuration |
+
+Set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` together. A half-configured
+pair is logged as `intake_mirror_config_incomplete` and the service runs without
+a copy rather than half-mirroring.
 
 The frontend reaches the service through the `intake_api_origin` key in
 `env.json`, generated from `OVANITE_INTAKE_API_ORIGIN`.

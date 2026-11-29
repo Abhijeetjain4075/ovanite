@@ -6,6 +6,7 @@
     { "name": "core.js", "type": "esm", "path": "./src/core.js" },
     { "name": "files.js", "type": "esm", "path": "./src/files.js" },
     { "name": "store-d1.js", "type": "esm", "path": "./src/store-d1.js" },
+    { "name": "mirror-supabase.js", "type": "esm", "path": "./src/mirror-supabase.js" },
     { "name": "schema.js", "type": "esm", "path": "./src/schema.js" }
   ]
 }
