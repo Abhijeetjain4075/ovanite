@@ -208,6 +208,10 @@ plan's 1 GB is shared with the project's database, so purge with
 `delete-submission.mjs --older-than-days` rather than waiting for uploads to
 start failing.
 
+`.github/workflows/intake-keepalive.yml` calls `/healthz` once a day, which pings
+the mirror and so keeps the free project from pausing for inactivity, while
+also failing loudly when the service itself is down.
+
 The free plan pauses a project after a week without traffic and does not include
 point-in-time backups. That is why the mirror is a copy and never the write path:
 a pause degrades the copy, not the intake form, and `--sync` repairs it when the

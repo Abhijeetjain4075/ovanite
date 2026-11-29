@@ -1,0 +1,38 @@
+name: Intake keepalive
+
+# The intake service mirrors every submission into a Supabase project on the
+# free plan, and that plan pauses a project after a week without traffic. The
+# service's `/healthz` pings both stores, so one request a day keeps the project
+# active and fails the job when the service is not reachable — the check is the
+# monitoring, not a substitute for it.
+#
+# Scheduled workflows are disabled after 60 days without a commit in a public
+# repository; re-enable this one from the Actions tab if that ever happens.
+
+on:
+  schedule:
+    # 04:17 UTC daily: a fixed off-hour minute, not the top of the hour.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intake-keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: GET /healthz
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the intake service
+        env:
+          INTAKE_URL: https://ovanite-intake-gn5iks.freebuff.site
+        run: |
+          set -euo pipefail
+          body="$(curl -sS --fail-with-body --max-time 20 --retry 3 --retry-delay 5 "$INTAKE_URL/healthz")"
+          echo "$body"
+          echo "$body" | grep -q '"ok":true'
