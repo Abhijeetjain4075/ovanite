@@ -115,6 +115,67 @@ async function writePrivateFile(path, data) {
 }
 
 /**
+ * Attachment count per submission, newest first.
+ *
+ * The list route returns records only, so the count comes from the attachment
+ * route the operator already has access to; a service that does not expose it
+ * leaves the count `null` (shown as `?`) instead of failing the whole listing.
+ * Requests run a few at a time so 200 records do not become 200 round trips in
+ * series, while the output stays in the same order as the listing.
+ */
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const lanes = Array.from(
+    { length: Math.max(1, Math.min(concurrency, items.length)) },
+    async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        results[index] = await worker(items[index], index);
+      }
+    },
+  );
+  await Promise.all(lanes);
+  return results;
+}
+
+export async function listSubmissionsWithCounts({
+  origin = DEFAULT_ORIGIN,
+  token,
+  fetcher = fetch,
+  limit = 200,
+  rows,
+  concurrency = 4,
+} = {}) {
+  const base = new URL(origin).origin;
+  const listing = rows ?? (await listSubmissions({ origin: base, token, fetcher, limit }));
+
+  return mapWithConcurrency(listing, concurrency, async (row) => {
+    const reference = String(row.id ?? "");
+    for (const key of ["attachments", "fileCount", "attachmentCount"]) {
+      if (Number.isInteger(row[key])) return { ...row, attachments: row[key] };
+    }
+    const response = await fetcher(
+      `${base}/api/files?submission=${encodeURIComponent(reference)}`,
+      {
+        headers: { authorization: `Bearer ${token}` },
+        cache: "no-store",
+      },
+    );
+    // A store without object support answers 503; that is "unknown", not zero.
+    if (response.status === 503 || response.status === 404) {
+      return { ...row, attachments: null };
+    }
+    const body = await readJson(response, `the attachments of ${reference}`);
+    return {
+      ...row,
+      attachments: Array.isArray(body?.files) ? body.files.length : null,
+    };
+  });
+}
+
+/**
  * Downloads every stored submission, optionally extracting archives and building
  * a share bundle per submission.
  *
@@ -183,23 +244,25 @@ export async function exportSubmissions({
       if (extract) {
         try {
           const result = extractArchive(file.name, bytes, limits);
-          if (result.entries.length > 0) {
-            const folder = join(
-              "attachments",
-              reference,
-              "extracted",
-              name,
-            );
+          const folder =
+            result.entries.length > 0
+              ? join("attachments", reference, "extracted", name)
+              : null;
+          if (folder) {
             for (const entry of result.entries) {
               await writePrivateFile(join(root, folder, entry.path), entry.data);
             }
-            saved.extracted = {
-              format: result.format,
-              files: result.entries.length,
-              path: folder,
-            };
-          } else {
-            saved.extracted = { format: result.format, files: 0, path: null };
+          }
+          saved.extracted = {
+            format: result.format,
+            files: result.entries.length,
+            path: folder,
+            ...(result.notices.length > 0 ? { notices: result.notices } : {}),
+          };
+          // An entry that was understood but is not a file is named here: the
+          // operator must not assume the archive held nothing else.
+          for (const notice of result.notices) {
+            log(`  ! ${name}: ${notice.path} — ${notice.reason}`);
           }
         } catch (error) {
           saved.extractionError =
@@ -258,11 +321,14 @@ function printTable(rows) {
   }
   const cell = (value, width) =>
     String(value ?? "").replace(/\s+/g, " ").slice(0, width);
+  const files = (count) =>
+    count === null || count === undefined ? "?" : String(count);
   console.log(
     [
       cell("reference", 36),
       cell("received (UTC)", 20),
       cell("kind", 11),
+      cell("files", 5),
       cell("name", 20),
       cell("email", 28),
       cell("project", 24),
@@ -274,13 +340,20 @@ function printTable(rows) {
         cell(row.id, 36),
         cell(row.created_at ?? row.createdAt, 20),
         cell(row.kind, 11),
+        cell(files(row.attachments), 5),
         cell(row.name, 20),
         cell(row.email, 28),
         cell(row.project, 24),
       ].join("  "),
     );
   }
-  console.log(`\n${rows.length} submission(s).`);
+  const withFiles = rows.filter((row) => (row.attachments ?? 0) > 0).length;
+  console.log(
+    `\n${rows.length} submission(s), ${withFiles} with attachments.` +
+      (rows.some((row) => row.attachments === null)
+        ? " A `?` means the count could not be read."
+        : ""),
+  );
 }
 
 async function main() {
@@ -302,7 +375,7 @@ async function main() {
   }
 
   if (argv.includes("--list")) {
-    printTable(await listSubmissions({ origin, token }));
+    printTable(await listSubmissionsWithCounts({ origin, token }));
     return;
   }
 

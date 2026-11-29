@@ -3,12 +3,14 @@ import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
 
 import { createZip, extractZip } from "../scripts/archive.mjs";
 import {
   assertSafeOutputDir,
   exportSubmissions,
   listSubmissions,
+  listSubmissionsWithCounts,
   safeFileName,
 } from "../scripts/export-submissions.mjs";
 
@@ -124,7 +126,7 @@ describe("exportSubmissions", () => {
   });
 });
 
-function zipFetcher(calls, attachmentBytes) {
+function zipFetcher(calls, attachmentBytes, name = "demo.zip") {
   return async (url, init) => {
     calls.push({ url, init });
     if (url.includes("/api/intake?limit=")) {
@@ -137,7 +139,7 @@ function zipFetcher(calls, attachmentBytes) {
         files: [
           {
             id: "file-1",
-            name: "demo.zip",
+            name,
             size: attachmentBytes.length,
             contentType: "application/zip",
           },
@@ -173,6 +175,78 @@ describe("listSubmissions", () => {
     assert.equal(calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
   });
 });
+
+describe("listSubmissionsWithCounts", () => {
+  it("counts the attachments of every record, in listing order", async () => {
+    const calls = [];
+    const rows = await listSubmissionsWithCounts({
+      origin: "https://intake.example.test",
+      token: TOKEN,
+      fetcher: routedFetcher(calls),
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, ROWS[0].id);
+    assert.equal(rows[0].attachments, 1);
+    assert.equal(calls.length, 2);
+    for (const call of calls) {
+      assert.equal(call.init.headers.authorization, `Bearer ${TOKEN}`);
+    }
+  });
+
+  it("uses a count the service already returned instead of asking again", async () => {
+    const calls = [];
+    const rows = await listSubmissionsWithCounts({
+      origin: "https://intake.example.test",
+      token: TOKEN,
+      fetcher: routedFetcher(calls),
+      rows: [{ ...ROWS[0], attachments: 3 }],
+    });
+    assert.equal(rows[0].attachments, 3);
+    assert.equal(calls.length, 0);
+  });
+
+  it("reports an unreadable count as unknown rather than zero", async () => {
+    const rows = await listSubmissionsWithCounts({
+      origin: "https://intake.example.test",
+      token: TOKEN,
+      rows: [ROWS[0]],
+      fetcher: async () => jsonResponse(503, { ok: false, error: "unavailable" }),
+    });
+    assert.equal(rows[0].attachments, null);
+  });
+
+  it("keeps a rejected token loud", async () => {
+    await assert.rejects(
+      () =>
+        listSubmissionsWithCounts({
+          origin: "https://intake.example.test",
+          token: TOKEN,
+          rows: [ROWS[0]],
+          fetcher: async () => jsonResponse(401, { ok: false }),
+        }),
+      /rejected the operator token/,
+    );
+  });
+});
+
+/** A gzip tar whose only entry is a fifo: understood, and never a file. */
+function fifoTarGz() {
+  const header = Buffer.alloc(512);
+  header.write("fifo", 0, "ascii");
+  header.write("0000644\0", 100, "ascii");
+  header.write("0000000\0", 108, "ascii");
+  header.write("0000000\0", 116, "ascii");
+  header.write("00000000000\0", 124, "ascii");
+  header.write("00000000000\0", 136, "ascii");
+  header.write("        ", 148, "ascii");
+  header.write("6", 156, "ascii");
+  header.write("ustar\0", 257, "ascii");
+  header.write("00", 263, "ascii");
+  let sum = 0;
+  for (let index = 0; index < 512; index += 1) sum += header[index];
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+  return gzipSync(Buffer.concat([header, Buffer.alloc(1024)]));
+}
 
 describe("extraction and sharing", () => {
   it("extracts an attached archive into its own folder", async () => {
@@ -222,6 +296,23 @@ describe("extraction and sharing", () => {
     assert.equal(record.id, ROWS[0].id);
     // The operator token is never part of what is handed to a reviewer.
     assert.equal(JSON.stringify(record).includes(TOKEN), false);
+  });
+
+  it("reports a tar entry it cannot represent, next to the files it did write", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "intake-export-"));
+    const result = await exportSubmissions({
+      origin: "https://intake.example.test",
+      token: TOKEN,
+      outDir,
+      extract: true,
+      fetcher: zipFetcher([], fifoTarGz(), "bundle.tar.gz"),
+    });
+    const saved = result.submissions[0].attachments[0];
+    assert.equal(saved.extracted.format, "tar.gz");
+    assert.equal(saved.extracted.files, 0);
+    assert.equal(saved.extracted.notices.length, 1);
+    assert.equal(saved.extracted.notices[0].path, "fifo");
+    assert.match(saved.extracted.notices[0].reason, /fifo/);
   });
 
   it("reports an unreadable archive without losing the original", async () => {

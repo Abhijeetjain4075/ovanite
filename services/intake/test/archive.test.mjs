@@ -54,31 +54,62 @@ function buildZip(entries) {
   return Buffer.concat([...locals, directory, end]);
 }
 
-function tarHeader(name, size, typeflag = "0") {
+function tarHeader(name, size, typeflag = "0", { prefix = "", base256Size = false } = {}) {
   const header = Buffer.alloc(512);
   header.write(name, 0, "utf8");
   header.write("0000644\0", 100, "ascii");
   header.write("0000000\0", 108, "ascii");
   header.write("0000000\0", 116, "ascii");
-  header.write(`${size.toString(8).padStart(11, "0")}\0`, 124, "ascii");
+  if (base256Size) {
+    header[124] = 0x80;
+    header.writeUInt32BE(size, 124 + 8);
+  } else {
+    header.write(`${size.toString(8).padStart(11, "0")}\0`, 124, "ascii");
+  }
   header.write("00000000000\0", 136, "ascii");
   header.write("        ", 148, "ascii");
   header.write(typeflag, 156, "ascii");
   header.write("ustar\0", 257, "ascii");
   header.write("00", 263, "ascii");
+  if (prefix) header.write(prefix, 345, "utf8");
+  // Real tar writes a checksum; the reader verifies it, so the fixture must too.
+  let sum = 0;
+  for (let index = 0; index < 512; index += 1) sum += header[index];
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
   return header;
 }
 
-function buildTar(entries) {
+function tarBlocks(entries) {
   const blocks = [];
   for (const entry of entries) {
     const data = Buffer.from(entry.data ?? "");
-    blocks.push(tarHeader(entry.path, data.length, entry.typeflag ?? "0"), data);
+    blocks.push(
+      entry.header ??
+        tarHeader(entry.path, data.length, entry.typeflag ?? "0", entry.options),
+      data,
+    );
     const padding = (512 - (data.length % 512)) % 512;
     if (padding > 0) blocks.push(Buffer.alloc(padding));
   }
   blocks.push(Buffer.alloc(1024));
   return Buffer.concat(blocks);
+}
+
+function buildTar(entries) {
+  return tarBlocks(entries);
+}
+
+/** The placeholder name GNU tar gives a long-name entry. */
+const LONG_NAME_ENTRY = "././@LongLink";
+
+/** A pax record: `<length> <key>=<value>\n`, with the length counting itself. */
+function paxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let length = body.length + 1;
+  while (String(length).length + body.length !== length) {
+    length = String(length).length + body.length;
+  }
+  return `${length}${body}`;
 }
 
 describe("safeEntryPath", () => {
@@ -181,6 +212,127 @@ describe("extractTar", () => {
       /outside the destination/,
     );
   });
+
+  it("follows a GNU long-name header instead of truncating the path", () => {
+    const long = `deep/${"nested/".repeat(20)}final.ts`;
+    assert.ok(long.length > 100);
+    const tar = tarBlocks([
+      { path: LONG_NAME_ENTRY, typeflag: "L", data: long },
+      { path: long.slice(0, 100), data: "export const x = 1;\n" },
+    ]);
+    const entries = extractTar(tar);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].path, long);
+    assert.equal(entries[0].data.toString(), "export const x = 1;\n");
+  });
+
+  it("applies pax path and size to the file that follows", () => {
+    const long = `pax/${"x".repeat(120)}.txt`;
+    const body = "hello from pax\n";
+    const pax = paxRecord("path", long) + paxRecord("size", String(body.length));
+    const tar = tarBlocks([
+      { path: "PaxHeader/entry", typeflag: "x", data: pax },
+      // The header itself carries a zero size; the pax record governs.
+      { path: "entry", data: body, header: tarHeader("entry", 0, "0") },
+    ]);
+    const entries = extractTar(tar);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].path, long);
+    assert.equal(entries[0].data.toString(), body);
+  });
+
+  it("applies a pax linkpath and refuses the link it describes", () => {
+    const pax = paxRecord("linkpath", "/etc/passwd");
+    const tar = tarBlocks([
+      { path: "PaxHeader/link", typeflag: "x", data: pax },
+      { path: "link", typeflag: "2" },
+    ]);
+    assert.throws(() => extractTar(tar), /is a link \(symbolic link to "\/etc\/passwd"\)/);
+  });
+
+  it("reports an entry it cannot represent instead of dropping it", () => {
+    const notices = [];
+    const tar = buildTar([
+      { path: "fifo", typeflag: "6" },
+      { path: "keep.txt", data: "kept\n" },
+    ]);
+    const entries = extractTar(tar, undefined, notices);
+    assert.deepEqual(entries.map((entry) => entry.path), ["keep.txt"]);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].path, "fifo");
+    assert.match(notices[0].reason, /fifo/);
+  });
+
+  it("refuses a sparse file rather than writing a file with holes lost", () => {
+    assert.throws(
+      () => extractTar(buildTar([{ path: "sparse", typeflag: "S" }])),
+      /sparse file/,
+    );
+    const pax = paxRecord("GNU.sparse.major", "1");
+    assert.throws(
+      () =>
+        extractTar(
+          tarBlocks([
+            { path: "PaxHeader/sparse", typeflag: "x", data: pax },
+            { path: "sparse", data: "x" },
+          ]),
+        ),
+      /sparse file/,
+    );
+  });
+
+  it("refuses a damaged header instead of misreading every block after it", () => {
+    const tar = buildTar([{ path: "a.txt", data: "x" }]);
+    tar[0] = 0x41; // break the name, not the checksum
+    assert.throws(() => extractTar(tar), /damaged header/);
+  });
+
+  it("reads a base-256 size", () => {
+    const body = "base256\n";
+    const tar = tarBlocks([
+      {
+        path: "big.txt",
+        data: body,
+        header: tarHeader("big.txt", body.length, "0", { base256Size: true }),
+      },
+    ]);
+    const entries = extractTar(tar);
+    assert.equal(entries[0].data.toString(), body);
+  });
+
+  it("uses a ustar prefix, and refuses a name that escapes through it", () => {
+    const tar = tarBlocks([
+      {
+        path: "app.ts",
+        data: "x",
+        options: { prefix: "src/lib" },
+      },
+    ]);
+    assert.equal(extractTar(tar)[0].path, "src/lib/app.ts");
+
+    const escaping = tarBlocks([
+      { path: "passwd", data: "x", options: { prefix: "../.." } },
+    ]);
+    assert.throws(() => extractTar(escaping), /outside the destination/);
+  });
+
+  it("refuses two entries that write the same path", () => {
+    const tar = buildTar([
+      { path: "same.txt", data: "a" },
+      { path: "same.txt", data: "b" },
+    ]);
+    assert.throws(() => extractTar(tar), /appears twice/);
+  });
+
+  it("reports a long-name header that applies to no file", () => {
+    const notices = [];
+    const tar = tarBlocks([
+      { path: LONG_NAME_ENTRY, typeflag: "L", data: "orphan-name" },
+    ]);
+    extractTar(tar, undefined, notices);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].reason, /applies to no file/);
+  });
 });
 
 describe("extractArchive", () => {
@@ -199,6 +351,7 @@ describe("extractArchive", () => {
     assert.deepEqual(extractArchive("notes.pdf", Buffer.from("%PDF-1.7")), {
       format: "file",
       entries: [],
+      notices: [],
     });
   });
 });

@@ -88,8 +88,14 @@ node services/intake/scripts/export-submissions.mjs --list \
   --token-file ~/.config/ovanite/intake-admin-token
 ```
 
-Prints one row per submission — reference, received time, kind, name, email,
-project — newest first. Nothing is written to disk.
+Prints one row per submission — reference, received time, kind, attachment
+count, name, email, project — newest first, ending with how many records carry
+files. Nothing is written to disk.
+
+The count is read from the attachment route, a few records at a time, so listing
+200 rows costs 200 small requests rather than 200 downloads. A `?` in that column
+means the count could not be read (the deployment has no object store); it is
+never shown as `0`, which would read as "nothing attached".
 
 ### Download everything
 
@@ -121,6 +127,16 @@ rather than guessed at, and the entry count and sizes are capped (2,000 files,
 64 MB each, 256 MB total). A file that cannot be extracted leaves the original
 untouched and is reported next to it, so one odd attachment never aborts an
 export. The originals are always kept.
+
+Tarballs are read as real tools write them: ustar `prefix` names, GNU long names
+(`././@LongLink`) and pax extended headers (`path=`, `linkpath=`, `size=`) are
+honoured, and header checksums are verified so a damaged header is an error
+instead of plausible-looking garbage. Anything that cannot become a file — a
+fifo, a device, a volume label — is printed by name and recorded under
+`notices` in the export result, and a sparse file, a hard link or two entries
+writing one path is refused rather than half-extracted. Nothing is dropped
+quietly: an attachment you cannot see is one you would wrongly assume was never
+sent.
 
 ### Share one submission with a reviewer
 
