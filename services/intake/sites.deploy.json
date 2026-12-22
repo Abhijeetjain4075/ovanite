@@ -6,6 +6,8 @@
     { "name": "admin.js", "type": "esm", "path": "./src/admin.js" },
     { "name": "admin-page.js", "type": "esm", "path": "./src/admin-page.js" },
     { "name": "totp.js", "type": "esm", "path": "./src/totp.js" },
+    { "name": "body.js", "type": "esm", "path": "./src/body.js" },
+    { "name": "rate-limit.js", "type": "esm", "path": "./src/rate-limit.js" },
     { "name": "core.js", "type": "esm", "path": "./src/core.js" },
     { "name": "files.js", "type": "esm", "path": "./src/files.js" },
     { "name": "store-d1.js", "type": "esm", "path": "./src/store-d1.js" },
