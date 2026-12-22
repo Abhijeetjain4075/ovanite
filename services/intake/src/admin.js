@@ -259,17 +259,24 @@ export async function handleAdminLogin(request, deps) {
   const verified = await verifyTotp(deps.adminAuth.totpSecret, code, now);
   if (!verified.ok) return failed();
 
-  // One code, one use: a later login must use a newer time step.
+  // One code, one use: a later login must use a newer time step. The D1 store
+  // makes this an atomic compare-and-set so concurrent requests with the same
+  // valid code cannot both mint a session.
   const stateKey = "totp_last_counter";
-  const previous =
-    typeof deps.store.getAdminState === "function"
-      ? Number(await deps.store.getAdminState(stateKey))
-      : Number.NaN;
-  if (Number.isFinite(previous) && verified.counter <= previous) {
-    return failed();
-  }
-  if (typeof deps.store.setAdminState === "function") {
-    await deps.store.setAdminState(stateKey, String(verified.counter));
+  if (typeof deps.store.claimAdminCounter === "function") {
+    const claimed = await deps.store.claimAdminCounter(stateKey, verified.counter);
+    if (claimed === false) return failed();
+  } else {
+    const previous =
+      typeof deps.store.getAdminState === "function"
+        ? Number(await deps.store.getAdminState(stateKey))
+        : Number.NaN;
+    if (Number.isFinite(previous) && verified.counter <= previous) {
+      return failed();
+    }
+    if (typeof deps.store.setAdminState === "function") {
+      await deps.store.setAdminState(stateKey, String(verified.counter));
+    }
   }
 
   const token = randomToken();

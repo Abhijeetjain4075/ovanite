@@ -289,6 +289,23 @@ export function createD1Store(db) {
         .run();
     },
 
+    /**
+     * Atomically records a TOTP step only when it is newer than the stored one.
+     * A single SQLite upsert makes two concurrent logins with the same code
+     * race safely: exactly one sees a change, the other gets false.
+     */
+    async claimAdminCounter(key, counter) {
+      const result = await db
+        .prepare(
+          `INSERT INTO intake_admin_state (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value
+           WHERE CAST(intake_admin_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)`,
+        )
+        .bind(key, String(counter))
+        .run();
+      return Number(result?.meta?.changes ?? 0) > 0;
+    },
+
     async takeRateToken(bucket, windowStart) {
       const row = await db
         .prepare(

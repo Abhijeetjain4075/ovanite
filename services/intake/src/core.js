@@ -881,9 +881,9 @@ export async function handleFileDownload(request, deps) {
  *
  * The published privacy notice promises that a submission and its attachments
  * are deleted on request, so erasure has to be an implemented operation rather
- * than a manual database edit. Objects are removed before rows: if an object
- * cannot be removed the record is left intact and the call fails, so a retry
- * still finds every attachment it is responsible for.
+ * than a manual database edit. Objects are removed before rows and object and
+ * mirror deletion are idempotent: if any step fails the local rows are left in
+ * place, so a retry starts from the same intact state.
  */
 export async function handleDeleteSubmission(request, deps) {
   const { store, attachments } = deps;
@@ -941,7 +941,19 @@ export async function handleDeleteSubmission(request, deps) {
     return json(503, { ok: false, error: "unavailable" });
   }
 
-  const deleted = await store.deleteSubmission(reference);
+  let deleted;
+  try {
+    deleted = await store.deleteSubmission(reference);
+  } catch {
+    // The rows are removed in one D1 batch, so a failure leaves them intact
+    // and a retry is safe (object and mirror deletion are idempotent).
+    return json(503, {
+      ok: false,
+      error: "erasure_incomplete",
+      stage: "database",
+      retryable: true,
+    });
+  }
   if (!deleted) {
     return json(404, { ok: false, error: "not_found" });
   }

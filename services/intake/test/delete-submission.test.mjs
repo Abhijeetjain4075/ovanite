@@ -113,6 +113,39 @@ describe("deleteSubmission", () => {
     );
   });
 
+  it("walks every page when the retention set is larger than one page", async () => {
+    const old = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString();
+    const rows = [
+      { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", kind: "contact", created_at: old },
+      { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", kind: "contact", created_at: old },
+      { id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", kind: "contact", created_at: old },
+    ];
+    const urls = [];
+    const expired = await findExpired({
+      token: TOKEN,
+      olderThanDays: 365,
+      limit: 2,
+      fetcher: async (url) => {
+        urls.push(url);
+        const parsed = new URL(url);
+        const limit = Number(parsed.searchParams.get("limit"));
+        const offset = Number(parsed.searchParams.get("offset"));
+        return jsonResponse(200, {
+          ok: true,
+          rows: rows.slice(offset, offset + limit),
+          offset,
+        });
+      },
+    });
+    assert.equal(urls.length, 2);
+    assert.match(urls[0], /limit=2&offset=0/);
+    assert.match(urls[1], /limit=2&offset=2/);
+    assert.deepEqual(
+      expired.map((row) => row.id),
+      rows.map((row) => row.id),
+    );
+  });
+
   it("never deletes during a purge dry run", async () => {
     const calls = [];
     const result = await purgeExpired({

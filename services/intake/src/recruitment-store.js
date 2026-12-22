@@ -296,6 +296,22 @@ async function sha256Hex(value) {
 
 const TERMINAL_FOR_ATTENTION = ["closed", "declined", "withdrawn", "offer_declined", "joined"];
 
+function auditFromRow(row) {
+  return {
+    seq: Number(row.seq),
+    id: row.id,
+    actorEmail: row.actor_email,
+    actorRole: row.actor_role,
+    action: row.action,
+    entityType: row.entity_type,
+    entityId: row.entity_id,
+    payload: parseJson(row.payload, null),
+    prevHash: row.prev_hash,
+    hash: row.hash,
+    createdAt: row.created_at,
+  };
+}
+
 export function createRecruitmentStore(db) {
   const all = async (sql, ...params) => {
     const result = await db.prepare(sql).bind(...params).all();
@@ -636,20 +652,19 @@ export function createRecruitmentStore(db) {
       );
       return Number(row?.total ?? 0);
     },
-    async deleteApplication(id) {
-      const statements = [
-        "DELETE FROM rec_audit_event WHERE entity_type = 'application' AND entity_id = ?",
-      ];
+    async deleteApplication(id, nowIso = new Date().toISOString()) {
       // Audit rows are deliberately kept: erasure removes personal data, and
-      // the audit trail carries only the reference. Do not delete them.
-      void statements;
+      // the audit trail carries only the reference. Privacy request rows are
+      // also kept as compliance evidence, detached from the erased application.
+      // Everything runs in one D1 batch, so a failure rolls the whole erase
+      // back and a retry starts from the same intact state.
       const runAll = [
+        ["UPDATE rec_privacy_request SET application_id = NULL, updated_at = ? WHERE application_id = ?", nowIso, id],
         ["DELETE FROM rec_interview_feedback WHERE interview_id IN (SELECT id FROM rec_interview WHERE application_id = ?)", id],
         ["DELETE FROM rec_interview WHERE application_id = ?", id],
         ["DELETE FROM rec_decision WHERE application_id = ?", id],
         ["DELETE FROM rec_offer WHERE application_id = ?", id],
         ["DELETE FROM rec_communication WHERE application_id = ?", id],
-        ["DELETE FROM rec_privacy_request WHERE application_id = ?", id],
         ["DELETE FROM rec_application_event WHERE application_id = ?", id],
         ["DELETE FROM rec_application_artifact WHERE application_id = ?", id],
         [
@@ -676,7 +691,7 @@ export function createRecruitmentStore(db) {
         ["DELETE FROM rec_application WHERE id = ?", id],
       ];
       const results = await db.batch(
-        runAll.map(([sql, param]) => db.prepare(sql).bind(param)),
+        runAll.map(([sql, ...params]) => db.prepare(sql).bind(...params)),
       );
       return Number(results[results.length - 1]?.meta?.changes ?? 0) > 0;
     },
@@ -1363,41 +1378,72 @@ export function createRecruitmentStore(db) {
     },
 
     // ---------- audit (hash-chained, append-only) ----------
+    //
+    // Each event names its own `seq` explicitly. Two concurrent appends read
+    // the same tail, but only one can insert that `seq`; the loser gets a
+    // constraint error and retries from the new tail. The hash covers `seq`
+    // (v2), so reordering or removing a row breaks verification too. Old v1
+    // rows (hashed without `seq`) stay verifiable.
     async appendAudit(entry) {
-      const previous = await one(
-        "SELECT hash FROM rec_audit_event ORDER BY seq DESC LIMIT 1",
-      );
-      const prevHash = previous?.hash ?? "genesis";
-      const payload = entry.payload ?? null;
-      const canonical = JSON.stringify([
-        prevHash,
-        entry.actorEmail,
-        entry.actorRole,
-        entry.action,
-        entry.entityType,
-        entry.entityId,
-        payload,
-        entry.createdAt,
-      ]);
-      const hash = await sha256Hex(canonical);
       const id = entry.id ?? crypto.randomUUID();
-      await run(
-        `INSERT INTO rec_audit_event
-          (id, actor_email, actor_role, action, entity_type, entity_id,
-           payload, prev_hash, hash, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id,
-        entry.actorEmail,
-        entry.actorRole,
-        entry.action,
-        entry.entityType,
-        entry.entityId,
-        payload === null ? null : JSON.stringify(payload),
-        prevHash,
-        hash,
-        entry.createdAt,
-      );
-      return { id, hash, prevHash };
+      const payload = entry.payload ?? null;
+      const payloadText = payload === null ? null : JSON.stringify(payload);
+      // One writer wins each round, so N concurrent writers may need up to N
+      // rounds. The cap leaves headroom and the small jitter spreads retries.
+      const maxAttempts = 64;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const tail = await one(
+          "SELECT seq, hash FROM rec_audit_event ORDER BY seq DESC LIMIT 1",
+        );
+        const seq = (tail ? Number(tail.seq) : 0) + 1;
+        const prevHash = tail?.hash ?? "genesis";
+        const canonical = JSON.stringify([
+          "v2",
+          prevHash,
+          seq,
+          entry.actorEmail,
+          entry.actorRole,
+          entry.action,
+          entry.entityType,
+          entry.entityId,
+          payload,
+          entry.createdAt,
+        ]);
+        const hash = await sha256Hex(canonical);
+        try {
+          await run(
+            `INSERT INTO rec_audit_event
+              (seq, id, actor_email, actor_role, action, entity_type, entity_id,
+               payload, prev_hash, hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            seq,
+            id,
+            entry.actorEmail,
+            entry.actorRole,
+            entry.action,
+            entry.entityType,
+            entry.entityId,
+            payloadText,
+            prevHash,
+            hash,
+            entry.createdAt,
+          );
+          return { id, hash, prevHash, seq };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (
+            attempt + 1 < maxAttempts &&
+            /constraint failed|UNIQUE|PRIMARY KEY/i.test(message)
+          ) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, Math.floor(Math.random() * 4)),
+            );
+            continue;
+          }
+          throw error;
+        }
+      }
+      throw new Error("audit_append_conflict");
     },
     async listAudit(limit = 100, offset = 0) {
       const rows = await all(
@@ -1405,19 +1451,81 @@ export function createRecruitmentStore(db) {
         Math.min(500, Math.max(1, Number(limit) || 100)),
         Math.max(0, Number(offset) || 0),
       );
-      return rows.map((row) => ({
-        seq: Number(row.seq),
-        id: row.id,
-        actorEmail: row.actor_email,
-        actorRole: row.actor_role,
-        action: row.action,
-        entityType: row.entity_type,
-        entityId: row.entity_id,
-        payload: parseJson(row.payload, null),
-        prevHash: row.prev_hash,
-        hash: row.hash,
-        createdAt: row.created_at,
-      }));
+      return rows.map(auditFromRow);
+    },
+    async verifyAudit() {
+      const pageSize = 500;
+      let offset = 0;
+      let prevHash = "genesis";
+      let count = 0;
+      let legacyCount = 0;
+      while (true) {
+        const raw = await all(
+          "SELECT * FROM rec_audit_event ORDER BY seq ASC LIMIT ? OFFSET ?",
+          pageSize,
+          offset,
+        );
+        for (const row of raw) {
+          const event = auditFromRow(row);
+          if (event.prevHash !== prevHash) {
+            return {
+              valid: false,
+              count,
+              legacyCount,
+              brokenAtId: event.id,
+              brokenAtSeq: event.seq,
+              reason: "missing_predecessor",
+            };
+          }
+          const v2 = await sha256Hex(
+            JSON.stringify([
+              "v2",
+              prevHash,
+              event.seq,
+              event.actorEmail,
+              event.actorRole,
+              event.action,
+              event.entityType,
+              event.entityId,
+              event.payload,
+              event.createdAt,
+            ]),
+          );
+          if (event.hash === v2) {
+            // current hash format
+          } else {
+            const v1 = await sha256Hex(
+              JSON.stringify([
+                prevHash,
+                event.actorEmail,
+                event.actorRole,
+                event.action,
+                event.entityType,
+                event.entityId,
+                event.payload,
+                event.createdAt,
+              ]),
+            );
+            if (event.hash === v1) {
+              legacyCount += 1;
+            } else {
+              return {
+                valid: false,
+                count,
+                legacyCount,
+                brokenAtId: event.id,
+                brokenAtSeq: event.seq,
+                reason: "hash_mismatch",
+              };
+            }
+          }
+          prevHash = event.hash;
+          count += 1;
+        }
+        offset += raw.length;
+        if (raw.length < pageSize) break;
+      }
+      return { valid: true, count, legacyCount, headHash: prevHash };
     },
 
     async takeRateToken(bucket, windowStart) {

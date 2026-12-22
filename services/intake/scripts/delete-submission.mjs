@@ -96,25 +96,40 @@ export async function findExpired({
     throw new Error("A positive retention window in days is required.");
   }
 
-  const url = `${new URL(origin).origin}/api/intake?limit=${encodeURIComponent(String(limit))}`;
-  const response = await fetcher(url, {
-    headers: { authorization: `Bearer ${token}` },
-    cache: "no-store",
-  });
-  if (response.status === 401) {
-    throw new Error("The intake service rejected the operator token (401).");
-  }
-  if (!response.ok) {
-    throw new Error(`Listing submissions failed with HTTP ${response.status}.`);
-  }
-
-  const body = await response.json().catch(() => ({}));
+  const base = new URL(origin).origin;
+  const pageSize = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 200)));
+  // The server caps `offset` at 100000; stop there with an explicit error
+  // instead of silently missing records past the cap.
+  const maxOffset = 100_000;
   const cutoff = Date.now() - olderThanDays * 24 * 60 * 60 * 1000;
-  const rows = Array.isArray(body?.rows) ? body.rows : [];
-  return rows.filter((row) => {
-    const createdAt = Date.parse(String(row.created_at ?? row.createdAt ?? ""));
-    return Number.isFinite(createdAt) && createdAt < cutoff;
-  });
+  const expired = [];
+  for (let offset = 0; ; ) {
+    if (offset > maxOffset) {
+      throw new Error(
+        `The retention scan reached the server's offset limit (${maxOffset}). Not every submission was checked.`,
+      );
+    }
+    const url = `${base}/api/intake?limit=${encodeURIComponent(String(pageSize))}&offset=${encodeURIComponent(String(offset))}`;
+    const response = await fetcher(url, {
+      headers: { authorization: `Bearer ${token}` },
+      cache: "no-store",
+    });
+    if (response.status === 401) {
+      throw new Error("The intake service rejected the operator token (401).");
+    }
+    if (!response.ok) {
+      throw new Error(`Listing submissions failed with HTTP ${response.status}.`);
+    }
+    const body = await response.json().catch(() => ({}));
+    const rows = Array.isArray(body?.rows) ? body.rows : [];
+    for (const row of rows) {
+      const createdAt = Date.parse(String(row.created_at ?? row.createdAt ?? ""));
+      if (Number.isFinite(createdAt) && createdAt < cutoff) expired.push(row);
+    }
+    offset += rows.length;
+    if (rows.length < pageSize) break;
+  }
+  return expired;
 }
 
 /**

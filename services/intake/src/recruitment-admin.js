@@ -180,6 +180,9 @@ async function resolveActor(request, deps) {
     return { error: json(401, { ok: false, error: "unauthorized" }) };
   }
   if (session.email === deps.adminAuth.ownerEmail) {
+    if ((session.role ?? "owner") !== "owner") {
+      return { error: json(401, { ok: false, error: "unauthorized" }) };
+    }
     return { actor: { email: session.email, role: "owner", isOwner: true } };
   }
   const staff = await deps.rec.findStaffByEmail(session.email);
@@ -322,6 +325,96 @@ function slugify(title) {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 80);
+}
+
+/**
+ * Returns the newest adjudication that still covers the current evidence.
+ *
+ * An adjudication only counts when it was recorded at or after the newest
+ * active scorecard and gate change and names every active scorecard. A later
+ * scorecard, amendment or gate therefore needs a new adjudication.
+ */
+function findFreshAdjudication({ adjudications, cards, gates }) {
+  if (!Array.isArray(adjudications) || adjudications.length === 0) return null;
+  const activeIds = new Set(cards.map((card) => card.id));
+  const evidenceTimes = [
+    ...cards.map((card) => Date.parse(card.createdAt ?? card.submittedAt ?? "")),
+    ...gates.map((gate) => Date.parse(gate.updatedAt ?? gate.createdAt ?? "")),
+  ].filter((value) => Number.isFinite(value));
+  const latestEvidenceAt = evidenceTimes.length > 0 ? Math.max(...evidenceTimes) : 0;
+  const ordered = [...adjudications].sort(
+    (a, b) => (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0),
+  );
+  for (let index = ordered.length - 1; index >= 0; index -= 1) {
+    const adjudication = ordered[index];
+    const createdAt = Date.parse(adjudication.createdAt);
+    if (!Number.isFinite(createdAt) || createdAt < latestEvidenceAt) break;
+    const resolved = new Set(adjudication.resolvedScorecardIds ?? []);
+    let coversAll = true;
+    for (const id of activeIds) {
+      if (!resolved.has(id)) {
+        coversAll = false;
+        break;
+      }
+    }
+    if (coversAll) return adjudication;
+  }
+  return null;
+}
+
+/** First run that has at least one active scorecard, with its gates and summary. */
+async function evaluateApplicationRuns(rec, applicationId) {
+  const runs = await rec.listRunsByApplication(applicationId);
+  for (const run of runs) {
+    const cards = await rec.listScorecards(run.id, { activeOnly: true });
+    if (cards.length === 0) continue;
+    const gates = await rec.listGates(run.id);
+    const adjudications = await rec.listAdjudications(run.id);
+    const rubric = await rec.findRubricById(run.rubricVersionId);
+    const summary = summarizeRun({
+      scorecards: cards,
+      gates,
+      rubric: rubric ? { criteria: rubric.criteria, bands: rubric.bands } : null,
+    });
+    const confirmed = gates.filter((gate) => gate.status === "confirmed");
+    return {
+      run,
+      cards,
+      gates,
+      confirmed,
+      summary,
+      adjudication: findFreshAdjudication({ adjudications, cards, gates }),
+    };
+  }
+  return null;
+}
+
+/** Returns a 409 payload when a hire decision or offer is blocked, else null. */
+function decisionBlock(evaluated) {
+  if (!evaluated) {
+    return { status: 409, body: { ok: false, error: "evaluation_required" } };
+  }
+  if (evaluated.confirmed.length > 0 && !evaluated.adjudication) {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        error: "critical_gate_confirmed",
+        gates: evaluated.confirmed.map((gate) => gate.code),
+      },
+    };
+  }
+  if (!evaluated.adjudication && evaluated.summary.requiresAdjudication) {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        error: "adjudication_required",
+        flags: evaluated.summary.flags.map((flag) => flag.code),
+      },
+    };
+  }
+  return null;
 }
 
 async function buildRunDetail(rec, runId) {
@@ -1123,27 +1216,13 @@ async function handleApplications(request, deps, url, segments) {
     if (rationale.length < 20 || rationale.length > 4000) {
       return json(400, { ok: false, error: "invalid", fields: { rationale: "Give at least 20 characters of rationale." } });
     }
-    const runs = await deps.rec.listRunsByApplication(id);
-    let evaluated = null;
-    for (const run of runs) {
-      const cards = await deps.rec.listScorecards(run.id, { activeOnly: true });
-      if (cards.length > 0) {
-        evaluated = { run, cards };
-        break;
-      }
-    }
+    const evaluated = await evaluateApplicationRuns(deps.rec, id);
     if (!evaluated) {
       return json(409, { ok: false, error: "evaluation_required" });
     }
-    const gates = await deps.rec.listGates(evaluated.run.id);
-    const adjudications = await deps.rec.listAdjudications(evaluated.run.id);
-    const confirmed = gates.filter((gate) => gate.status === "confirmed");
-    if (recommendation === "hire" && confirmed.length > 0 && adjudications.length === 0) {
-      return json(409, {
-        ok: false,
-        error: "critical_gate_confirmed",
-        gates: confirmed.map((gate) => gate.code),
-      });
+    if (recommendation === "hire") {
+      const blocked = decisionBlock(evaluated);
+      if (blocked) return json(blocked.status, blocked.body);
     }
     const nowIso = new Date(deps.now).toISOString();
     const decisionId = crypto.randomUUID();
@@ -1192,10 +1271,23 @@ async function handleApplications(request, deps, url, segments) {
     if (!["decision_pending", "offer"].includes(application.status)) {
       return json(409, { ok: false, error: "invalid_transition", from: application.status });
     }
+    const decisions = await deps.rec.listDecisions(id);
+    const latestDecision = decisions[decisions.length - 1] ?? null;
+    if (!latestDecision || latestDecision.recommendation !== "hire") {
+      return json(409, { ok: false, error: "hire_decision_required" });
+    }
+    const evaluatedForOffer = await evaluateApplicationRuns(deps.rec, id);
+    const blockedOffer = decisionBlock(evaluatedForOffer);
+    if (blockedOffer) return json(blockedOffer.status, blockedOffer.body);
     const amountRaw = read.body.compensationAmount;
     let compensationAmount = null;
     if (amountRaw !== null && amountRaw !== undefined && amountRaw !== "") {
-      if (typeof amountRaw !== "number" || !Number.isInteger(amountRaw) || amountRaw < 0) {
+      if (
+        typeof amountRaw !== "number" ||
+        !Number.isInteger(amountRaw) ||
+        amountRaw < 0 ||
+        amountRaw > 1_000_000_000
+      ) {
         return json(400, { ok: false, error: "invalid_compensation" });
       }
       compensationAmount = amountRaw;
@@ -1235,14 +1327,32 @@ async function handleApplications(request, deps, url, segments) {
     if (artifacts.length > 0 && !deps.attachments) {
       return json(503, { ok: false, error: "unavailable" });
     }
+    // Objects are removed first and object deletion is idempotent, so a failed
+    // database step leaves every row intact and a retry is safe. The rows are
+    // removed in one atomic batch; a failure rolls the batch back.
     for (const artifact of artifacts) {
       try {
         await deps.attachments.delete(artifact.objectKey);
       } catch {
-        return json(500, { ok: false, error: "unavailable" });
+        return json(503, {
+          ok: false,
+          error: "erasure_incomplete",
+          stage: "objects",
+          retryable: true,
+        });
       }
     }
-    const deleted = await deps.rec.deleteApplication(id);
+    let deleted;
+    try {
+      deleted = await deps.rec.deleteApplication(id, new Date(deps.now).toISOString());
+    } catch {
+      return json(503, {
+        ok: false,
+        error: "erasure_incomplete",
+        stage: "database",
+        retryable: true,
+      });
+    }
     if (!deleted) return json(404, { ok: false, error: "not_found" });
     await audit(deps, auth.actor, "application_erased", "application", application.reference, {
       artifacts: artifacts.length,
@@ -1392,7 +1502,7 @@ async function handleRuns(request, deps, segments) {
   }
 
   if (action === "assignments") {
-    const auth = await authorize(request, deps, "assessment:write");
+    const auth = await authorize(request, deps, "reviewer:assign");
     if (auth.denied) return auth.denied;
     const read = await readJsonBody(request);
     if (read.error) return read.error;
@@ -1452,6 +1562,9 @@ async function handleRuns(request, deps, segments) {
     const assignment = await deps.rec.findAssignment(runId, auth.actor.email);
     if (!assignment) {
       return json(403, { ok: false, error: "not_assigned" });
+    }
+    if (assignment.assignmentRole !== "reviewer") {
+      return json(403, { ok: false, error: "reviewer_role_required" });
     }
     const rubric = await deps.rec.findRubricById(run.rubricVersionId);
     if (!rubric) return json(503, { ok: false, error: "rubric_unavailable" });
@@ -1537,6 +1650,9 @@ async function handleRuns(request, deps, segments) {
     if (!assignment) {
       return json(403, { ok: false, error: "not_assigned" });
     }
+    if (assignment.assignmentRole !== "reviewer") {
+      return json(403, { ok: false, error: "reviewer_role_required" });
+    }
     const checked = validateCriticalGate(read.body);
     if (!checked.ok) {
       return json(400, { ok: false, error: "invalid_gate", details: checked.errors });
@@ -1573,11 +1689,31 @@ async function handleRuns(request, deps, segments) {
     if (!EMAIL_PATTERN.test(adjudicatorEmail)) {
       return json(400, { ok: false, error: "invalid_adjudicator" });
     }
+    // The adjudicator must be assigned to this run with the adjudicator role
+    // and must still be active staff (or the owner).
+    const adjudicatorAssignment = await deps.rec.findAssignment(runId, adjudicatorEmail);
+    if (!adjudicatorAssignment || adjudicatorAssignment.assignmentRole !== "adjudicator") {
+      return json(400, { ok: false, error: "adjudicator_not_assigned" });
+    }
+    if (adjudicatorEmail !== deps.adminAuth.ownerEmail) {
+      const adjudicatorStaff = await deps.rec.findStaffByEmail(adjudicatorEmail);
+      if (
+        !adjudicatorStaff ||
+        adjudicatorStaff.status !== "active" ||
+        !["owner", "editor"].includes(adjudicatorStaff.role)
+      ) {
+        return json(400, { ok: false, error: "invalid_adjudicator" });
+      }
+    }
     const outcome = cleanString(read.body.outcome).slice(0, 60);
     if (outcome.length < 2) {
       return json(400, { ok: false, error: "invalid_outcome" });
     }
     const active = await deps.rec.listScorecards(runId, { activeOnly: true });
+    // Independence: someone who scored this run cannot adjudicate it.
+    if (active.some((card) => card.reviewerEmail === adjudicatorEmail)) {
+      return json(409, { ok: false, error: "adjudicator_conflict" });
+    }
     let finalScore = null;
     if (read.body.finalScore !== undefined && read.body.finalScore !== null) {
       const value = Number(read.body.finalScore);
@@ -1631,6 +1767,9 @@ async function handleGatesUpdate(request, deps, gateId) {
   const assignment = await deps.rec.findAssignment(gate.runId, auth.actor.email);
   if (!assignment) {
     return json(403, { ok: false, error: "not_assigned" });
+  }
+  if (assignment.assignmentRole !== "reviewer") {
+    return json(403, { ok: false, error: "reviewer_role_required" });
   }
   const read = await readJsonBody(request);
   if (read.error) return read.error;
@@ -1764,6 +1903,14 @@ async function handleOffers(request, deps, offerId, action) {
     if (application.status !== "decision_pending") {
       return json(409, { ok: false, error: "invalid_transition", from: application.status });
     }
+    const decisions = await deps.rec.listDecisions(application.id);
+    const latestDecision = decisions[decisions.length - 1] ?? null;
+    if (!latestDecision || latestDecision.recommendation !== "hire") {
+      return json(409, { ok: false, error: "hire_decision_required" });
+    }
+    const evaluated = await evaluateApplicationRuns(deps.rec, application.id);
+    const blockedOffer = decisionBlock(evaluated);
+    if (blockedOffer) return json(blockedOffer.status, blockedOffer.body);
     const updated = await deps.rec.updateOffer(
       offerId,
       { status: "issued", issuedBy: auth.actor.email, issuedAt: nowIso },
@@ -2085,22 +2232,44 @@ async function handleAuditList(request, deps, url) {
   const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100));
   const offset = Math.min(1_000_000, Math.max(0, Number(url.searchParams.get("offset") ?? 0) || 0));
   const events = await deps.rec.listAudit(limit, offset);
-  return json(200, { ok: true, count: events.length, events });
+  const body = { ok: true, count: events.length, events };
+  if (url.searchParams.get("verify") === "1" && typeof deps.rec.verifyAudit === "function") {
+    body.integrity = await deps.rec.verifyAudit();
+  }
+  return json(200, body);
 }
 
 async function handleExport(request, deps) {
   if (request.method !== "POST") return methodNotAllowed("POST");
   const auth = await authorize(request, deps, "application:delete");
   if (auth.denied) return auth.denied;
-  const listed = await deps.rec.listApplications({ limit: 200, offset: 0 });
+  // Walk every page instead of exporting only the newest 200 records. The cap
+  // protects Worker memory; if it is reached the response says so explicitly.
+  const pageSize = 200;
+  const maxApplications = 20_000;
   const applications = [];
-  for (const row of listed.rows) {
-    const detail = await buildApplicationDetail(deps.rec, row.id);
-    if (detail) applications.push(detail);
+  let total = 0;
+  let offset = 0;
+  let truncated = false;
+  while (true) {
+    const listed = await deps.rec.listApplications({ limit: pageSize, offset });
+    total = Number(listed.total ?? listed.rows.length);
+    for (const row of listed.rows) {
+      const detail = await buildApplicationDetail(deps.rec, row.id);
+      if (detail) applications.push(detail);
+    }
+    offset += listed.rows.length;
+    if (listed.rows.length < pageSize || offset >= total) break;
+    if (applications.length >= maxApplications) {
+      truncated = true;
+      break;
+    }
   }
   const vacancies = await listVacanciesWithEvents(deps.rec);
   await audit(deps, auth.actor, "sensitive_export", "recruitment", "export", {
     applications: applications.length,
+    total,
+    truncated,
     vacancies: vacancies.length,
   });
   return json(200, {
@@ -2108,6 +2277,8 @@ async function handleExport(request, deps) {
     exportedAt: new Date(deps.now).toISOString(),
     vacancies,
     applications,
+    total,
+    truncated,
   });
 }
 

@@ -39,12 +39,13 @@ are returned only when actually recorded and confirmed.
 ## Internal admin API
 
 All routes are under `/api/admin/careers/*` and require the `__Host-ovanite_admin`
-session cookie. State-changing requests also require the session CSRF token.
+session cookie. State-changing requests must also be same-origin and carry the
+`x-ovanite-admin: 1` header (the cookie is `SameSite=Strict`).
 
 | Role | Can |
 | --- | --- |
-| `owner` | Everything (`*`): publish, staff, decisions, offers, erasure |
-| `editor` | Review and workflow work: applications, assessments, scorecards, gates, interviews, comms; no publish, staff, decision, offer or erase |
+| `owner` | Everything (`*`): publish, staff, reviewer assignment, decisions, offers, erasure |
+| `editor` | Review and workflow work: applications, assessments, scorecards, gates, interviews, comms; no publish, staff, reviewer assignment, decision, offer or erase |
 | `viewer` | Read-only |
 
 The owner signs in at `/admin` with `therealabhijeetjain@gmail.com` and a
@@ -65,15 +66,26 @@ session and returns `401` without one.
 - Vacancy status: `draft → pending_approval → published → paused → closed → archived`.
   Drafts never appear on public routes.
 - Applications follow a fixed state machine with per-target permissions.
-- An assessment must be invited before a submission. A scorecard or critical
-  gate requires the reviewer to be assigned to that run; the owner is not
-  exempt and must assign themselves first.
+- An assessment must be invited before a submission. Only the owner can assign
+  reviewers or adjudicators (`reviewer:assign`). A scorecard or critical gate
+  requires an assignment with role `reviewer` to that run; the owner is not
+  exempt and must assign themselves first. An adjudicator assignment cannot
+  submit scorecards or gates.
 - Scorecards are immutable; corrections are revision amendments.
 - Critical gates cannot be offset by score. A confirmed critical gate blocks a
-  hiring recommendation until adjudicated by two reviewers; disagreement is
-  flagged explicitly.
-- A hiring recommendation needs at least one scorecard and no unadjudicated
-  confirmed critical gate.
+  hiring recommendation until an adjudication is recorded; reviewer disagreement,
+  conflicting gates, missing evidence and a review with fewer than two scorecards
+  are flagged explicitly and also require adjudication before a hiring
+  recommendation.
+- An adjudication only counts when its adjudicator is assigned to the run with
+  role `adjudicator`, is active staff (or the owner) and did not score the run.
+  It also only counts while it is fresh: it must be recorded at or after the
+  newest active scorecard and gate change and must name every active scorecard.
+  A later scorecard, amendment or gate needs a new adjudication.
+- A hiring recommendation needs at least one scorecard and, when the run summary
+  requires adjudication, a fresh adjudication. An offer can only be created or
+  issued after a recorded `hire` recommendation and the same fresh adjudication
+  checks.
 - Offers move `draft → issued → accepted | declined` and require owner rights.
 - Scoring is advisory. AI never makes or scores decisions; humans enter every
   rating and note.
@@ -82,9 +94,22 @@ session and returns `401` without one.
 ## Audit and privacy
 
 Every admin mutation appends to `rec_audit_event`, a hash chain over canonical
-JSON (`seq`, `prev_hash`, `hash`). Tampering with a row breaks chain
-verification in the Privacy/Audit tab. Erasure removes application rows and
-their R2 objects; staff and privacy controls are owner-only.
+JSON (`prev_hash`, `hash`) that also covers the explicit sequence number `seq`.
+Each append claims the next `seq`; a concurrent writer that loses the insert
+race retries from the new tail, so the chain cannot fork. Older rows hashed
+without `seq` stay verifiable. `GET /api/admin/careers/audit?verify=1` returns
+`integrity` from a full chain walk (`valid`, `count`, `legacyCount`,
+`brokenAtSeq`, `reason`). The Audit tab lists the newest events; the owner can
+request the integrity result.
+
+Erasure removes the R2 objects first (object deletion is idempotent), then
+removes all application, assessment, interview, decision, offer and
+communication rows in one atomic D1 batch. If the database step fails the batch
+rolls back, the rows stay intact, the call returns `503 erasure_incomplete`
+with `retryable: true`, and a retry is safe. The audit trail and the
+`rec_privacy_request` rows are kept: privacy requests are detached from the
+erased application (`application_id = NULL`) as compliance evidence. Staff and
+privacy controls are owner-only.
 
 Candidate communications are stored in-portal (`channel=portal`,
 `deliveryStatus=not_sent`, `failureReason=email_not_configured`) because no email
@@ -107,11 +132,12 @@ Seed vacancies carry a stored compensation expectation of ₹50,000/month with
 These stay unconfirmed and non-public until the owner explicitly sets and
 confirms them. Do not invent or imply them.
 
-## Retakes and resubmission
+## Resubmission
 
-A candidate may retake an assessment only when a reviewer records a retake
-invitation; the run history keeps earlier submissions. Duplicate identical
-applications are detected and reported as `duplicate` rather than stored twice.
+Duplicate identical applications are detected and reported as `duplicate`
+rather than stored twice. A retake workflow (a reviewer issuing a new assessment
+run and telling the candidate) is not implemented in the dashboard yet; do not
+promise retakes to candidates until it is.
 
 ## Configuration
 

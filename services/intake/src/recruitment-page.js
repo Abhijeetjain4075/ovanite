@@ -850,7 +850,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     detail.assignments.forEach(function (a) {
       box.appendChild(h("p", { className: "muted", text: a.reviewerEmail + " · " + a.assignmentRole + " · assigned by " + a.assignedBy }));
     });
-    if (can("assessment:write") && run.status !== "completed" && run.status !== "cancelled") {
+    if (can("reviewer:assign") && run.status !== "completed" && run.status !== "cancelled") {
       var reviewerEmail = textInput("reviewerEmail", "", "email");
       var role = selectInput("assignmentRole", "reviewer", [{ value: "reviewer", label: "reviewer" }, { value: "adjudicator", label: "adjudicator" }]);
       var assignButton = h("button", { type: "button", className: "small", text: "Assign reviewer" });
@@ -911,7 +911,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
       box.appendChild(h("div", { className: "message", text: cardScore.reviewerEmail + " · revision " + cardScore.revision + " · total " + cardScore.total + "/100\\n" + lines.join("\\n") + (cardScore.notes ? "\\nNotes: " + cardScore.notes : "") }));
     });
 
-    var myAssignment = detail.assignments.some(function (a) { return a.reviewerEmail === me.actor.email; });
+    var myAssignment = detail.assignments.some(function (a) { return a.reviewerEmail === me.actor.email && a.assignmentRole === "reviewer"; });
     if (can("scorecard:write") && myAssignment && ["submitted", "reviewing"].includes(run.status)) {
       box.appendChild(renderScorecardForm(run, detail));
     }
@@ -919,7 +919,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     box.appendChild(h("h4", { text: "Critical gates (" + detail.gates.length + ")" }));
     detail.gates.forEach(function (gate) {
       var wrap = h("div", { className: "message", text: gate.code + " · " + gate.severity + " · " + gate.status + " · " + gate.reviewerEmail + "\\nFinding: " + gate.finding + "\\nEvidence: " + gate.evidence + (gate.resolutionNote ? "\\nResolution: " + gate.resolutionNote : "") });
-      if (can("gate:write") && (myAssignment || me.actor.isOwner)) {
+      if (can("gate:write") && myAssignment) {
         var statusSel = selectInput("status", gate.status, ["open", "confirmed", "cleared", "dismissed"].map(function (v) { return { value: v, label: v }; }));
         var noteInput = textInput("resolutionNote", gate.resolutionNote || "");
         var update = h("button", { type: "button", className: "small", text: "Update gate" });
@@ -935,7 +935,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
       box.appendChild(wrap);
     });
 
-    if (can("gate:write") && (myAssignment || me.actor.isOwner) && run.status !== "cancelled") {
+    if (can("gate:write") && myAssignment && run.status !== "cancelled") {
       var code = selectInput("code", "fabricated_evidence", ["unauthorised_data_access", "secret_exposure", "severe_security_weakness", "nonfunctional_primary_workflow", "fabricated_evidence", "misrepresented_ownership", "confidential_third_party_work"].map(function (v) { return { value: v, label: v }; }));
       var severity = selectInput("severity", "high", ["low", "medium", "high", "critical"].map(function (v) { return { value: v, label: v }; }));
       var finding = textArea("finding", "", 2);
@@ -974,7 +974,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
           await renderApplications();
         }, recordAdj);
       });
-      box.appendChild(h("div", { className: "sub" }, h("h4", { text: "Record third-reviewer adjudication" }), h("div", { className: "row" }, h("div", null, h("label", { text: "Adjudicator email" }), adjEmail), h("div", null, h("label", { text: "Outcome" }), outcome)), labelInput("Rationale", rationale), recordAdj));
+      box.appendChild(h("div", { className: "sub" }, h("h4", { text: "Record third-reviewer adjudication" }), h("div", { className: "row" }, h("div", null, h("label", { text: "Adjudicator email (assigned adjudicator)" }), adjEmail), h("div", null, h("label", { text: "Outcome" }), outcome)), labelInput("Rationale", rationale), recordAdj));
     }
     return box;
   }

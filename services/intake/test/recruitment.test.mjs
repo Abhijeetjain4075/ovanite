@@ -63,11 +63,22 @@ function createD1() {
     };
   }
   return {
+    raw: db,
     prepare(sql) {
       return build(sql);
     },
     async batch(statements) {
-      return statements.map((statement) => statement.runSync());
+      // D1 runs a batch inside one transaction; mirror that so rollback
+      // behavior on failure is exercised by the tests.
+      db.exec("BEGIN");
+      try {
+        const results = statements.map((statement) => statement.runSync());
+        db.exec("COMMIT");
+        return results;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
     },
   };
 }
@@ -820,7 +831,14 @@ describe("recruitment admin authorization and workflow", () => {
     assert.equal(unassigned.response.status, 403);
     assert.equal(unassigned.data.error, "not_assigned");
 
-    // Assign both reviewers.
+    // Assign both reviewers. Only the owner may assign reviewers or adjudicators.
+    const editorAssign = await call(env, `/api/admin/careers/runs/${runId}/assignments`, {
+      method: "POST",
+      cookie: editorCookie,
+      admin: true,
+      body: { reviewerEmail: OWNER_EMAIL, assignmentRole: "reviewer" },
+    });
+    assert.equal(editorAssign.response.status, 403, JSON.stringify(editorAssign.data));
     for (const reviewerEmail of ["reviewer@example.test", OWNER_EMAIL]) {
       const assigned = await call(env, `/api/admin/careers/runs/${runId}/assignments`, {
         method: "POST",
@@ -830,6 +848,21 @@ describe("recruitment admin authorization and workflow", () => {
       });
       assert.equal(assigned.response.status, 201, JSON.stringify(assigned.data));
     }
+    // A third reviewer is added as staff and assigned as adjudicator.
+    const addThird = await call(env, "/api/admin/careers/staff", {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: { email: "third.reviewer@example.test", role: "editor" },
+    });
+    assert.equal(addThird.response.status, 201, JSON.stringify(addThird.data));
+    const adjudicatorAssign = await call(env, `/api/admin/careers/runs/${runId}/assignments`, {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: { reviewerEmail: "third.reviewer@example.test", assignmentRole: "adjudicator" },
+    });
+    assert.equal(adjudicatorAssign.response.status, 201, JSON.stringify(adjudicatorAssign.data));
     const duplicateAssign = await call(env, `/api/admin/careers/runs/${runId}/assignments`, {
       method: "POST",
       cookie: ownerCookie,
@@ -937,15 +970,32 @@ describe("recruitment admin authorization and workflow", () => {
     });
     assert.equal(editorDecision.response.status, 403);
 
+    const adjudicationBody = {
+      adjudicatorEmail: "third.reviewer@example.test",
+      outcome: "progress_with_conditions",
+      rationale: "Third reviewer verified the discrepancy and documented the resolution.",
+    };
+    const unassignedAdjudicator = await call(env, `/api/admin/careers/runs/${runId}/adjudicate`, {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: { ...adjudicationBody, adjudicatorEmail: "stranger@example.test" },
+    });
+    assert.equal(unassignedAdjudicator.response.status, 400, JSON.stringify(unassignedAdjudicator.data));
+    assert.equal(unassignedAdjudicator.data.error, "adjudicator_not_assigned");
+    const reviewerAdjudicator = await call(env, `/api/admin/careers/runs/${runId}/adjudicate`, {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: { ...adjudicationBody, adjudicatorEmail: "reviewer@example.test" },
+    });
+    assert.equal(reviewerAdjudicator.response.status, 400, JSON.stringify(reviewerAdjudicator.data));
+    assert.equal(reviewerAdjudicator.data.error, "adjudicator_not_assigned");
     const adjudication = await call(env, `/api/admin/careers/runs/${runId}/adjudicate`, {
       method: "POST",
       cookie: ownerCookie,
       admin: true,
-      body: {
-        adjudicatorEmail: "third.reviewer@example.test",
-        outcome: "progress_with_conditions",
-        rationale: "Third reviewer verified the discrepancy and documented the resolution.",
-      },
+      body: adjudicationBody,
     });
     assert.equal(adjudication.response.status, 201, JSON.stringify(adjudication.data));
     assert.equal(adjudication.data.adjudication.finalScore, 80);
@@ -958,6 +1008,50 @@ describe("recruitment admin authorization and workflow", () => {
     });
     assert.equal(decision.response.status, 201, JSON.stringify(decision.data));
     assert.equal(decision.data.decision.recommendation, "hire");
+
+    // A gate confirmed after an adjudication invalidates it: offers stay
+    // blocked until a new adjudication covers the new evidence.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const lateGate = await call(env, `/api/admin/careers/runs/${runId}/gates`, {
+      method: "POST",
+      cookie: editorCookie,
+      admin: true,
+      body: {
+        code: "secret_exposure",
+        severity: "critical",
+        finding: "A committed file appears to contain a live credential.",
+        evidence: "The repository history includes the credential in two commits.",
+        verification: "Checked the commit history and the file body.",
+      },
+    });
+    assert.equal(lateGate.response.status, 201, JSON.stringify(lateGate.data));
+    const confirmedLate = await call(env, `/api/admin/careers/gates/${lateGate.data.gate.id}`, {
+      method: "POST",
+      cookie: editorCookie,
+      admin: true,
+      body: { status: "confirmed", resolutionNote: "Confirmed from the repository history." },
+    });
+    assert.equal(confirmedLate.response.status, 200, JSON.stringify(confirmedLate.data));
+    const blockedOffer = await call(env, `/api/admin/careers/applications/${applicationId}/offers`, {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: { compensationAmount: 50000, compensationCurrency: "INR", engagementType: "full_time" },
+    });
+    assert.equal(blockedOffer.response.status, 409, JSON.stringify(blockedOffer.data));
+    assert.equal(blockedOffer.data.error, "critical_gate_confirmed");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const readjudication = await call(env, `/api/admin/careers/runs/${runId}/adjudicate`, {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: {
+        adjudicatorEmail: "third.reviewer@example.test",
+        outcome: "progress_with_conditions",
+        rationale: "Third reviewer confirmed the new gate is remediated and documented the evidence.",
+      },
+    });
+    assert.equal(readjudication.response.status, 201, JSON.stringify(readjudication.data));
 
     // Offer draft, issue, accept.
     const offerDraft = await call(env, `/api/admin/careers/applications/${applicationId}/offers`, {
@@ -1026,7 +1120,21 @@ describe("recruitment admin authorization and workflow", () => {
     const auditAfter = await rec.listAudit(20, 0);
     assert.equal(auditAfter[0].action, "sensitive_export");
 
-    // Erasure removes the application, artifacts and stored object, keeps audit.
+    // Erasure removes the application, artifacts and stored object, keeps audit
+    // and keeps the privacy request as compliance evidence, detached.
+    const privacyBeforeErase = await call(env, "/api/admin/careers/privacy", {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: {
+        applicationId,
+        requesterEmail: "candidate@example.test",
+        requestType: "deletion",
+        note: "Requested erasure after the hiring outcome.",
+      },
+    });
+    assert.equal(privacyBeforeErase.response.status, 201, JSON.stringify(privacyBeforeErase.data));
+    const privacyId = privacyBeforeErase.data.request.id;
     const objectsBefore = FILES.objects.size;
     assert.equal(objectsBefore, 1);
     const erased = await call(env, `/api/admin/careers/applications/${applicationId}/erase`, {
@@ -1043,6 +1151,12 @@ describe("recruitment admin authorization and workflow", () => {
     const auditFinal = await rec.listAudit(50, 0);
     assert.equal(auditFinal[0].action, "application_erased");
     assert.equal(JSON.stringify(auditFinal[0].payload).includes("candidate@example.test"), false);
+    const integrity = await rec.verifyAudit();
+    assert.equal(integrity.valid, true, JSON.stringify(integrity));
+    assert.equal(integrity.legacyCount, 0);
+    const privacyAfterErase = await rec.findPrivacyRequestById(privacyId);
+    assert.ok(privacyAfterErase);
+    assert.equal(privacyAfterErase.applicationId, null);
     const erasedStatus = await call(env, "/api/careers/status", {
       method: "POST",
       public: true,
@@ -1131,6 +1245,100 @@ describe("recruitment admin authorization and workflow", () => {
     assert.equal(js.status, 200);
     const css = await worker.fetch(makeRequest("/admin/assets/recruitment.css"), {});
     assert.equal(css.status, 200);
+  });
+
+  it("serializes concurrent audit appends and detects tampering", async () => {
+    const { env, DB } = createEnv();
+    // Force the schema first so the audit table exists on a clean database.
+    const ownerCookie = await ownerLogin(env);
+    assert.ok(ownerCookie);
+    const rec = createRecruitmentStore(DB);
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        rec.appendAudit({
+          actorEmail: "owner@example.test",
+          actorRole: "owner",
+          action: "concurrent_event",
+          entityType: "test",
+          entityId: String(index),
+          payload: { index },
+          createdAt: new Date().toISOString(),
+        }),
+      ),
+    );
+    assert.equal(new Set(results.map((row) => row.seq)).size, 12);
+    const integrity = await rec.verifyAudit();
+    assert.equal(integrity.valid, true, JSON.stringify(integrity));
+    assert.equal(integrity.count, results.length);
+    assert.equal(integrity.legacyCount, 0);
+
+    // Changing one stored payload breaks verification at that row.
+    await DB.prepare("UPDATE rec_audit_event SET payload = ? WHERE seq = 5")
+      .bind(JSON.stringify({ index: 999 }))
+      .run();
+    const tampered = await rec.verifyAudit();
+    assert.equal(tampered.valid, false);
+    assert.equal(tampered.reason, "hash_mismatch");
+    assert.equal(tampered.brokenAtSeq, 5);
+  });
+
+  it("keeps an application intact and retryable when the database erase step fails", async () => {
+    const { env, DB, FILES } = createEnv();
+    const ownerCookie = await ownerLogin(env);
+    await publishVacancy(env, ownerCookie);
+    const form = new FormData();
+    form.set("payload", JSON.stringify(validApplication({ email: "erase@example.test", fullName: "Erase Candidate" })));
+    form.set("files", new Blob([new TextEncoder().encode("# Notes\nErase me")], { type: "text/markdown" }), "NOTES.md");
+    const created = await call(env, "/api/careers/applications", { method: "POST", public: true, body: form });
+    assert.equal(created.response.status, 201, JSON.stringify(created.data));
+    const listed = await call(env, "/api/admin/careers/applications?q=Erase", { cookie: ownerCookie });
+    assert.equal(listed.response.status, 200, JSON.stringify(listed.data));
+    const applicationId = listed.data.applications[0].id;
+    const rec = createRecruitmentStore(DB);
+    const privacy = await call(env, "/api/admin/careers/privacy", {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: {
+        applicationId,
+        requesterEmail: "erase@example.test",
+        requestType: "deletion",
+        note: "Erase request.",
+      },
+    });
+    assert.equal(privacy.response.status, 201, JSON.stringify(privacy.data));
+
+    DB.raw
+      .prepare("CREATE TRIGGER fail_erase BEFORE DELETE ON rec_application BEGIN SELECT RAISE(ABORT, 'erase blocked'); END")
+      .run();
+    const failed = await call(env, `/api/admin/careers/applications/${applicationId}/erase`, {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: {},
+    });
+    assert.equal(failed.response.status, 503, JSON.stringify(failed.data));
+    assert.equal(failed.data.error, "erasure_incomplete");
+    assert.equal(failed.data.stage, "database");
+    assert.ok(await rec.findApplicationById(applicationId));
+    assert.equal((await rec.listApplicationArtifacts(applicationId)).length, 1);
+    assert.equal((await rec.findPrivacyRequestById(privacy.data.request.id)).applicationId, applicationId);
+
+    DB.raw.prepare("DROP TRIGGER fail_erase").run();
+    const retried = await call(env, `/api/admin/careers/applications/${applicationId}/erase`, {
+      method: "POST",
+      cookie: ownerCookie,
+      admin: true,
+      body: {},
+    });
+    assert.equal(retried.response.status, 200, JSON.stringify(retried.data));
+    assert.equal(FILES.objects.size, 0);
+    assert.equal(await rec.findApplicationById(applicationId), null);
+    const privacyAfter = await rec.findPrivacyRequestById(privacy.data.request.id);
+    assert.ok(privacyAfter);
+    assert.equal(privacyAfter.applicationId, null);
+    const integrity = await rec.verifyAudit();
+    assert.equal(integrity.valid, true, JSON.stringify(integrity));
   });
 });
 

@@ -502,6 +502,28 @@ describe("admin access control on a live local intake server", () => {
     assert.equal(joined.includes(TOTP_SECRET), false);
   });
 
+  it("claims a TOTP time step atomically when two logins use the same code", async (t) => {
+    const instance = await startInstance();
+    t.after(() => instance.close());
+    await waitForStepStart();
+    const code = await codeAt(0);
+    const [first, second] = await Promise.all([
+      request(instance.base, "/api/admin/login", {
+        method: "POST",
+        headers: adminHeaders(instance.base),
+        body: { email: OWNER_EMAIL, code },
+        ip: "203.0.113.71",
+      }),
+      request(instance.base, "/api/admin/login", {
+        method: "POST",
+        headers: adminHeaders(instance.base),
+        body: { email: OWNER_EMAIL, code },
+        ip: "203.0.113.72",
+      }),
+    ]);
+    assert.deepEqual([first.status, second.status].sort(), [200, 401]);
+  });
+
   it("enforces owner, editor, viewer and reviewer scope with invite expiry, revocation and brute-force limits", async (t) => {
     const instance = await startInstance();
     t.after(() => instance.close());
