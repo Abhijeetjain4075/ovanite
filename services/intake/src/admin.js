@@ -19,7 +19,14 @@
  *   - every decision writes an audit row (reference, file, decision, actor,
  *     time) and is mirrored best-effort; D1 remains authoritative.
  */
+import { readBoundedJson } from "./body.js";
 import { constantTimeEqual } from "./core.js";
+import {
+  recordRateFailure,
+  releaseRateSlot,
+  reserveRateSlot,
+  retryAfterSeconds,
+} from "./rate-limit.js";
 import {
   TotpConfigError,
   resolveTotpSecret,
@@ -148,28 +155,18 @@ async function readJsonBody(request) {
   if (!contentType.includes("application/json")) {
     return { error: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
-  const declared = Number(request.headers.get("content-length") ?? 0);
-  if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
-    return { error: json(413, { ok: false, error: "payload_too_large" }) };
-  }
-  let raw;
-  try {
-    raw = await request.text();
-  } catch {
-    return { error: json(400, { ok: false, error: "invalid_json" }) };
-  }
-  if (raw.length > MAX_JSON_BYTES) {
-    return { error: json(413, { ok: false, error: "payload_too_large" }) };
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return { error: json(400, { ok: false, error: "invalid_payload" }) };
+  const bounded = await readBoundedJson(request, MAX_JSON_BYTES);
+  if (!bounded.ok) {
+    if (bounded.reason === "too_large") {
+      return { error: json(413, { ok: false, error: "payload_too_large" }) };
     }
-    return { body: parsed };
-  } catch {
     return { error: json(400, { ok: false, error: "invalid_json" }) };
   }
+  const parsed = bounded.value;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { error: json(400, { ok: false, error: "invalid_payload" }) };
+  }
+  return { body: parsed };
 }
 
 async function authorizeAdmin(request, deps) {
@@ -228,28 +225,29 @@ export async function handleAdminLogin(request, deps) {
     Math.floor(now / LOGIN_LIMIT.windowMs) * LOGIN_LIMIT.windowMs;
   const key = await clientKey(request, deps, "admin-login");
   const bucket = `${key}:${windowStart}`;
-  if (typeof deps.store.readRateToken === "function") {
-    const failures = await deps.store.readRateToken(bucket);
-    if (failures >= LOGIN_LIMIT.max) {
-      return json(
-        429,
-        { ok: false, error: "rate_limited" },
-        {
-          "retry-after": String(
-            Math.max(
-              1,
-              Math.ceil((windowStart + LOGIN_LIMIT.windowMs - now) / 1000),
-            ),
-          ),
-        },
-      );
-    }
+  // Reserve a slot atomically before checking the credentials, so concurrent
+  // guesses cannot all pass the check before any failure is counted. The slot
+  // is released only when the login succeeds.
+  const reservation = await reserveRateSlot(
+    deps.store,
+    bucket,
+    windowStart,
+    LOGIN_LIMIT.max,
+  );
+  if (!reservation.allowed) {
+    return json(
+      429,
+      { ok: false, error: "rate_limited" },
+      {
+        "retry-after": String(
+          retryAfterSeconds(windowStart, LOGIN_LIMIT.windowMs, now),
+        ),
+      },
+    );
   }
 
   const failed = async () => {
-    if (typeof deps.store.takeRateToken === "function") {
-      await deps.store.takeRateToken(bucket, windowStart);
-    }
+    await recordRateFailure(deps.store, bucket, windowStart, reservation);
     return json(401, { ok: false, error: "invalid_credentials" });
   };
 
@@ -299,6 +297,7 @@ export async function handleAdminLogin(request, deps) {
       actor: deps.adminAuth.ownerEmail,
     }),
   );
+  await releaseRateSlot(deps.store, bucket, reservation);
   return json(
     200,
     { ok: true, email: deps.adminAuth.ownerEmail },

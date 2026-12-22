@@ -333,6 +333,39 @@ export function createD1Store(db) {
       return Number(results?.[1]?.meta?.changes ?? 0) > 0;
     },
 
+    /**
+     * Atomically reserves one slot in a fixed window. Returns `{ allowed,
+     * count }`; when the window is full no row is updated and `allowed` is
+     * false. Concurrent callers cannot pass the limit.
+     */
+    async claimRateToken(bucket, windowStart, max) {
+      const row = await db
+        .prepare(
+          `INSERT INTO intake_rate (bucket, window_start, count)
+           VALUES (?, ?, 1)
+           ON CONFLICT(bucket) DO UPDATE SET count = count + 1
+           WHERE count < ?
+           RETURNING count`,
+        )
+        .bind(bucket, windowStart, max)
+        .first();
+      if (!row) return { allowed: false, count: Number(max) };
+      const count = Number(row.count);
+      return { allowed: count <= Number(max), count };
+    },
+
+    /** Returns a reserved slot after a successful check; never goes below 0. */
+    async releaseRateToken(bucket) {
+      await db
+        .prepare(
+          `UPDATE intake_rate
+              SET count = CASE WHEN count > 0 THEN count - 1 ELSE 0 END
+            WHERE bucket = ?`,
+        )
+        .bind(bucket)
+        .run();
+    },
+
     /** Reads a counter without consuming it, so a lockout can be checked first. */
     async readRateToken(bucket) {
       const row = await db

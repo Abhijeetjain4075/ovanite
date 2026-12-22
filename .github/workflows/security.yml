@@ -12,6 +12,8 @@ on:
       - "apps/**"
       - "services/**"
       - "scripts/generate-backend-sbom.mjs"
+      - "scripts/scan-secrets.mjs"
+      - ".gitignore"
       - ".github/workflows/security.yml"
   push:
     branches: [main, mavis]
@@ -28,6 +30,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  secret-scan:
+    name: Repository secret and history scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The scanner walks every commit reachable from any ref so a secret
+          # committed and later removed is still caught.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - name: Run repository secret and forbidden-path scan
+        run: node scripts/scan-secrets.mjs
+
+      - name: Test the scan logic
+        run: node --test scripts/scan-secrets.test.mjs
+
   scan:
     name: Scan and SBOM for ${{ matrix.tree }}
     runs-on: ubuntu-latest

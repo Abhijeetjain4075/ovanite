@@ -20,6 +20,8 @@ that a service is deployed, financed, monitored or lawful.
 | Production preflight (owner principal, canister id, backend host, portal secrets) | Ready and armed | `node scripts/preflight-production.mjs --self-test` |
 | Participant portal typecheck, unit tests, build | Ready | Participant portal quality workflow |
 | Dependency, secret and configuration scanning | Ready | `security.yml`, Trivy `vuln,secret,misconfig` for all three trees, HIGH/CRITICAL, `ignore-unfixed` |
+| Repository secret and forbidden-path scan (tracked, history, credential shapes) | Ready | `security.yml` `secret-scan` job runs `scripts/scan-secrets.mjs` over full git history and its tests |
+| Intake service (forms and careers) | Deployed; mirror inactive | Production site `ovanite-intake-gn5iks.freebuff.site` with `DB`, `FILES`, `INTAKE_ADMIN_TOKEN`, `RATE_SALT`. `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are not set yet; see "Intake Supabase mirror secrets" below |
 | SBOM | Ready | CycloneDX artefacts for all three trees, weekly rescan |
 | Structured error tracking | Ready (code) | `server/_core/errorTracking.ts`; needs `RELEASE` and optionally `ERROR_WEBHOOK_URL` |
 | Metrics | Ready (code) | `/api/metrics` with bearer token; hidden without `METRICS_TOKEN` |
@@ -42,6 +44,7 @@ that a service is deployed, financed, monitored or lawful.
 | `node scripts/load-test.mjs …` | `load-test.yml` (manual) | A target that breaches p95 or error-rate objectives; the lane refuses a non-HTTPS target |
 | `pnpm --dir src/frontend exec playwright test` | `frontend-quality.yml` | A broken bundle, routing regression, or runtime-config failure |
 | Trivy scans | `security.yml` | HIGH/CRITICAL vulnerable dependency, committed secret, or insecure configuration |
+| `node scripts/scan-secrets.mjs` | `security.yml` (`secret-scan`) | A forbidden path or credential-shaped string in any tracked file or git history, or a known secret value in any commit |
 
 `--self-test` is the important one: CI asserts that the preflight **refuses** the
 current unconfigured repository. A gate that cannot fail is not a gate.
@@ -64,6 +67,47 @@ current unconfigured repository. A gate that cannot fail is not a gate.
    an uptime monitor, and a backup destination with a retention policy.
 7. **Repository governance** — required checks on `main`, owner-only approval, and
    secret scanning. These are settings, not files.
+8. **Intake Supabase mirror secrets** — `SUPABASE_URL` and
+   `SUPABASE_SERVICE_ROLE_KEY` in the production intake Worker. Without them the
+   off-host copy is inactive. See the next section.
+
+## Intake Supabase mirror secrets (production)
+
+The intake Worker mirrors submissions to Supabase only when both
+`SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are present in its deployed
+environment. A half-configured pair is ignored and logged as
+`intake_mirror_config_incomplete`; the service keeps working without a copy.
+
+Current production state (2026-12-22): the production intake site binds `DB`,
+`FILES`, `INTAKE_ADMIN_TOKEN` and `RATE_SALT` only. The mirror is **not active**
+until the owner adds the two secrets.
+
+Owner setup steps:
+
+1. Create (or open) the Supabase project. Apply
+   `services/intake/supabase/001_intake_mirror.sql` and then
+   `services/intake/supabase/002_intake_review.sql` once in the SQL editor. Both
+   are idempotent; `001` also creates the private `intake-attachments` bucket.
+2. Copy the project URL (`https://<project-ref>.supabase.co`) and the
+   `service_role` key from the Supabase dashboard (Project Settings → API). The
+   service-role key bypasses RLS: keep it server-side only.
+3. Add both values to the **production** environment of the intake site
+   (`17eabd31-52d9-4f99-9329-c0846adba139`) through the Sites panel
+   (production → Secrets), or with the Sites secret tool from a local file that
+   is never committed. Secret names: `SUPABASE_URL` and
+   `SUPABASE_SERVICE_ROLE_KEY`. Optional: `SUPABASE_BUCKET` (default
+   `intake-attachments`), `SUPABASE_MIRROR_QUOTA_BYTES` (default 800 MiB),
+   `SUPABASE_MIRROR=off` to pause copying.
+4. Deploy the intake service so the new bindings attach.
+5. Verify with the operator token: `GET /api/status` must report
+   `mirror.configured: true` and `mirror.reachable: true` (see
+   `services/intake/README.md` for the `--status` command).
+6. Backfill existing records and objects once with
+   `node services/intake/scripts/export-submissions.mjs --sync`, then confirm
+   `--status` reports `pending: 0`.
+
+Never put either value in chat, a commit, `env.json`, the frontend bundle or a
+shell command line. Only the secret names are documented here.
 
 ## Release sequence once the inputs exist
 

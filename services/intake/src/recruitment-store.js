@@ -1539,6 +1539,29 @@ export function createRecruitmentStore(db) {
       );
       return Number(row?.count ?? 1);
     },
+    async claimRateToken(bucket, windowStart, max) {
+      const row = await one(
+        `INSERT INTO intake_rate (bucket, window_start, count)
+         VALUES (?, ?, 1)
+         ON CONFLICT(bucket) DO UPDATE SET count = count + 1
+         WHERE count < ?
+         RETURNING count`,
+        bucket,
+        windowStart,
+        max,
+      );
+      if (!row) return { allowed: false, count: Number(max) };
+      const count = Number(row.count);
+      return { allowed: count <= Number(max), count };
+    },
+    async releaseRateToken(bucket) {
+      await run(
+        `UPDATE intake_rate
+            SET count = CASE WHEN count > 0 THEN count - 1 ELSE 0 END
+          WHERE bucket = ?`,
+        bucket,
+      );
+    },
     async readRateToken(bucket) {
       const row = await one(
         "SELECT count FROM intake_rate WHERE bucket = ?",

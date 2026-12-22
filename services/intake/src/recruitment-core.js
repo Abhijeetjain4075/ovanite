@@ -10,6 +10,11 @@
  * Public responses never include drafts, internal notes, reviewer identities,
  * scorecards, gates, file ids, object keys or download links.
  */
+import {
+  parseBoundedFormData,
+  readBoundedBytes,
+  readBoundedJson,
+} from "./body.js";
 import { constantTimeEqual, prepareAttachments } from "./core.js";
 import { objectKeyFor } from "./files.js";
 import {
@@ -224,15 +229,20 @@ export function validateApplicationInput(body) {
 
 async function readApplicationRequest(request) {
   const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  const declared = Number(request.headers.get("content-length") ?? 0);
   if (contentType.includes("multipart/form-data")) {
-    if (Number.isFinite(declared) && declared > MAX_MULTIPART_BYTES) {
-      return { error: json(413, { ok: false, error: "payload_too_large" }) };
+    // Bounded stream read: a missing or understated Content-Length cannot
+    // buffer an unbounded multipart body in memory.
+    const bounded = await readBoundedBytes(request, MAX_MULTIPART_BYTES);
+    if (!bounded.ok) {
+      return {
+        error:
+          bounded.reason === "too_large"
+            ? json(413, { ok: false, error: "payload_too_large" })
+            : json(400, { ok: false, error: "invalid_payload" }),
+      };
     }
-    let form;
-    try {
-      form = await request.formData();
-    } catch {
+    const form = await parseBoundedFormData(bounded.bytes, contentType);
+    if (!form) {
       return { error: json(400, { ok: false, error: "invalid_payload" }) };
     }
     const payload = form.get("payload");
@@ -253,25 +263,22 @@ async function readApplicationRequest(request) {
   if (!contentType.includes("application/json")) {
     return { error: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    return { error: json(413, { ok: false, error: "payload_too_large" }) };
+  const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
+  if (!bounded.ok) {
+    return {
+      error:
+        bounded.reason === "too_large"
+          ? json(413, { ok: false, error: "payload_too_large" })
+          : json(400, {
+              ok: false,
+              error:
+                bounded.reason === "unreadable"
+                  ? "invalid_payload"
+                  : "invalid_json",
+            }),
+    };
   }
-  let raw;
-  try {
-    raw = await request.text();
-  } catch {
-    return { error: json(400, { ok: false, error: "invalid_payload" }) };
-  }
-  if (raw.length > MAX_BODY_BYTES) {
-    return { error: json(413, { ok: false, error: "payload_too_large" }) };
-  }
-  let body;
-  try {
-    body = JSON.parse(raw);
-  } catch {
-    return { error: json(400, { ok: false, error: "invalid_json" }) };
-  }
-  return { body, files: [] };
+  return { body: bounded.value, files: [] };
 }
 
 /** Non-sequential, non-predictable reference: OVA-YYYY-CODE-XXXXXXXX. */
@@ -558,25 +565,17 @@ export async function handleApplicationStatus(request, deps) {
   if (!contentType.includes("application/json")) {
     return json(415, { ok: false, error: "unsupported_media_type" });
   }
-  const declared = Number(request.headers.get("content-length") ?? 0);
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    return json(413, { ok: false, error: "payload_too_large" });
+  const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
+  if (!bounded.ok) {
+    if (bounded.reason === "too_large") {
+      return json(413, { ok: false, error: "payload_too_large" });
+    }
+    return json(400, {
+      ok: false,
+      error: bounded.reason === "unreadable" ? "invalid_payload" : "invalid_json",
+    });
   }
-  let raw;
-  try {
-    raw = await request.text();
-  } catch {
-    return json(400, { ok: false, error: "invalid_payload" });
-  }
-  if (raw.length > MAX_BODY_BYTES) {
-    return json(413, { ok: false, error: "payload_too_large" });
-  }
-  let body;
-  try {
-    body = JSON.parse(raw);
-  } catch {
-    return json(400, { ok: false, error: "invalid_json" });
-  }
+  const body = bounded.value;
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return json(400, { ok: false, error: "invalid_payload" });
   }

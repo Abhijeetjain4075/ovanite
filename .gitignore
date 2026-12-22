@@ -40,3 +40,6 @@ blob-report/
 
 # Generated SBOM output (CI uploads these as artifacts instead)
 sbom/
+
+# Generated audit artefacts (never build inputs, never committed)
+/ovanite_repository_audit.pdf

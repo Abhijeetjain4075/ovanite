@@ -18,6 +18,11 @@
  *     reachable without the operator token.
  */
 import {
+  parseBoundedFormData,
+  readBoundedBytes,
+  readBoundedJson,
+} from "./body.js";
+import {
   MAX_FILES,
   MAX_TOTAL_BYTES,
   MULTIPART_OVERHEAD_BYTES,
@@ -28,6 +33,12 @@ import {
   sanitizeFileName,
   validateAttachment,
 } from "./files.js";
+import {
+  recordRateFailure,
+  releaseRateSlot,
+  reserveRateSlot,
+  retryAfterSeconds,
+} from "./rate-limit.js";
 
 export const INTAKE_KINDS = ["contact", "waitlist", "participant"];
 
@@ -186,16 +197,21 @@ function isMultipart(contentType) {
  * more `files` parts.
  */
 async function readSubmission(request, contentType) {
-  const declaredLength = Number(request.headers.get("content-length") ?? 0);
-
   if (isMultipart(contentType)) {
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_MULTIPART_BYTES) {
-      return { errorResponse: json(413, { ok: false, error: "payload_too_large" }) };
+    // The body is read through a byte cap, not `request.formData()` directly,
+    // so a missing or understated Content-Length cannot buffer an unbounded
+    // body in memory.
+    const bounded = await readBoundedBytes(request, MAX_MULTIPART_BYTES);
+    if (!bounded.ok) {
+      return {
+        errorResponse:
+          bounded.reason === "too_large"
+            ? json(413, { ok: false, error: "payload_too_large" })
+            : json(400, { ok: false, error: "invalid_payload" }),
+      };
     }
-    let form;
-    try {
-      form = await request.formData();
-    } catch {
+    const form = await parseBoundedFormData(bounded.bytes, contentType);
+    if (!form) {
       return { errorResponse: json(400, { ok: false, error: "invalid_payload" }) };
     }
     const payload = form.get("payload");
@@ -217,20 +233,16 @@ async function readSubmission(request, contentType) {
   if (!contentType.toLowerCase().includes("application/json")) {
     return { errorResponse: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
-    return { errorResponse: json(413, { ok: false, error: "payload_too_large" }) };
+  const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
+  if (!bounded.ok) {
+    return {
+      errorResponse:
+        bounded.reason === "too_large"
+          ? json(413, { ok: false, error: "payload_too_large" })
+          : json(400, { ok: false, error: "invalid_json" }),
+    };
   }
-  let body;
-  try {
-    const raw = await request.text();
-    if (raw.length > MAX_BODY_BYTES) {
-      return { errorResponse: json(413, { ok: false, error: "payload_too_large" }) };
-    }
-    body = JSON.parse(raw);
-  } catch {
-    return { errorResponse: json(400, { ok: false, error: "invalid_json" }) };
-  }
-  return { body, files: [] };
+  return { body: bounded.value, files: [] };
 }
 
 /**
@@ -554,22 +566,22 @@ async function authorizeOperator(request, deps) {
   const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "");
   const bucket = `${fingerprint}:auth:${windowStart}`;
 
-  if (typeof store.readRateToken === "function") {
-    const failures = await store.readRateToken(bucket);
-    if (failures >= AUTH_LIMITS.max) {
-      return json(
-        429,
-        { ok: false, error: "rate_limited" },
-        {
-          "retry-after": String(
-            Math.max(
-              1,
-              Math.ceil((windowStart + AUTH_LIMITS.windowMs - now) / 1000),
-            ),
-          ),
-        },
-      );
-    }
+  const reservation = await reserveRateSlot(
+    store,
+    bucket,
+    windowStart,
+    AUTH_LIMITS.max,
+  );
+  if (!reservation.allowed) {
+    return json(
+      429,
+      { ok: false, error: "rate_limited" },
+      {
+        "retry-after": String(
+          retryAfterSeconds(windowStart, AUTH_LIMITS.windowMs, now),
+        ),
+      },
+    );
   }
 
   const authorization = request.headers.get("authorization") ?? "";
@@ -578,11 +590,10 @@ async function authorizeOperator(request, deps) {
     : "";
 
   if (!(await constantTimeEqual(provided, token))) {
-    if (typeof store.takeRateToken === "function") {
-      await store.takeRateToken(bucket, windowStart);
-    }
+    await recordRateFailure(store, bucket, windowStart, reservation);
     return json(401, { ok: false, error: "unauthorized" });
   }
+  await releaseRateSlot(store, bucket, reservation);
   return null;
 }
 
@@ -618,19 +629,14 @@ export async function handleSubmissionStatus(request, deps) {
   if (!contentType.includes("application/json")) {
     return json(415, { ok: false, error: "unsupported_media_type" });
   }
-  const declared = Number(request.headers.get("content-length") ?? 0);
-  if (
-    (Number.isFinite(declared) && declared > MAX_BODY_BYTES) ||
-    (await request.clone().text()).length > MAX_BODY_BYTES
-  ) {
-    return json(413, { ok: false, error: "payload_too_large" });
-  }
-  let body;
-  try {
-    body = JSON.parse(await request.text());
-  } catch {
+  const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
+  if (!bounded.ok) {
+    if (bounded.reason === "too_large") {
+      return json(413, { ok: false, error: "payload_too_large" });
+    }
     return json(400, { ok: false, error: "invalid_json" });
   }
+  const body = bounded.value;
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return json(400, { ok: false, error: "invalid_payload" });
   }

@@ -435,6 +435,29 @@ Set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` together. A half-configured
 pair is logged as `intake_mirror_config_incomplete` and the service runs without
 a copy rather than half-mirroring.
 
+### Production mirror secrets (owner only)
+
+The production Worker reads these from its deployed environment. To enable the
+off-host copy:
+
+1. Apply `services/intake/supabase/001_intake_mirror.sql` and then
+   `002_intake_review.sql` in the Supabase project.
+2. Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` to the production
+   environment of the intake site (Sites panel, production → Secrets). Add the
+   optional variables the same way.
+3. Deploy the intake service so the bindings attach.
+4. Check `GET /api/status` with the operator token: `mirror.configured` and
+   `mirror.reachable` must both be `true`.
+5. Run `export-submissions.mjs --sync` once to backfill, then confirm
+   `--status` reports `pending: 0`.
+
+Never put the service-role key in chat, a commit, `env.json`, the frontend or a
+command line. As of 2026-12-22, production has only `DB`, `FILES`,
+`INTAKE_ADMIN_TOKEN` and `RATE_SALT` bound, so the mirror is inactive until the
+owner adds the two secrets. See
+[`docs/production-readiness.md`](../../docs/production-readiness.md) for the
+current status.
+
 The frontend reaches the service through the `intake_api_origin` key in
 `env.json`, generated from `OVANITE_INTAKE_API_ORIGIN`.
 

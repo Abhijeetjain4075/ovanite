@@ -16,7 +16,14 @@
  *   - every consequential action appends a hash-chained audit event.
  */
 import { SESSION_COOKIE } from "./admin.js";
+import { readBoundedJson } from "./body.js";
 import { constantTimeEqual } from "./core.js";
+import {
+  recordRateFailure,
+  releaseRateSlot,
+  reserveRateSlot,
+  retryAfterSeconds,
+} from "./rate-limit.js";
 import {
   APPLICATION_STATUSES,
   APPLICATION_TRANSITIONS,
@@ -139,25 +146,22 @@ async function readJsonBody(request, maxBytes = MAX_JSON_BYTES) {
   if (!contentType.includes("application/json")) {
     return { error: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
-  const declared = Number(request.headers.get("content-length") ?? 0);
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    return { error: json(413, { ok: false, error: "payload_too_large" }) };
+  const bounded = await readBoundedJson(request, maxBytes);
+  if (!bounded.ok) {
+    return {
+      error:
+        bounded.reason === "too_large"
+          ? json(413, { ok: false, error: "payload_too_large" })
+          : json(400, {
+              ok: false,
+              error:
+                bounded.reason === "unreadable"
+                  ? "invalid_payload"
+                  : "invalid_json",
+            }),
+    };
   }
-  let raw;
-  try {
-    raw = await request.text();
-  } catch {
-    return { error: json(400, { ok: false, error: "invalid_payload" }) };
-  }
-  if (raw.length > maxBytes) {
-    return { error: json(413, { ok: false, error: "payload_too_large" }) };
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { error: json(400, { ok: false, error: "invalid_json" }) };
-  }
+  const parsed = bounded.value;
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return { error: json(400, { ok: false, error: "invalid_payload" }) };
   }
@@ -2163,27 +2167,30 @@ async function handleReviewerExchange(request, deps) {
     `${deps.rateSalt ?? "ovanite-intake"}:reviewer-exchange:${requestAddress(request)}`,
   );
   const bucket = `${fingerprint}:${windowStart}`;
-  if (typeof deps.store.readRateToken === "function") {
-    const failures = await deps.store.readRateToken(bucket);
-    if (failures >= EXCHANGE_LIMIT.max) {
-      return json(
-        429,
-        { ok: false, error: "rate_limited" },
-        {
-          "retry-after": String(
-            Math.max(1, Math.ceil((windowStart + EXCHANGE_LIMIT.windowMs - now) / 1000)),
-          ),
-        },
-      );
-    }
+  // Atomic reservation before the token check; released only after a session
+  // is created, so invalid attempts are counted even when they run concurrently.
+  const reservation = await reserveRateSlot(
+    deps.store,
+    bucket,
+    windowStart,
+    EXCHANGE_LIMIT.max,
+  );
+  if (!reservation.allowed) {
+    return json(
+      429,
+      { ok: false, error: "rate_limited" },
+      {
+        "retry-after": String(
+          retryAfterSeconds(windowStart, EXCHANGE_LIMIT.windowMs, now),
+        ),
+      },
+    );
   }
   const read = await readJsonBody(request);
   if (read.error) return read.error;
   const token = cleanString(read.body.token);
   const failed = async () => {
-    if (typeof deps.store.takeRateToken === "function") {
-      await deps.store.takeRateToken(bucket, windowStart);
-    }
+    await recordRateFailure(deps.store, bucket, windowStart, reservation);
     return json(401, { ok: false, error: "invalid_token" });
   };
   if (token.length < 20 || token.length > 200) return failed();
@@ -2216,6 +2223,7 @@ async function handleReviewerExchange(request, deps) {
     staff.email,
     null,
   );
+  await releaseRateSlot(deps.store, bucket, reservation);
   return json(
     200,
     { ok: true, email: staff.email, role: staff.role },
