@@ -22,6 +22,7 @@ import { ACTIVE_PARTICIPANT_WITHDRAWAL_STATES, canTransition, type SubmissionSta
 import { DEFAULT_RUBRIC } from "./defaults";
 import { declarationsSchema, draftDataSchema, parsePublicGitHubRepository, REQUIRED_DECLARATIONS, submissionDataSchema, urlFilterSchema, VALIDATION_CHECK_IDS, validationOutcome } from "./validation";
 import { AssessmentDispatchError, ASSESSMENT_PIPELINE_VERSION, assessmentWorkflowUrl, dispatchStaticAssessment, resolvePublicGitHubRevision } from "./assessment";
+import { OPERATOR_CANCELLED_ERROR_CODE, isActiveAssessmentRun, staleAssessmentRunReason } from "./assessmentRecovery";
 import { ASSIGNABLE_STAFF_ROLES, describeRoleAssignmentRefusal, evaluateRoleAssignment, planRoleAssignment } from "./staff";
 import { appendAuditEvent, verifyAuditChain } from "./auditChain";
 
@@ -467,9 +468,14 @@ export const portalRouter = router({
 
     automatedAssessmentRuns: staffProcedure.input(z.object({ id: submissionIdSchema })).query(async ({ input }) => {
       const db = await requireDatabase();
-      return db.select().from(automatedAssessmentRuns)
+      const rows = await db.select().from(automatedAssessmentRuns)
         .where(eq(automatedAssessmentRuns.submissionId, input.id))
         .orderBy(desc(automatedAssessmentRuns.createdAt)).limit(20);
+      const now = new Date();
+      return rows.map(run => {
+        const staleReason = staleAssessmentRunReason(run, now);
+        return { ...run, stale: staleReason !== null, staleReason };
+      });
     }),
 
     requestAutomatedAssessment: reviewerProcedure.input(z.object({ id: submissionIdSchema })).mutation(async ({ ctx, input }) => {
@@ -507,7 +513,7 @@ export const portalRouter = router({
           ),
         ))
         .orderBy(desc(automatedAssessmentRuns.createdAt)).limit(1);
-      if (activeRun) {
+      if (activeRun && staleAssessmentRunReason(activeRun, new Date()) === null) {
         return {
           id: activeRun.id, status: activeRun.status, sourceSha: activeRun.sourceSha,
           sourceRepository: activeRun.sourceRepository, workflowUrl: activeRun.workflowUrl, reused: true,
@@ -545,7 +551,11 @@ export const portalRouter = router({
           throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Submission status changed. Refresh and retry." });
         }
 
-        const [existingRun] = await tx.select().from(automatedAssessmentRuns)
+        // Recover stale active runs before checking for a reusable run. Without
+        // this, a cancelled or callback-lost workflow would block this
+        // submission from ever being scanned again.
+        const nowInTransaction = new Date();
+        const activeRuns = await tx.select().from(automatedAssessmentRuns)
           .where(and(
             eq(automatedAssessmentRuns.submissionId, input.id),
             or(
@@ -554,7 +564,26 @@ export const portalRouter = router({
               eq(automatedAssessmentRuns.status, "running"),
             ),
           ))
-          .orderBy(desc(automatedAssessmentRuns.createdAt)).limit(1);
+          .orderBy(desc(automatedAssessmentRuns.createdAt)).limit(20).for("update");
+        let existingRun: (typeof activeRuns)[number] | undefined;
+        for (const candidate of activeRuns) {
+          const reason = staleAssessmentRunReason(candidate, nowInTransaction);
+          if (!reason) {
+            existingRun = existingRun ?? candidate;
+            continue;
+          }
+          await tx.update(automatedAssessmentRuns).set({
+            status: "failed", errorCode: reason, finishedAt: nowInTransaction, updatedAt: nowInTransaction,
+          }).where(eq(automatedAssessmentRuns.id, candidate.id));
+          await appendAuditEvent(tx, auditValues({
+            submissionId: input.id, actorId: ctx.user.id, actorRole: ctx.portalRole,
+            eventType: "automated_assessment_stale_recovered",
+            details: {
+              assessmentRunId: candidate.id, sourceSha: candidate.sourceSha,
+              previousStatus: candidate.status, reason,
+            },
+          }));
+        }
         if (existingRun) {
           return {
             id: existingRun.id, status: existingRun.status, sourceSha: existingRun.sourceSha,
@@ -645,6 +674,64 @@ export const portalRouter = router({
         id: created.id, status: result?.status ?? "dispatched", sourceSha: revision.sha,
         sourceRepository: repository.fullName, workflowUrl: result?.workflowUrl ?? assessmentWorkflowUrl(), reused: false,
       };
+    }),
+
+    reconcileStaleAutomatedAssessmentRuns: reviewerProcedure.input(z.object({ id: submissionIdSchema })).mutation(async ({ ctx, input }) => {
+      const db = await requireDatabase();
+      const now = new Date();
+      const recovered = await db.transaction(async tx => {
+        const activeRuns = await tx.select().from(automatedAssessmentRuns)
+          .where(and(
+            eq(automatedAssessmentRuns.submissionId, input.id),
+            or(
+              eq(automatedAssessmentRuns.status, "queued"),
+              eq(automatedAssessmentRuns.status, "dispatched"),
+              eq(automatedAssessmentRuns.status, "running"),
+            ),
+          ))
+          .orderBy(desc(automatedAssessmentRuns.createdAt)).limit(20).for("update");
+        const results: Array<{ id: string; previousStatus: string; reason: string }> = [];
+        for (const run of activeRuns) {
+          const reason = staleAssessmentRunReason(run, now);
+          if (!reason) continue;
+          await tx.update(automatedAssessmentRuns).set({
+            status: "failed", errorCode: reason, finishedAt: now, updatedAt: now,
+          }).where(eq(automatedAssessmentRuns.id, run.id));
+          await appendAuditEvent(tx, auditValues({
+            submissionId: input.id, actorId: ctx.user.id, actorRole: ctx.portalRole,
+            eventType: "automated_assessment_stale_recovered",
+            details: { assessmentRunId: run.id, sourceSha: run.sourceSha, previousStatus: run.status, reason },
+          }));
+          results.push({ id: run.id, previousStatus: run.status, reason });
+        }
+        return results;
+      });
+      return { recovered, checkedAt: now.toISOString() };
+    }),
+
+    cancelAutomatedAssessmentRun: reviewerProcedure.input(z.object({
+      id: submissionIdSchema, runId: z.string().uuid(),
+    })).mutation(async ({ ctx, input }) => {
+      const db = await requireDatabase();
+      return db.transaction(async tx => {
+        const [run] = await tx.select().from(automatedAssessmentRuns)
+          .where(and(eq(automatedAssessmentRuns.id, input.runId), eq(automatedAssessmentRuns.submissionId, input.id)))
+          .limit(1).for("update");
+        if (!run) throw new TRPCError({ code: "NOT_FOUND", message: "Assessment run not found." });
+        if (!isActiveAssessmentRun(run.status)) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Only a queued, dispatched, or running assessment can be cancelled." });
+        }
+        const now = new Date();
+        await tx.update(automatedAssessmentRuns).set({
+          status: "cancelled", errorCode: OPERATOR_CANCELLED_ERROR_CODE, finishedAt: now, updatedAt: now,
+        }).where(and(eq(automatedAssessmentRuns.id, run.id), eq(automatedAssessmentRuns.status, run.status)));
+        await appendAuditEvent(tx, auditValues({
+          submissionId: input.id, actorId: ctx.user.id, actorRole: ctx.portalRole,
+          eventType: "automated_assessment_cancelled",
+          details: { assessmentRunId: run.id, sourceSha: run.sourceSha, previousStatus: run.status },
+        }));
+        return { id: run.id, status: "cancelled" as const };
+      });
     }),
 
     evaluationQueue: staffProcedure.query(async () => {

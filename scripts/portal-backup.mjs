@@ -1,0 +1,406 @@
+#!/usr/bin/env node
+/**
+ * Logical portal MySQL backup helper.
+ *
+ *   node scripts/portal-backup.mjs dump --out portal-<stamp>.sql.gz
+ *   node scripts/portal-backup.mjs verify portal-<stamp>.sql.gz
+ *
+ * `dump` reads DATABASE_URL from the environment (never from argv, never
+ * printed), streams `mysqldump` through gzip while hashing, writes the archive
+ * with mode 0600 plus a `.sha256` sidecar, then verifies the archive before it
+ * reports success. The password is passed to mysqldump through MYSQL_PWD so it
+ * does not appear in the process list.
+ *
+ * `verify` checks the sidecar or supplied digest, gzip integrity, every portal
+ * table, the audit hash-chain columns, the chain-state table, and that the
+ * drizzle migration table recorded at least one applied migration.
+ */
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { basename, dirname, resolve } from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGunzip, createGzip } from "node:zlib";
+import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
+
+export const REQUIRED_PORTAL_TABLES = [
+  "users",
+  "terms_versions",
+  "submissions",
+  "rubric_versions",
+  "validation_results",
+  "evaluations",
+  "decisions",
+  "withdrawals",
+  "automated_assessment_runs",
+  "portal_audit_events",
+  "portal_audit_chain_state",
+  "__drizzle_migrations",
+];
+
+export const REQUIRED_AUDIT_COLUMNS = ["prevHash", "hash", "hashVersion"];
+
+const MAX_SIDECAR_BYTES = 256;
+
+export function parseMysqlUrl(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("DATABASE_URL is required for a dump.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("DATABASE_URL is not a valid mysql:// URL.");
+  }
+  if (parsed.protocol !== "mysql:" && parsed.protocol !== "mysql2:") {
+    throw new Error("DATABASE_URL must use the mysql:// scheme.");
+  }
+  let database;
+  let user;
+  let password;
+  try {
+    database = decodeURIComponent(parsed.pathname.replace(/^\//, ""));
+    user = decodeURIComponent(parsed.username);
+    password = decodeURIComponent(parsed.password);
+  } catch {
+    throw new Error("DATABASE_URL contains invalid percent-encoding.");
+  }
+  if (!database || database.includes("/")) {
+    throw new Error("DATABASE_URL must name exactly one database.");
+  }
+  if (!parsed.hostname) {
+    throw new Error("DATABASE_URL must include a host.");
+  }
+  const portText = parsed.port || "3306";
+  if (!/^\d{1,5}$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) {
+    throw new Error("DATABASE_URL has an invalid port.");
+  }
+  return {
+    host: parsed.hostname,
+    port: portText,
+    user: user || undefined,
+    password: password || undefined,
+    database,
+  };
+}
+
+async function hashFile(path) {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  return { sha256: hash.digest("hex"), bytes };
+}
+
+function parseSidecar(content) {
+  const match = String(content).trim().match(/^([a-f0-9]{64})(?:\s+\*?(.+))?$/i);
+  if (!match) throw new Error("The .sha256 sidecar is malformed.");
+  return match[1].toLowerCase();
+}
+
+export async function verifyPortalBackup(filePath, expectedSha256) {
+  const file = resolve(filePath);
+  const problems = [];
+  let sha256 = null;
+  let compressedBytes = 0;
+  let uncompressedBytes = 0;
+  const tables = new Map();
+  let currentTable = null;
+  let migrationsRecorded = false;
+  let checksumSource = "argument";
+
+  try {
+    const info = await stat(file);
+    if (!info.isFile()) problems.push({ code: "not_a_file", message: "The backup path is not a regular file." });
+  } catch {
+    return { ok: false, file, problems: [{ code: "missing_file", message: "The backup file does not exist." }] };
+  }
+
+  let expected = expectedSha256 ? String(expectedSha256).trim().toLowerCase() : null;
+  if (expected && !/^[a-f0-9]{64}$/.test(expected)) {
+    problems.push({ code: "invalid_checksum", message: "--sha256 must be a 64-character hex digest." });
+    expected = null;
+  }
+  try {
+    const sidecarRaw = await readFile(`${file}.sha256`);
+    if (sidecarRaw.length > MAX_SIDECAR_BYTES) throw new Error("too large");
+    const sidecar = parseSidecar(sidecarRaw.toString("utf8"));
+    if (expected && sidecar !== expected) {
+      problems.push({ code: "checksum_mismatch", message: "The supplied digest does not match the .sha256 sidecar." });
+    }
+    expected = expected ?? sidecar;
+    if (!checksumSource || !expectedSha256) checksumSource = "sidecar";
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      if (!expected) {
+        problems.push({ code: "checksum_missing", message: "No .sha256 sidecar or --sha256 digest was provided." });
+      }
+    } else if (!expected) {
+      problems.push({ code: "checksum_invalid", message: "The .sha256 sidecar could not be read." });
+    }
+  }
+
+  try {
+    const hashed = await hashFile(file);
+    sha256 = hashed.sha256;
+    compressedBytes = hashed.bytes;
+    if (expected && sha256 !== expected) {
+      problems.push({ code: "checksum_mismatch", message: "The archive SHA-256 does not match the expected digest." });
+    }
+  } catch {
+    problems.push({ code: "read_failed", message: "The backup file could not be read." });
+  }
+
+  if (!file.endsWith(".sql.gz")) {
+    problems.push({ code: "unexpected_extension", message: "A portal backup must be a .sql.gz archive." });
+  }
+
+  let gzipOk = false;
+  try {
+    const decoder = new StringDecoder("utf8");
+    let pending = "";
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      const createMatch = line.match(/^CREATE TABLE (?:IF NOT EXISTS )?`([A-Za-z0-9_]+)`/i);
+      if (createMatch) {
+        currentTable = createMatch[1];
+        tables.set(currentTable, new Set());
+        return;
+      }
+      if (currentTable) {
+        if (/^\)\s*ENGINE=/i.test(line) || line.startsWith(") ENGINE")) {
+          currentTable = null;
+          return;
+        }
+        const columnMatch = line.match(/^`([A-Za-z0-9_]+)`\s+/);
+        if (columnMatch) tables.get(currentTable).add(columnMatch[1]);
+      }
+      if (/^INSERT INTO `__drizzle_migrations`/i.test(line)) migrationsRecorded = true;
+    };
+    const scan = new Transform({
+      transform(chunk, _encoding, callback) {
+        uncompressedBytes += chunk.length;
+        pending += decoder.write(chunk);
+        const lines = pending.split(/\r?\n/);
+        pending = lines.pop() ?? "";
+        for (const line of lines) processLine(line);
+        callback();
+      },
+      flush(callback) {
+        pending += decoder.end();
+        if (pending) processLine(pending);
+        callback();
+      },
+    });
+    await pipeline(createReadStream(file), createGunzip(), scan);
+    gzipOk = true;
+  } catch {
+    problems.push({ code: "gzip_invalid", message: "The archive is not valid gzip data." });
+  }
+
+  const missingTables = REQUIRED_PORTAL_TABLES.filter(table => !tables.has(table));
+  if (missingTables.length > 0) {
+    problems.push({ code: "missing_tables", message: `Missing required tables: ${missingTables.join(", ")}.` });
+  }
+  const auditColumns = tables.get("portal_audit_events") ?? new Set();
+  const missingAuditColumns = REQUIRED_AUDIT_COLUMNS.filter(column => !auditColumns.has(column));
+  if (!missingTables.includes("portal_audit_events") && missingAuditColumns.length > 0) {
+    problems.push({
+      code: "missing_audit_columns",
+      message: `portal_audit_events is missing hash-chain columns: ${missingAuditColumns.join(", ")}.`,
+    });
+  }
+  const chainColumns = tables.get("portal_audit_chain_state");
+  if (chainColumns && !chainColumns.has("tipHash")) {
+    problems.push({ code: "missing_chain_state_column", message: "portal_audit_chain_state is missing tipHash." });
+  }
+  if (!missingTables.includes("__drizzle_migrations") && !migrationsRecorded) {
+    problems.push({ code: "missing_migrations", message: "No applied migration row was found in __drizzle_migrations." });
+  }
+
+  return {
+    ok: problems.length === 0,
+    file,
+    compressedBytes,
+    uncompressedBytes,
+    sha256,
+    checksumSource: expected ? checksumSource : null,
+    gzipOk,
+    tables: [...tables.keys()].sort(),
+    migrationsRecorded,
+    problems,
+  };
+}
+
+export async function dumpPortalBackup({
+  outPath,
+  databaseUrl = process.env.DATABASE_URL,
+  mysqldump = process.env.OVANITE_MYSQLDUMP || "mysqldump",
+  now = new Date(),
+  force = false,
+} = {}) {
+  if (!outPath) throw new Error("--out <file.sql.gz> is required.");
+  const target = resolve(outPath);
+  if (!target.endsWith(".sql.gz")) throw new Error("The dump path must end with .sql.gz.");
+  if (force === false) {
+    try {
+      await stat(target);
+      throw new Error("The dump path already exists. Choose a new name or pass --force.");
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+
+  const connection = parseMysqlUrl(databaseUrl);
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+  const tempPath = `${target}.${randomBytes(6).toString("hex")}.partial`;
+  await chmod(dirname(target), 0o700).catch(() => {});
+
+  const args = [
+    "--host", connection.host,
+    "--port", connection.port,
+    "--single-transaction",
+    "--quick",
+    "--routines",
+    "--triggers",
+    "--set-gtid-purged=OFF",
+    "--default-character-set=utf8mb4",
+    "--no-tablespaces",
+  ];
+  if (connection.user) args.push("--user", connection.user);
+  args.push(connection.database);
+
+  const env = { ...process.env };
+  if (connection.password) env.MYSQL_PWD = connection.password;
+  else delete env.MYSQL_PWD;
+
+  const startedAt = Date.now();
+  const hash = createHash("sha256");
+  const hasher = new Transform({
+    transform(chunk, _encoding, callback) {
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+
+  let child;
+  try {
+    child = spawn(mysqldump, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  } catch {
+    throw new Error("mysqldump could not be started. Install the MySQL client tools.");
+  }
+
+  let stderrBytes = 0;
+  child.stderr.on("data", chunk => {
+    stderrBytes += chunk.length;
+    // Bound captured error output; contents are never printed or stored.
+    if (stderrBytes > 64 * 1024) child.kill("SIGKILL");
+  });
+
+  const exitPromise = new Promise((resolveExit, rejectExit) => {
+    child.on("error", () => rejectExit(new Error("mysqldump could not be started. Install the MySQL client tools.")));
+    child.on("close", code => resolveExit(code));
+  });
+
+  try {
+    const writePromise = pipeline(
+      child.stdout,
+      createGzip({ level: 9 }),
+      hasher,
+      createWriteStream(tempPath, { mode: 0o600 }),
+    );
+    const [code] = await Promise.all([exitPromise, writePromise]);
+    if (code !== 0) {
+      throw new Error(`mysqldump exited with code ${code}. The partial backup was removed.`);
+    }
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, target);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    if (error instanceof Error && (error.message.startsWith("mysqldump") || error.message.includes("partial backup"))) {
+      throw error;
+    }
+    throw new Error("The dump pipeline failed. The partial backup was removed.");
+  }
+
+  const sha256 = hash.digest("hex");
+  try {
+    await writeFile(`${target}.sha256`, `${sha256}  ${basename(target)}\n`, { mode: 0o600 });
+    await chmod(`${target}.sha256`, 0o600);
+  } catch {
+    await rm(target, { force: true }).catch(() => {});
+    throw new Error("The checksum sidecar could not be written. The dump was removed.");
+  }
+
+  const verification = await verifyPortalBackup(target, sha256);
+  if (!verification.ok) {
+    await rm(target, { force: true }).catch(() => {});
+    await rm(`${target}.sha256`, { force: true }).catch(() => {});
+    const codes = verification.problems.map(problem => problem.code).join(", ");
+    throw new Error(`The backup failed verification (${codes}). The dump was removed.`);
+  }
+
+  return {
+    ok: true,
+    file: target,
+    compressedBytes: verification.compressedBytes,
+    uncompressedBytes: verification.uncompressedBytes,
+    sha256,
+    tables: verification.tables.length,
+    durationMs: Date.now() - startedAt,
+    createdAt: now.toISOString(),
+  };
+}
+
+function parseArguments(argv) {
+  const [command, ...rest] = argv;
+  const options = { command, force: false };
+  const positional = [];
+  for (let index = 0; index < rest.length; index += 1) {
+    const argument = rest[index];
+    if (argument === "--out") options.outPath = rest[++index];
+    else if (argument === "--sha256") options.sha256 = rest[++index];
+    else if (argument === "--force") options.force = true;
+    else if (argument === "--help" || argument === "-h") options.help = true;
+    else if (argument.startsWith("-")) throw new Error(`Unknown argument: ${argument}`);
+    else positional.push(argument);
+  }
+  options.positional = positional;
+  return options;
+}
+
+async function main() {
+  const options = parseArguments(process.argv.slice(2));
+  if (options.help || !options.command) {
+    console.log("Usage:\n  node scripts/portal-backup.mjs dump --out <file.sql.gz>\n  node scripts/portal-backup.mjs verify <file.sql.gz> [--sha256 <hex>]");
+    return 0;
+  }
+  if (options.command === "dump") {
+    const result = await dumpPortalBackup({ outPath: options.outPath, force: options.force });
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+  if (options.command === "verify") {
+    const file = options.positional[0];
+    if (!file) throw new Error("Pass the .sql.gz backup path to verify.");
+    const result = await verifyPortalBackup(file, options.sha256);
+    console.log(JSON.stringify(result, null, 2));
+    return result.ok ? 0 : 1;
+  }
+  throw new Error(`Unknown command: ${options.command}`);
+}
+
+const invokedPath = process.argv[1] ? resolve(process.argv[1]) : "";
+if (invokedPath === fileURLToPath(import.meta.url)) {
+  main()
+    .then(code => { process.exitCode = code; })
+    .catch(error => {
+      console.error(error instanceof Error ? error.message : "Portal backup failed.");
+      process.exitCode = 1;
+    });
+}

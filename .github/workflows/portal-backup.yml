@@ -1,0 +1,156 @@
+name: Portal and intake backups
+
+# Scheduled logical backups are opt-in because they need production credentials
+# and an owner-supplied private destination. Set repository variables:
+#   OVANITE_PORTAL_BACKUP_ENABLED=true, OVANITE_INTAKE_BACKUP_ENABLED=true
+#   OVANITE_BACKUP_S3_BUCKET, OVANITE_BACKUP_S3_PREFIX (default ovanite-backups)
+#   OVANITE_BACKUP_AWS_REGION
+# and secrets:
+#   OVANITE_PORTAL_DATABASE_URL, INTAKE_ADMIN_TOKEN (only if enabled)
+#   OVANITE_BACKUP_AWS_ACCESS_KEY_ID, OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY
+# The S3 bucket must be private, encrypted, versioned, and have a 90-day
+# lifecycle rule. No backup archive is uploaded as a GitHub artifact.
+#
+# Scheduled workflows are disabled after 60 days without a commit in a public
+# repository; re-enable from the Actions tab if that ever happens.
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ovanite-backups
+  cancel-in-progress: false
+
+jobs:
+  tooling:
+    name: Verify backup and alert tooling
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: Run backup and alert script tests
+        run: node --test scripts/portal-backup.test.mjs scripts/check-portal-alerts.test.mjs
+
+  portal-logical-backup:
+    name: Dump and upload portal MySQL backup
+    needs: tooling
+    if: vars.OVANITE_PORTAL_BACKUP_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OVANITE_BACKUP_S3_PREFIX: ${{ vars.OVANITE_BACKUP_S3_PREFIX || 'ovanite-backups/portal' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: Create and verify logical dump
+        env:
+          DATABASE_URL: ${{ secrets.OVANITE_PORTAL_DATABASE_URL }}
+          OVANITE_MYSQLDUMP: mysqldump
+        run: |
+          set -euo pipefail
+          umask 077
+          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          mkdir -p "$RUNNER_TEMP/portal-backup"
+          echo "BACKUP_FILE=$RUNNER_TEMP/portal-backup/portal-${stamp}.sql.gz" >> "$GITHUB_ENV"
+          node scripts/portal-backup.mjs dump --out "$RUNNER_TEMP/portal-backup/portal-${stamp}.sql.gz"
+      - name: Upload encrypted archive to owner S3 bucket and verify the copy
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.OVANITE_BACKUP_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.OVANITE_BACKUP_AWS_REGION }}
+          BACKUP_BUCKET: ${{ vars.OVANITE_BACKUP_S3_BUCKET }}
+          BACKUP_FILE: ${{ env.BACKUP_FILE }}
+        run: |
+          set -euo pipefail
+          : "${BACKUP_BUCKET:?Set repository variable OVANITE_BACKUP_S3_BUCKET}"
+          : "${AWS_ACCESS_KEY_ID:?Set repository secret OVANITE_BACKUP_AWS_ACCESS_KEY_ID}"
+          : "${AWS_SECRET_ACCESS_KEY:?Set repository secret OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY}"
+          name="$(basename "$BACKUP_FILE")"
+          key="$OVANITE_BACKUP_S3_PREFIX/$name"
+          expected="$(sha256sum "$BACKUP_FILE" | cut -d' ' -f1)"
+          aws s3 cp "$BACKUP_FILE" "s3://$BACKUP_BUCKET/$key" --sse AES256 --only-show-errors
+          aws s3 cp "$BACKUP_FILE.sha256" "s3://$BACKUP_BUCKET/$key.sha256" --sse AES256 --only-show-errors
+          remote="$(aws s3 cp "s3://$BACKUP_BUCKET/$key" - | sha256sum | cut -d' ' -f1)"
+          if [ "$remote" != "$expected" ]; then
+            echo "Uploaded backup checksum mismatch" >&2
+            exit 1
+          fi
+          echo "Uploaded and verified s3://$BACKUP_BUCKET/$key"
+      - name: Remove local backup files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/portal-backup"
+
+  intake-export-backup:
+    name: Export and upload intake submissions backup
+    needs: tooling
+    if: vars.OVANITE_INTAKE_BACKUP_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OVANITE_BACKUP_S3_PREFIX: ${{ vars.OVANITE_BACKUP_S3_PREFIX || 'ovanite-backups/intake' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: Export submissions and package them
+        env:
+          INTAKE_ADMIN_TOKEN: ${{ secrets.INTAKE_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          outdir="$RUNNER_TEMP/intake-export"
+          archive="$RUNNER_TEMP/intake-export-${stamp}.tar.gz"
+          node services/intake/scripts/export-submissions.mjs --out "$outdir"
+          tar -C "$RUNNER_TEMP" -czf "$archive" "intake-export"
+          sha256sum "$archive" > "$archive.sha256"
+          echo "INTAKE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Upload encrypted archive to owner S3 bucket and verify the copy
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.OVANITE_BACKUP_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.OVANITE_BACKUP_AWS_REGION }}
+          BACKUP_BUCKET: ${{ vars.OVANITE_BACKUP_S3_BUCKET }}
+          INTAKE_ARCHIVE: ${{ env.INTAKE_ARCHIVE }}
+        run: |
+          set -euo pipefail
+          : "${BACKUP_BUCKET:?Set repository variable OVANITE_BACKUP_S3_BUCKET}"
+          : "${AWS_ACCESS_KEY_ID:?Set repository secret OVANITE_BACKUP_AWS_ACCESS_KEY_ID}"
+          : "${AWS_SECRET_ACCESS_KEY:?Set repository secret OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY}"
+          name="$(basename "$INTAKE_ARCHIVE")"
+          key="$OVANITE_BACKUP_S3_PREFIX/$name"
+          expected="$(sha256sum "$INTAKE_ARCHIVE" | cut -d' ' -f1)"
+          aws s3 cp "$INTAKE_ARCHIVE" "s3://$BACKUP_BUCKET/$key" --sse AES256 --only-show-errors
+          aws s3 cp "$INTAKE_ARCHIVE.sha256" "s3://$BACKUP_BUCKET/$key.sha256" --sse AES256 --only-show-errors
+          remote="$(aws s3 cp "s3://$BACKUP_BUCKET/$key" - | sha256sum | cut -d' ' -f1)"
+          if [ "$remote" != "$expected" ]; then
+            echo "Uploaded intake backup checksum mismatch" >&2
+            exit 1
+          fi
+          echo "Uploaded and verified s3://$BACKUP_BUCKET/$key"
+      - name: Remove local personal data
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/intake-export" "$RUNNER_TEMP"/intake-export-*.tar.gz "$RUNNER_TEMP"/intake-export-*.tar.gz.sha256

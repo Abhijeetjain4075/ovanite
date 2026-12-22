@@ -1,0 +1,45 @@
+name: Portal alerting
+
+# Evaluates the participant portal readiness probes and /api/metrics against
+# the thresholds in docs/operations/observability.md. The job is skipped until
+# the owner sets repository variable OVANITE_PORTAL_ALERTING_ENABLED=true and
+# OVANITE_PORTAL_BASE_URL, plus secrets OVANITE_PORTAL_METRICS_TOKEN (required)
+# and OVANITE_ALERT_WEBHOOK_URL (optional). Without OVANITE_ALERT_WEBHOOK_URL a
+# firing alert still fails the workflow run and GitHub notifies the watchers.
+#
+# Scheduled workflows are disabled after 60 days without a commit in a public
+# repository; re-enable this one from the Actions tab if that ever happens.
+
+on:
+  schedule:
+    - cron: "4-59/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portal-alerting
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    name: Evaluate portal probes and metrics
+    if: vars.OVANITE_PORTAL_ALERTING_ENABLED == 'true' && vars.OVANITE_PORTAL_BASE_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: Run portal alert check
+        env:
+          PORTAL_BASE_URL: ${{ vars.OVANITE_PORTAL_BASE_URL }}
+          PORTAL_METRICS_TOKEN: ${{ secrets.OVANITE_PORTAL_METRICS_TOKEN }}
+          ALERT_WEBHOOK_URL: ${{ secrets.OVANITE_ALERT_WEBHOOK_URL }}
+        run: node scripts/check-portal-alerts.mjs

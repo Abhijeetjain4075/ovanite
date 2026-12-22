@@ -28,6 +28,8 @@ export default function AdminSubmissionPage() {
   const advanceMutation = trpc.portal.admin.advance.useMutation();
   const evaluationMutation = trpc.portal.admin.saveEvaluation.useMutation();
   const assessmentMutation = trpc.portal.admin.requestAutomatedAssessment.useMutation();
+  const reconcileAssessmentMutation = trpc.portal.admin.reconcileStaleAutomatedAssessmentRuns.useMutation();
+  const cancelAssessmentMutation = trpc.portal.admin.cancelAutomatedAssessmentRun.useMutation();
   const assessmentRunsQuery = trpc.portal.admin.automatedAssessmentRuns.useQuery(
     { id: id ?? "" },
     {
@@ -95,6 +97,32 @@ export default function AdminSubmissionPage() {
     }
   }
 
+  async function recoverStaleAssessments() {
+    setError(""); setMessage("");
+    try {
+      const result = await reconcileAssessmentMutation.mutateAsync({ id: id ?? "" });
+      setMessage(result.recovered.length
+        ? `Recovered ${result.recovered.length} stale assessment run(s). A new scan can be requested.`
+        : "No stale assessment runs were found.");
+      await refresh();
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "Stale assessment runs could not be recovered.");
+    }
+  }
+  async function cancelAssessmentRun(runId: string) {
+    setError(""); setMessage("");
+    if (!window.confirm(
+      "Mark this assessment run as cancelled? Cancel the GitHub workflow first if it is still running. A late callback from the same workflow run is rejected."
+    )) return;
+    try {
+      await cancelAssessmentMutation.mutateAsync({ id: id ?? "", runId });
+      setMessage("Assessment run marked cancelled. A new scan can be requested.");
+      await refresh();
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "The assessment run could not be cancelled.");
+    }
+  }
+
   async function saveEvaluation() {
     setError(""); setMessage("");
     try {
@@ -157,6 +185,17 @@ export default function AdminSubmissionPage() {
         <p className="section-copy">
           This static stage pins a public GitHub repository to an immutable commit, scans dependency vulnerabilities, secret patterns, configuration issues, and supported package licenses, and generates a CycloneDX SBOM. It does not execute candidate code, build the SaaS, or prove enterprise readiness.
         </p>
+        {canReview && assessmentRunsQuery.data?.some(run => run.stale) && (
+          <div className="wizard-actions">
+            <span className="field-hint">A run has exceeded its callback window. Recovery marks it failed so a new scan can be requested.</span>
+            <button className="button button-secondary" type="button"
+              disabled={reconcileAssessmentMutation.isPending}
+              onClick={() => void recoverStaleAssessments()}>
+              {reconcileAssessmentMutation.isPending ? "Recovering…" : "Recover stale runs"}
+              <RefreshCw size={14} />
+            </button>
+          </div>
+        )}
         {canReview && ["terms_accepted", "validation", "evaluation"].includes(submission.status) && (
           <div className="wizard-actions">
             <span className="field-hint">{submission.repositoryUrl || "No repository URL supplied."}</span>
@@ -177,7 +216,7 @@ export default function AdminSubmissionPage() {
               const gateLabel = summary?.gateStatus ?? (run.status === "failed" ? "not assessed" : run.status);
               return <details className="validation-history-record" key={run.id}>
                 <summary className="assessment-run-summary">
-                  <span><strong>{run.sourceRepository}</strong><small>{run.status.replaceAll("_", " ")} · {dateLabel(run.createdAt)}</small></span>
+                  <span><strong>{run.sourceRepository}</strong><small>{run.status.replaceAll("_", " ")}{run.stale ? " · stale" : ""} · {dateLabel(run.createdAt)}</small></span>
                   <span className="mono evaluation-version">{run.sourceSha.slice(0, 12)}</span>
                   <strong className="assessment-gate-label">{gateLabel}</strong>
                 </summary>
@@ -193,6 +232,13 @@ export default function AdminSubmissionPage() {
                 </div>
                 {run.workflowUrl && <p className="field-hint"><a className="text-link" href={run.workflowUrl} target="_blank" rel="noopener noreferrer">Open workflow run <ExternalLink size={12} /></a></p>}
                 {run.errorCode && <p className="validation-record-notes"><strong>Execution status</strong>{run.errorCode.replaceAll("_", " ")}</p>}
+                {run.stale && run.staleReason && <p className="validation-record-notes"><strong>Stale run</strong>{run.staleReason.replaceAll("_", " ")}. Recovery marks this run failed; cancel the GitHub workflow first if it is still active.</p>}
+                {canReview && ["queued", "dispatched", "running"].includes(run.status) && <div className="wizard-actions">
+                  <span className="field-hint">Cancel the workflow run in GitHub if it is still active before marking it cancelled here.</span>
+                  <button className="button button-secondary" type="button" disabled={cancelAssessmentMutation.isPending} onClick={() => void cancelAssessmentRun(run.id)}>
+                    {cancelAssessmentMutation.isPending ? "Cancelling…" : "Mark run cancelled"}
+                  </button>
+                </div>}
                 {run.report && <>
                   <p className="field-hint">CycloneDX SBOM · SHA-256 <span className="mono">{run.report.sbom.sha256}</span>. Download the retained `candidate.sbom.cdx.json` from the workflow artifacts. Machine findings are evidence for review, not a hiring decision. {summary?.truncated ? "The displayed finding list is capped; the summary counts include all scanner findings." : ""}</p>
                   {run.report.findings.length ? <div className="assessment-findings">

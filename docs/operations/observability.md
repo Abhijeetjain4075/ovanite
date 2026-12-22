@@ -83,22 +83,78 @@ absolute totals.
 `[A-Za-z0-9._-]{8,64}`; anything else is replaced by a fresh UUID, so a hostile
 header cannot inject log content.
 
-### Recommended alerts
+### Automated alert evaluation
+
+`scripts/check-portal-alerts.mjs` evaluates the live probes and the Prometheus
+text endpoint against the thresholds below. It is dependency-free and has unit
+and CLI tests in `scripts/check-portal-alerts.test.mjs`.
+
+```bash
+# Manual run; set PORTAL_BASE_URL and PORTAL_METRICS_TOKEN in the environment,
+# or pass --base-url and --token-file <path>. Never pass the token in argv.
+node scripts/check-portal-alerts.mjs
+node scripts/check-portal-alerts.mjs --json
+```
+
+Exit codes: `0` no alert, `2` at least one alert fired, `1` configuration or
+unexpected error. The script prints only fixed alert codes, sanitized messages
+and counts — never the metrics token or the webhook URL.
+
+| Alert code | Severity | Condition | Rationale |
+| --- | --- | --- | --- |
+| `liveness_failed` | critical | `/api/health/live` is not HTTP 200 with `{"status":"ok"}` | The process is gone or wedged |
+| `readiness_failed` | critical | `/api/health/ready` is not HTTP 200 with `{"status":"ready"}` | Required secrets, database connectivity, or a portal table failed |
+| `metrics_unavailable` | critical | `/api/metrics` is not HTTP 200 | `METRICS_TOKEN` is wrong, too short, or the portal is unreachable |
+| `http_error_ratio` | warning | 5xx share of `portal_http_requests_total` > 2% with ≥20 requests | Error budget burn on a meaningful sample |
+| `latency_p95` | warning | histogram p95 from `portal_http_request_duration_seconds_bucket` > 1s with ≥20 requests | p95 above one second |
+| `operational_errors` | critical | `portal_errors_total{operation=…}` > 0 for `server_start`, `server_runtime`, or `readiness_probe` | Crash loop, listener failure, or failing readiness probe |
+| `readiness_history` | warning | `portal_readiness_checks_total{result="not_ready"}` > 0 in the process lifetime | Secrets or schema regressed since start |
 
 These thresholds are a starting point, not a validated SLO. Re-derive them from
-measured traffic before paging anyone.
+measured traffic before paging anyone. For a Prometheus-backed deployment, the
+equivalent rate-based rules are:
 
-| Alert | Expression | Rationale |
-| --- | --- | --- |
-| Portal down | `sum(rate(portal_readiness_checks_total{result="ready"}[5m])) == 0` while probes are being sent | Readiness is failing or the process is gone |
-| Error budget burn | `sum(rate(portal_http_requests_total{status=~"5.."}[5m])) / sum(rate(portal_http_requests_total[5m])) > 0.02` | 2% of traffic failing |
-| Latency | `histogram_quantile(0.95, sum by (le) (rate(portal_http_request_duration_seconds_bucket[5m]))) > 1` | p95 above one second |
-| Operational errors | `sum(rate(portal_errors_total[10m])) > 0` for `server_start` / `server_runtime` | The process is crash-looping or its listener failed |
-| Readiness config drift | `increase(portal_readiness_checks_total{result="not_ready"}[15m]) > 0` | Secrets or schema regressed |
+| Alert | Expression |
+| --- | --- |
+| Portal down | `sum(rate(portal_readiness_checks_total{result="ready"}[5m])) == 0` while probes are being sent |
+| Error budget burn | `sum(rate(portal_http_requests_total{status=~"5.."}[5m])) / sum(rate(portal_http_requests_total[5m])) > 0.02` |
+| Latency | `histogram_quantile(0.95, sum by (le) (rate(portal_http_request_duration_seconds_bucket[5m]))) > 1` |
+| Operational errors | `sum(rate(portal_errors_total[10m])) > 0` for `server_start` / `server_runtime` |
+| Readiness config drift | `increase(portal_readiness_checks_total{result="not_ready"}[15m]) > 0` |
 
 The readiness probe checks required secret **names**, database connectivity and
 the presence of every portal table. It never returns values, SQL, hostnames or
 connection strings.
+
+#### Scheduled workflow and owner setup
+
+`.github/workflows/portal-alerting.yml` runs the script every 10 minutes and on
+manual dispatch. It is skipped until the owner arms it in repository settings
+(the repository is `Abhijeetjain4075/ovanite`):
+
+1. Deploy the participant portal and confirm `/api/metrics` returns `200` with
+   the bearer token. Generate `METRICS_TOKEN` with `openssl rand -base64 48` and
+   set it on the portal runtime, never in the repository.
+2. Add repository **variable** `OVANITE_PORTAL_ALERTING_ENABLED` = `true`
+   (Settings → Secrets and variables → Actions → Variables).
+3. Add repository **variable** `OVANITE_PORTAL_BASE_URL` = the HTTPS origin of
+   the deployed portal (for example `https://portal.example.com`; origin only,
+   no path or credentials).
+4. Add repository **secret** `OVANITE_PORTAL_METRICS_TOKEN` with the same value
+   as the portal's `METRICS_TOKEN`.
+5. Optional: add repository **secret** `OVANITE_ALERT_WEBHOOK_URL` — an HTTPS
+   URL without embedded credentials. A fired alert posts a Slack-compatible
+   JSON payload with `text`, `alerts`, and `source` fields. Delivery failure is
+   reported in the log but does not hide the failed run.
+6. Verify: run the **Portal alerting** workflow manually once. A healthy portal
+   exits `0`; stop the portal or use a wrong token to confirm the job fails and
+   the webhook (if configured) receives the alert. Remove the variables to
+   pause alerting.
+
+Scheduled workflows are disabled after 60 days without a commit in a public
+repository. Re-enable from the Actions tab if that happens. Firing alerts also
+fail the workflow run, so GitHub notifies repository watchers even without a
+webhook.
 
 ## Static frontend
 
@@ -137,11 +193,25 @@ The exported site has no server-side logging. What it does have:
 | `RELEASE` / `GIT_SHA` | portal | Recommended | Build identity in logs and metrics |
 | `X-Request-Id` (header) | portal | Optional inbound | Accepted only when already safe to log |
 
+## Portal API rate limiting
+
+`server/_core/rateLimit.ts` applies a bounded, per-process sliding-window limit
+to every `/api/` surface (only `/api/health/live` is exempt): `callback`, `auth`,
+`read`, and `write` classes keyed by client address (or the bounded trusted
+proxy hop when `TRUST_PROXY_HOPS` is set). It is defence-in-depth for a single
+Node process; it is not a distributed quota. A persistent edge/gateway limit for
+general public API traffic requires the owner's hosting/gateway configuration.
+Exact steps are in `docs/production-readiness.md` ("Persistent API edge rate
+limit").
+
 ## Known gaps
 
 - There is **no distributed trace** and no OpenTelemetry exporter; correlation is
   by `requestId`, not by span.
-- There is **no alert delivery** in this repository: thresholds above must be
-  configured in the metrics backend, which the owner must provision.
-- Metrics are **per process**; gateway-level rate limiting dashboards do not
-  exist here.
+- **Alert delivery** exists as the scheduled evaluator above (failed workflow
+  run plus optional webhook). A Prometheus/Alertmanager or paging service is not
+  provisioned; the owner must supply it if paging beyond GitHub notifications or
+  a generic webhook is required.
+- Metrics are **per process**; with multiple replicas each replica must be
+  scraped and alert counters are evaluated per scraped target. Gateway-level
+  rate-limit metrics do not exist here.

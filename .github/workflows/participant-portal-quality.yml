@@ -5,8 +5,14 @@ on:
     paths:
       - "apps/participant-portal/**"
       - "scripts/check-portal-migrations.mjs"
+      - "scripts/check-portal-alerts.mjs"
+      - "scripts/check-portal-alerts.test.mjs"
+      - "scripts/portal-backup.mjs"
+      - "scripts/portal-backup.test.mjs"
       - ".github/workflows/participant-portal-quality.yml"
       - ".github/workflows/candidate-static-assessment.yml"
+      - ".github/workflows/portal-alerting.yml"
+      - ".github/workflows/portal-backup.yml"
       - ".github/workflows/frontend-quality.yml"
       - ".github/workflows/backend-quality.yml"
       - ".github/workflows/security.yml"
@@ -17,8 +23,14 @@ on:
     paths:
       - "apps/participant-portal/**"
       - "scripts/check-portal-migrations.mjs"
+      - "scripts/check-portal-alerts.mjs"
+      - "scripts/check-portal-alerts.test.mjs"
+      - "scripts/portal-backup.mjs"
+      - "scripts/portal-backup.test.mjs"
       - ".github/workflows/participant-portal-quality.yml"
       - ".github/workflows/candidate-static-assessment.yml"
+      - ".github/workflows/portal-alerting.yml"
+      - ".github/workflows/portal-backup.yml"
       - ".github/workflows/frontend-quality.yml"
       - ".github/workflows/backend-quality.yml"
       - ".github/workflows/security.yml"
@@ -65,6 +77,21 @@ jobs:
       - name: Production build
         run: pnpm build
 
+  operations-tooling:
+    name: Portal alert and backup tooling tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: Run alert and backup script tests
+        run: node --test scripts/check-portal-alerts.test.mjs scripts/portal-backup.test.mjs
+
   filesystem-security:
     name: Trivy dependency, secret, and configuration scan
     runs-on: ubuntu-latest
@@ -102,4 +129,4 @@ jobs:
         run: "go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12"
       - name: Lint every workflow
         run: |
-          "$(go env GOPATH)/bin/actionlint" .github/workflows/participant-portal-quality.yml .github/workflows/candidate-static-assessment.yml .github/workflows/frontend-quality.yml .github/workflows/backend-quality.yml .github/workflows/security.yml .github/workflows/release-gates.yml .github/workflows/load-test.yml .github/workflows/intake-service.yml
+          "$(go env GOPATH)/bin/actionlint" .github/workflows/participant-portal-quality.yml .github/workflows/candidate-static-assessment.yml .github/workflows/frontend-quality.yml .github/workflows/backend-quality.yml .github/workflows/security.yml .github/workflows/release-gates.yml .github/workflows/load-test.yml .github/workflows/intake-service.yml .github/workflows/portal-alerting.yml .github/workflows/portal-backup.yml

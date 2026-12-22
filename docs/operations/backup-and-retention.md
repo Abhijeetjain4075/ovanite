@@ -1,9 +1,11 @@
 # Backup and retention runbook
 
-This runbook covers every stateful store in the project. Nothing here is
-automated from this repository: there are no production credentials, no scheduler
-and no managed database in CI. Each section states what the owner must configure,
-how a restore is proven, and what the acceptable loss window is.
+This runbook covers every stateful store in the project. The repository contains
+the backup tooling and an opt-in scheduled workflow
+(`.github/workflows/portal-backup.yml`), but no production credentials or
+backup destination: those remain owner-supplied. The workflow is skipped until
+the owner enables it and provides secrets. Each section states what the owner
+must configure, how a restore is proven, and what the acceptable loss window is.
 
 Review it before every release that changes a schema, and rehearse the restore
 drills at least quarterly.
@@ -12,7 +14,7 @@ drills at least quarterly.
 
 | Store | Contents | Backup mechanism | Owner action required |
 | --- | --- | --- | --- |
-| Portal MySQL (`DATABASE_URL`) | Users, sessions, submissions, rubric versions, validation results, evaluations, decisions, withdrawals, automated assessment runs, terms versions, and the hash-chained `portal_audit_events` | Managed provider snapshots **plus** logical `mysqldump` exports | Provision managed MySQL with automated backups and point-in-time recovery; store dump destination credentials as secrets |
+| Portal MySQL (`DATABASE_URL`) | Users, sessions, submissions, rubric versions, validation results, evaluations, decisions, withdrawals, automated assessment runs, terms versions, and the hash-chained `portal_audit_events` | Managed provider snapshots **plus** logical `mysqldump` exports through `scripts/portal-backup.mjs` or the opt-in workflow | Provision managed MySQL with automated backups and point-in-time recovery; arm the backup workflow with the database URL and private S3 destination secrets |
 | Object storage (presigned S3-compatible, reached through `MANUS_API_URL`) | Uploaded participant artefacts referenced by `/manus-storage/<key>` | Provider versioning + lifecycle policy | Enable bucket versioning, object lock if available, and a deletion-protection policy |
 | Motoko backend canister | All published and draft content (products, FAQs, site copy) plus admins and submissions policy in stable memory | Stable-memory snapshot on upgrade + periodic export through the admin query surface | Fund the canister, configure the owner principal, and rehearse an upgrade |
 | Frontend build artefact | Static bundle and publicly injected `env.json` | Git tag + immutable deploy artefact | Keep the deploy artefact for every released tag; never rebuild an old release from a moving branch |
@@ -33,22 +35,77 @@ drills at least quarterly.
 
 ### Logical dump
 
-Run against a read replica or during a low-traffic window. The portal writes an
-append-only hash chain in `portal_audit_events`, so a restore must not silently
-rewrite or drop those rows.
+The repository tool `scripts/portal-backup.mjs` creates, checksums, and verifies
+a logical dump. Run it against a read replica or during a low-traffic window.
+The portal writes an append-only hash chain in `portal_audit_events`, so a
+restore must not silently rewrite or drop those rows. The tool refuses to
+overwrite an existing file, passes the password to `mysqldump` through
+`MYSQL_PWD` (never argv or logs), writes mode `0600` files, and removes the
+archive if verification fails.
 
 ```bash
 umask 077
 : "${DATABASE_URL:?set DATABASE_URL}"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-mysqldump --single-transaction --quick --routines --triggers \
-  --set-gtid-purged=OFF --default-character-set=utf8mb4 \
-  --no-tablespaces "$DATABASE_URL" | gzip -9 > "portal-${stamp}.sql.gz"
-sha256sum "portal-${stamp}.sql.gz" > "portal-${stamp}.sql.gz.sha256"
+node scripts/portal-backup.mjs dump --out "portal-${stamp}.sql.gz"
+node scripts/portal-backup.mjs verify "portal-${stamp}.sql.gz"
 ```
 
-Upload both files to the backup bucket, then delete the local copies. Verify the
-checksum **after** upload and record the resulting object key in the release log.
+`dump` runs `mysqldump --single-transaction --quick --routines --triggers
+--set-gtid-purged=OFF --default-character-set=utf8mb4 --no-tablespaces`, streams
+it through gzip while hashing, writes the `.sha256` sidecar, then verifies the
+archive automatically. `verify` checks the sidecar or `--sha256 <hex>`, gzip
+integrity, every required portal table, the audit hash-chain columns (`prevHash`,
+`hash`, `hashVersion`), the `portal_audit_chain_state` lock row table, and that
+`__drizzle_migrations` recorded at least one applied migration. Unit and CLI
+coverage is in `scripts/portal-backup.test.mjs`.
+
+Upload both files to the private backup bucket (server-side encryption, e.g.
+`aws s3 cp --sse AES256`), verify the uploaded object's SHA-256 against the
+local digest, then delete the local copies and record the object key in the
+release log. Never upload a database dump as a GitHub Actions artifact or attach
+it to a ticket.
+
+### Opt-in scheduled backup workflow
+
+`.github/workflows/portal-backup.yml` runs the tooling tests on every run and
+performs two opt-in jobs:
+
+1. **Portal MySQL** (`OVANITE_PORTAL_BACKUP_ENABLED=true`): creates and verifies a
+   dump, uploads the archive and `.sha256` sidecar with `--sse AES256`, re-reads
+   the uploaded object to compare SHA-256, then deletes local files.
+2. **Intake export** (`OVANITE_INTAKE_BACKUP_ENABLED=true`): runs
+   `services/intake/scripts/export-submissions.mjs` using `INTAKE_ADMIN_TOKEN`,
+   packages the export, uploads it with `--sse AES256`, verifies the uploaded
+   checksum, then deletes local personal data.
+
+Owner setup in repository settings (`Abhijeetjain4075/ovanite`):
+
+1. Provision a **private** S3-compatible bucket in a different account or region
+   with versioning on, default encryption on (SSE-S3 or KMS), public access
+   blocked, and a 90-day lifecycle rule matching the retention table.
+2. Add repository **variables**: `OVANITE_BACKUP_S3_BUCKET`,
+   `OVANITE_BACKUP_AWS_REGION`, optional `OVANITE_BACKUP_S3_PREFIX` (defaults are
+   `ovanite-backups/portal` and `ovanite-backups/intake`), and
+   `OVANITE_PORTAL_BACKUP_ENABLED=true` / `OVANITE_INTAKE_BACKUP_ENABLED=true`.
+3. Add repository **secrets**: `OVANITE_PORTAL_DATABASE_URL` (read-only backup
+   user preferred), `INTAKE_ADMIN_TOKEN` (only for the intake job),
+   `OVANITE_BACKUP_AWS_ACCESS_KEY_ID`, and
+   `OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY` (least-privilege write to that prefix
+   only).
+4. Apply migrations `0000`–`0005` to the portal database before enabling the
+   portal job; verification requires every table and the migration record.
+5. Run the **Portal and intake backups** workflow manually once. Confirm both
+   objects exist in the bucket, download the portal archive, and run
+   `node scripts/portal-backup.mjs verify <downloaded.sql.gz>`; it must exit `0`.
+   Restore it into a disposable database as described in the restore drill.
+6. Provider snapshots and point-in-time recovery still must be enabled on the
+   managed MySQL; the workflow dump is an additional off-host recovery artefact,
+   not a replacement.
+
+Scheduled workflows are disabled after 60 days without a commit in a public
+repository. Re-enable from the Actions tab if that happens. Remove the
+`OVANITE_*_BACKUP_ENABLED` variables to pause backups.
 
 ### Restore drill (never against production)
 
@@ -273,10 +330,13 @@ unpublishing leaves the data, secrets and URL in place.
 
 ## What is deliberately not automated here
 
-- No cron, scheduled workflow or cron container performs backups: doing that
-  safely needs production credentials and a destination, both owner-supplied.
+- Backup scheduling is opt-in and **skipped** until the owner supplies database
+  credentials, a private encrypted destination, and enables the workflow
+  variables. There is no production deployment yet, so no workflow job has run
+  against production data.
 - No retention job runs on a schedule. The purge exists and is tested, but
   running it needs the operator token and a reviewed decision, so it is invoked
   by hand and its output is the audit trail.
 - No restore has been performed against production data, because there is no
-  production deployment yet.
+  production deployment yet. The dump/verify tooling and drill steps are tested
+  locally only.

@@ -18,7 +18,9 @@ that a service is deployed, financed, monitored or lawful.
 | Frontend runtime configuration fails loudly | Ready | `src/frontend/src/lib/runtimeConfig*.ts`, console error + visible panel on a deployed origin |
 | Frontend deployability gate | Ready | `node src/frontend/scripts/verify-runtime-config.mjs` (release gates workflow verifies both refusal and acceptance) |
 | Production preflight (owner principal, canister id, backend host, portal secrets) | Ready and armed | `node scripts/preflight-production.mjs --self-test` |
-| Participant portal typecheck, unit tests, build | Ready | Participant portal quality workflow |
+| Participant portal typecheck, unit tests, build | Ready | `pnpm check`, `pnpm test` (164 tests), and `pnpm build` pass locally with locked dependencies (Node 24, pnpm 10.18.0); enforced by the participant portal quality workflow |
+| Portal assessment stale-run recovery and operator controls | Ready | `server/portal/assessmentRecovery.ts`, recovery/cancel procedures and admin UI controls; `assessmentRecovery.test.ts`; exact activation steps below |
+| Portal API rate limiting (in-process defence-in-depth) | Ready (code) | `server/_core/rateLimit.ts` covers every `/api/` surface with bounded sliding windows; unit and HTTP tests; persistent edge/gateway limit is owner-only below |
 | Dependency, secret and configuration scanning | Ready | `security.yml`, Trivy `vuln,secret,misconfig` for all three trees, HIGH/CRITICAL, `ignore-unfixed` |
 | Repository secret and forbidden-path scan (tracked, history, credential shapes) | Ready | `security.yml` `secret-scan` job runs `scripts/scan-secrets.mjs` over full git history and its tests |
 | Intake service (forms and careers) | Deployed; mirror inactive | Production site `ovanite-intake-gn5iks.freebuff.site` with `DB`, `FILES`, `INTAKE_ADMIN_TOKEN`, `RATE_SALT`. `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are not set yet; see "Intake Supabase mirror secrets" below |
@@ -27,8 +29,8 @@ that a service is deployed, financed, monitored or lawful.
 | Metrics | Ready (code) | `/api/metrics` with bearer token; hidden without `METRICS_TOKEN` |
 | Browser E2E smoke | Ready | `src/frontend/e2e/smoke.spec.ts` against `vite preview` |
 | Load test harness | Ready (harness only) | `scripts/load-test.mjs`; no target has been measured |
-| Backup and retention procedure | Documented | `docs/operations/backup-and-retention.md`; no automated backup exists |
-| Alerting | **Not done** | Thresholds documented in `docs/operations/observability.md`; no metrics backend or alert route is provisioned |
+| Backup and retention | Tooling ready; scheduled backups not armed | `scripts/portal-backup.mjs` dump/verify + `portal-backup.test.mjs`; opt-in `.github/workflows/portal-backup.yml`; procedure in `docs/operations/backup-and-retention.md`. No production dump or destination exists yet |
+| Alerting | Code and workflow ready; not armed | `scripts/check-portal-alerts.mjs` + `check-portal-alerts.test.mjs`; scheduled `.github/workflows/portal-alerting.yml`; thresholds in `docs/operations/observability.md`. Owner must set variables/secrets below and provision a portal to monitor |
 | Legal copy | **Not done** | `privacyBody` / `termsBody` still seed `null` |
 | Branch protection, secret scanning at the org level, owner-only approvals | **Not done** | Repository settings, not code |
 | Production deployment | **Not done** | Blocked on owner inputs below |
@@ -63,8 +65,10 @@ current unconfigured repository. A gate that cannot fail is not a gate.
    optional `METRICS_TOKEN`, `ERROR_WEBHOOK_URL`, `RELEASE`.
 5. **Legal copy** — reviewed privacy policy and terms, published through the admin
    surface.
-6. **Operational services** — a metrics backend with alert routes, log retention,
-   an uptime monitor, and a backup destination with a retention policy.
+6. **Operational services** — alerting variables/secrets (and optionally a
+   metrics backend or paging service), a private encrypted backup destination
+   with retention, and an edge/gateway rate limit. Exact steps are in the
+   sections below.
 7. **Repository governance** — required checks on `main`, owner-only approval, and
    secret scanning. These are settings, not files.
 8. **Intake Supabase mirror secrets** — `SUPABASE_URL` and
@@ -109,6 +113,165 @@ Owner setup steps:
 Never put either value in chat, a commit, `env.json`, the frontend bundle or a
 shell command line. Only the secret names are documented here.
 
+## Portal alerting configuration (owner only)
+
+Implemented in the repository, blocked only on the deployed portal URL and
+credentials. Exact steps are also in `docs/operations/observability.md`.
+
+1. Deploy the portal and set `METRICS_TOKEN` on it (`openssl rand -base64 48`, at
+   least 32 characters). Confirm `GET /api/metrics` returns `200` with
+   `Authorization: Bearer <token>` and a wrong or missing token returns `401`/`404`.
+2. In `Abhijeetjain4075/ovanite` → Settings → Secrets and variables → Actions:
+   - variables: `OVANITE_PORTAL_ALERTING_ENABLED=true` and
+     `OVANITE_PORTAL_BASE_URL=https://<portal-host>` (origin only);
+   - secrets: `OVANITE_PORTAL_METRICS_TOKEN` (same value as the portal),
+     optional `OVANITE_ALERT_WEBHOOK_URL` (HTTPS URL without credentials;
+     receives a Slack-compatible JSON body with `text`, `alerts`, `source`).
+3. Verify manually: run the **Portal alerting** workflow (`.github/workflows/portal-alerting.yml`)
+   or run `node scripts/check-portal-alerts.mjs` with `PORTAL_BASE_URL` and
+   `PORTAL_METRICS_TOKEN` in the environment. Exit `0` is healthy, `2` means an
+   alert fired, `1` is a configuration error. Prove failure detection by using a
+   wrong token (expect `metrics_unavailable`) and by stopping the portal (expect
+   `liveness_failed`/`readiness_failed`).
+4. Remove `OVANITE_PORTAL_ALERTING_ENABLED` to pause. Scheduled workflows are
+   disabled after 60 days without a repository commit; re-enable in Actions.
+
+**Blocked:** no portal origin, `METRICS_TOKEN`, webhook, or paging backend is
+provisioned. No Prometheus/Alertmanager is required for the built-in check; if
+paging beyond failed workflow notifications and the webhook is required, the
+owner must provision that backend.
+
+## Portal and intake backup configuration (owner only)
+
+Implemented in `scripts/portal-backup.mjs`, its tests, and the opt-in
+`.github/workflows/portal-backup.yml`. Full runbook:
+`docs/operations/backup-and-retention.md`.
+
+1. Provision managed MySQL with automated snapshots and point-in-time recovery.
+   Apply migrations `0000`–`0005`. Use a least-privilege backup user if possible.
+2. Provision a private S3-compatible destination bucket in a different account
+   or region: versioning on, default encryption on (SSE-S3 or KMS), public
+   access blocked, 90-day lifecycle rule.
+3. Set repository variables: `OVANITE_BACKUP_S3_BUCKET`,
+   `OVANITE_BACKUP_AWS_REGION`, optional `OVANITE_BACKUP_S3_PREFIX`, and enable
+   `OVANITE_PORTAL_BACKUP_ENABLED=true` and/or
+   `OVANITE_INTAKE_BACKUP_ENABLED=true`.
+4. Set repository secrets: `OVANITE_PORTAL_DATABASE_URL`,
+   `OVANITE_BACKUP_AWS_ACCESS_KEY_ID`,
+   `OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY`, and `INTAKE_ADMIN_TOKEN` for the
+   intake job.
+5. Verify manually: run the **Portal and intake backups** workflow. Download the
+   uploaded archive and run
+   `node scripts/portal-backup.mjs verify <downloaded.sql.gz>`; it must exit `0`.
+   Then perform the restore drill in the runbook against a disposable MySQL
+   instance (checksum, gunzip/mysql restore, `db:migrate` reports no pending
+   migrations, `/api/health/ready` returns `200`, row counts match, audit chain
+   verifies). Record the drill result, duration, and object key.
+6. Local dump/verify also works by hand:
+   `DATABASE_URL=… node scripts/portal-backup.mjs dump --out portal-<stamp>.sql.gz`.
+   The tool never prints the URL or password and removes a dump that fails
+   verification.
+
+**Blocked:** no managed portal database, no `DATABASE_URL`, no private bucket or
+AWS credentials exist yet; no production backup or restore drill has run.
+Provider snapshots and point-in-time recovery remain mandatory.
+
+## Persistent API edge rate limit (owner only)
+
+The portal already limits every `/api/` surface in-process by client address
+(`callback`, `auth`, `read`, `write` classes; `/api/health/live` exempt). That
+limiter is memory-only per process and cannot protect multiple replicas or the
+hosting edge. Configure the persistent limit at the hosting gateway/CDN:
+
+1. Put the portal behind a gateway/CDN that supports per-client request rate
+   limits (for example provider WAF/rate-limit rules or a reverse proxy).
+2. Apply distinct limits to `/api/*` (and `/manus-storage/*` if proxied), with a
+   tighter limit for `/api/oauth/*` and `/api/trpc/*` write methods, and a
+   separate allowance for `/api/assessment/callback` (it is authenticated by a
+   bearer secret, so do not block GitHub-hosted runner egress by IP).
+3. Return `429` with `Retry-After`; keep `/api/health/live` reachable for
+   orchestrator liveness checks.
+4. Set portal environment `TRUST_PROXY_HOPS` to the exact number of trusted proxy
+   hops in front of Node (normally `1`) so the in-process limiter keys on the
+   real client address. Never set it higher than the trusted chain; test that a
+   spoofed `X-Forwarded-For` does not change the limit bucket.
+5. Verify: burst more requests than the configured limit from one client with
+   `curl` (expect `429` and `Retry-After`), confirm a different client is not
+   blocked, confirm `/api/health/live` stays `200`, and check the portal's
+   `/api/metrics` still counts rejected requests.
+
+**Blocked:** portal hosting/gateway is not deployed and the owner has not chosen
+a provider or limits. The repository cannot provision this from code.
+
+## Portal static-assessment live activation (owner only)
+
+Code, migrations, workflow, callback validation, and stale-run recovery are in
+the repository (`apps/participant-portal/TODO.md` records the evidence). Activation:
+
+1. Apply migrations `0000`–`0005` to the production portal database; do not
+   reset or seed data.
+2. Deploy the portal with `DATABASE_URL`, `MANUS_PROJECT_ID`, `OWNER_OPEN_ID`,
+   `MANUS_JWT_SECRET`, `MANUS_OAUTH_API_URL`, `RELEASE`, `METRICS_TOKEN`, and the
+   assessment settings: `OVANITE_GITHUB_ACTIONS_TOKEN` (fine-grained, Actions:
+   write on this repository only), `OVANITE_ASSESSMENT_CALLBACK_SECRET` (≥32
+   bytes), `OVANITE_ASSESSMENT_PORTAL_BASE_URL` (HTTPS origin of this portal),
+   `OVANITE_ASSESSMENT_PORTAL_ALLOWED_HOST` (exact hostname), and optional
+   `OVANITE_ASSESSMENT_WORKFLOW_REF` (default `main`).
+3. In GitHub repository settings, set the workflow secret
+   `OVANITE_ASSESSMENT_CALLBACK_SECRET` to the same value as the portal and the
+   repository variables `OVANITE_ASSESSMENT_PORTAL_BASE_URL` and
+   `OVANITE_ASSESSMENT_PORTAL_ALLOWED_HOST` to the same public values.
+4. Verify `/api/health/ready` returns `200` with `{"status":"ready"}`.
+5. Sign in as a reviewer, open an authorized public test submission, request a
+   static assessment, confirm the run moves `queued → dispatched → running →
+   completed` with a report and workflow URL, and confirm the callback audit
+   events appear. Then confirm a cancelled or callback-lost run can be recovered
+   with **Recover stale runs** or marked **Mark run cancelled** in the admin
+   submission page (or by requesting a new scan after the stale threshold).
+
+**Blocked:** portal deployment, production migrations, OAuth/JWT/DB secrets, the
+GitHub token/secret/variables, and an authorized public test repository are all
+owner-supplied. Live dispatch/callback has not been exercised.
+
+## First-run owner and program publication (owner only)
+
+1. Set `OWNER_OPEN_ID` in the protected runtime environment to the verified
+   owner identity. A missing value never auto-elects an owner (`server/portal/access.ts`
+   and its tests cover the unset case); database role edits cannot grant owner.
+2. Sign in as owner, publish reviewed program **terms** (draft → published) in
+   `/admin/terms` and a reviewed **rubric** in `/admin/evaluations`. Terms and
+   rubric drafts are seeded unapproved; final submission requires the current
+   `published` terms version and scoring requires a `published` rubric, so both
+   fail closed until the owner publishes.
+3. Confirm `/api/health/ready` stays `200` and a participant cannot submit
+   before terms are published (expect `PRECONDITION_FAILED`).
+
+**Blocked:** owner identity, legal review of terms/privacy, and the approved
+rubric content are owner decisions; placeholders must not be published.
+
+## Explicit owner-only blocked list
+
+Everything below cannot be completed in the repository. Each row states what is
+blocked and why.
+
+| Item | Blocked on | Why / action |
+| --- | --- | --- |
+| Backend owner principal (`ownerPrincipalText`) | Owner Internet Identity principal | Cannot invent an identity; ownership can never be claimed until set |
+| Backend canister deployment | Canister id, cycles, controller custody | No funded canister exists; backend deploy cannot be verified |
+| Runtime origin(s) | Final public origin(s) | Needed for `OVANITE_II_DERIVATION_ORIGIN` and backend CORS |
+| Portal deployment and secrets | `DATABASE_URL`, OAuth/project secrets, `OWNER_OPEN_ID`, `MANUS_JWT_SECRET`, `MANUS_OAUTH_API_URL` | Portal is separate from the marketing site; without these it cannot start or authenticate |
+| Legal copy | Approved privacy policy and terms | No approved legal text; code stays fail-closed until published |
+| Alerting armed | Portal URL, `METRICS_TOKEN`, optional webhook/paging service | Workflow skips until repository variables/secrets are set; no metrics backend exists |
+| Backups armed and restore drill | Managed MySQL credentials, private encrypted bucket, AWS keys, `INTAKE_ADMIN_TOKEN` | Workflow skips until owner secrets/variables exist; no production restore has been run |
+| Persistent edge rate limit | Hosting/gateway provider, limits, `TRUST_PROXY_HOPS` | In-process limiter is single-process only; gateway is infrastructure outside the repo |
+| Static-assessment live activation | Applied migrations, deployed portal, GitHub token/secret/variables, test repository | Workflow and portal must both be configured; no round-trip has run |
+| Intake Supabase mirror | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Not set in production intake; mirror inactive (see section above) |
+| Portal retention decisions | Owner/legal retention and legal-hold policy | Automated purge is deliberately not scheduled until decisions are recorded |
+| SBOM isolation / Playwright staging / dynamic scans | Authorized isolated staging target and runner design | Must not run against arbitrary third-party or production targets |
+| Restore drill and load baseline | Deployed staging/production target | No target exists yet; load-test harness is ready only |
+| Repository governance | Branch protection, required checks, org secret scanning, owner-only approvals | Repository settings, not files |
+| Branch consolidation (`mavis` and obsolete branches) | Repository runbook ruling and remote push credentials | `docs/operations/branch-consolidation.md` still says obsolete branches must not be merged; do not merge without updating that runbook |
+
 ## Release sequence once the inputs exist
 
 1. Set the owner principal; run `mops check backend`, `mops build backend`, and the
@@ -124,10 +287,11 @@ shell command line. Only the secret names are documented here.
    whose `ALLOWED_ORIGINS` contains this exact origin (see
    [`services/intake/README.md`](../services/intake/README.md)).
 6. Run the E2E smoke lane against the deployed origin, then a baseline load test.
-7. Confirm `/api/metrics` responds with the token and that the first alerts fire
-   during a deliberate failing probe.
-8. Take a logical database dump, a canister snapshot, and record both object keys
-   against the release tag.
+7. Confirm `/api/metrics` responds with the token, arm the **Portal alerting**
+   workflow, and confirm the first alert fires during a deliberate failing probe.
+8. Arm the **Portal and intake backups** workflow or run
+   `scripts/portal-backup.mjs dump` manually, verify the archive, take a canister
+   snapshot, and record both object keys against the release tag.
 9. Only then announce the release.
 
 ## Definition of done for "production ready"
@@ -139,6 +303,9 @@ All of the following, simultaneously:
   sets no `runtimeConfigError` marker, and `runtimeMode` reports the intended
   mode (`static` only while no canister is configured);
 - `/api/health/ready` is `200` and `/api/metrics` is scraped successfully;
+- the portal alert workflow is armed and fails on a deliberate probe failure, and
+  the backup workflow or manual dump is verified and uploaded to the private
+  encrypted destination;
 - E2E smoke passes against the deployed origin;
 - one restore drill and one load baseline have been completed and written down;
 - legal copy is published;

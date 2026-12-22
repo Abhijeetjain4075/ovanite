@@ -47,18 +47,24 @@ This file is the project ToDo fallback because no native project ToDo tool is av
 - Add admin review UI to request a scan, poll active run state, view immutable SHA and findings, and distinguish the scanner gate signal from a human decision.
 - Typecheck, unit tests, production build, Trivy workflow CI, and static-assessment callback/dispatch workflow must pass before activation.
 
+## [x] Automated static-assessment stale-run recovery and operator controls
+
+- Added deterministic stale-run policy in `server/portal/assessmentRecovery.ts`: queued runs after 10 minutes, dispatched runs after 30 minutes, and running runs after 2 hours (longer than the 15-minute workflow job timeout) are classified stale with a reason.
+- Requesting a new scan now recovers stale active runs for that submission to `failed` with a safe error code and audit event before creating a new run, so a cancelled or callback-lost workflow cannot block scanning forever.
+- Added reviewer procedures `reconcileStaleAutomatedAssessmentRuns` (bulk recover for a submission) and `cancelAutomatedAssessmentRun` (mark an externally cancelled or stuck active run as `cancelled` with `operator_cancelled`). Both audit the transition.
+- The admin submission page now flags stale runs, explains the reason, offers recovery/cancel actions, and keeps run polling active only while a run is queued, dispatched, or running. Covered by `server/portal/assessmentRecovery.test.ts`.
+
 ## [ ] Automated static-assessment production activation and next-stage verification
 
-- The candidate assessment workflow is now present on the default branch. Verify live dispatch and callback only after the separate portal, database migration, authentication, callback credentials, and HTTPS portal URL have been configured; workflow presence alone is not an end-to-end test.
-- Apply the reviewed additive migration in the actual participant-portal database; do not reset or seed production data.
+- The candidate assessment workflow is now present on the default branch. Verify live dispatch and callback only after the separate portal, database migration, authentication, callback credentials, and HTTPS portal URL have been configured; workflow presence alone is not an end-to-end test. Exact owner steps are in `docs/production-readiness.md`.
+- Apply the reviewed additive migrations (`0000`–`0005`) in the actual participant-portal database; do not reset or seed production data.
 - Deploy the participant portal itself with valid existing authentication and database configuration; the marketing site deployment alone does not prove that this separate portal is deployed.
 - Configure the least-privilege GitHub Actions dispatch token, matching callback secret, portal HTTPS base URL, and GitHub Actions variable/secret; verify a callback round-trip using an explicitly authorized public test repository.
-- Add stale-run recovery and operator-visible handling for cancelled or callback-lost workflow runs before wide intake.
-- Add SBOM generation, a separately isolated Opengrep/Gitleaks pass, retained test evidence, then Playwright functional verification against an authorized isolated staging target.
+- SBOM generation is implemented in the candidate workflow (`candidate.sbom.cdx.json` digest and component count are required by the callback schema). A separately isolated Opengrep/Gitleaks pass, retained test evidence, and Playwright functional verification against an authorized isolated staging target remain open.
 - Only after a reviewed sandboxed runner design, add builds/tests with network egress denied by default. Dynamic ZAP and k6 checks require explicit scope/authorization and must not run against arbitrary third-party targets or production.
-- Add a persistent edge/gateway rate limit for general public API traffic; the per-reviewer scan quota is not a replacement for general API rate limiting.
+- General API abuse protection exists in code as a bounded per-process limiter covering every `/api/` surface (`server/_core/rateLimit.ts`, tested in `rateLimit.test.ts` and `rateLimit.http.test.ts`), plus the per-reviewer assessment quota. A persistent edge/gateway rate limit for multi-instance or host-level traffic is owner-provisioned infrastructure; exact setup and verification steps are in `docs/production-readiness.md`.
 
 ## [ ] First-run Ovanite owner and approved program configuration
 
-- Before participant intake is opened, provision the exact verified owner `openId` in protected runtime settings as `OWNER_OPEN_ID`. A database role assignment alone is not owner proof, and a missing setting must not auto-elect a fallback owner. Verify production database state/connectivity through readiness before launch; do not rely on an old preview database count or auto-promote the first login.
-- The authorized owner must publish Ovanite-approved program terms and a rubric. Until approved terms are published, final submissions must remain fail-closed; placeholder language must not be treated as approved.
+- Before participant intake is opened, provision the exact verified owner `openId` in protected runtime settings as `OWNER_OPEN_ID`. A database role assignment alone is not owner proof, and a missing setting must not auto-elect a fallback owner (access tests cover the unset case). Verify production database state/connectivity through readiness before launch; do not rely on an old preview database count or auto-promote the first login.
+- The authorized owner must publish Ovanite-approved program terms and a rubric. Until approved terms are published, final submissions must remain fail-closed; placeholder language must not be treated as approved. The code path is already fail-closed: submission requires the current `published` terms version and scoring requires a `published` rubric; migrations seed only `draft` rows. Publication itself is owner-only.
