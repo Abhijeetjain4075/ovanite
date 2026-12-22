@@ -304,7 +304,16 @@ export default function SubmitProject() {
                         : `${files.length} attachments stored.`}
                     </p>
                   ) : null}
-                  <div className="mt-6">
+                  <div className="mt-6 flex flex-wrap gap-3">
+                    <SecondaryButton asChild>
+                      <Link
+                        to="/participants/status"
+                        state={{ reference: received }}
+                        data-ocid="intake.status_link"
+                      >
+                        Check review status
+                      </Link>
+                    </SecondaryButton>
                     <SecondaryButton asChild>
                       <Link to="/participants">Back to participants</Link>
                     </SecondaryButton>

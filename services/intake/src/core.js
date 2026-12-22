@@ -586,6 +586,119 @@ async function authorizeOperator(request, deps) {
   return null;
 }
 
+const REFERENCE_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Status lookups are cheap but guessable in bulk: 30 per client per hour. */
+const STATUS_LIMIT = { windowMs: 60 * 60 * 1000, max: 30 };
+
+/**
+ * POST /api/intake/status — the submitter's own review status.
+ *
+ * A submission is returned only when both the reference (a random UUID handed
+ * out once at submission time) and the email on the record match. A wrong
+ * email is indistinguishable from an unknown reference, the comparison is
+ * constant-time, and lookups are rate limited. No attachment id, object key or
+ * download link is ever returned: the user sees decisions, not storage.
+ */
+export async function handleSubmissionStatus(request, deps) {
+  const { store, allowedOrigins } = deps;
+  if (request.method !== "POST") {
+    return json(
+      405,
+      { ok: false, error: "method_not_allowed" },
+      { allow: "POST, OPTIONS" },
+    );
+  }
+  const origin = request.headers.get("origin");
+  if (origin && !allowedOrigins.includes(origin)) {
+    return json(403, { ok: false, error: "origin_not_allowed" });
+  }
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    return json(415, { ok: false, error: "unsupported_media_type" });
+  }
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (
+    (Number.isFinite(declared) && declared > MAX_BODY_BYTES) ||
+    (await request.clone().text()).length > MAX_BODY_BYTES
+  ) {
+    return json(413, { ok: false, error: "payload_too_large" });
+  }
+  let body;
+  try {
+    body = JSON.parse(await request.text());
+  } catch {
+    return json(400, { ok: false, error: "invalid_json" });
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return json(400, { ok: false, error: "invalid_payload" });
+  }
+  const reference = cleanString(body.reference);
+  const email = cleanString(body.email);
+  if (!REFERENCE_PATTERN.test(reference) || !EMAIL_PATTERN.test(email)) {
+    return json(400, { ok: false, error: "invalid" });
+  }
+
+  const now = typeof deps.now === "number" ? deps.now : Date.now();
+  const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "");
+  const windowStart =
+    Math.floor(now / STATUS_LIMIT.windowMs) * STATUS_LIMIT.windowMs;
+  const bucket = `${fingerprint}:status:${windowStart}`;
+  if (typeof store.takeRateToken === "function") {
+    const count = await store.takeRateToken(bucket, windowStart);
+    if (count > STATUS_LIMIT.max) {
+      return json(
+        429,
+        { ok: false, error: "rate_limited" },
+        {
+          "retry-after": String(
+            Math.max(
+              1,
+              Math.ceil((windowStart + STATUS_LIMIT.windowMs - now) / 1000),
+            ),
+          ),
+        },
+      );
+    }
+  }
+
+  const record =
+    typeof store.findSubmission === "function"
+      ? await store.findSubmission(reference)
+      : null;
+  // Always run a comparison so a missing record is not measurably faster than
+  // a record with a wrong email.
+  const emailMatches = await constantTimeEqual(
+    email.toLowerCase(),
+    record ? String(record.email ?? "").toLowerCase() : "\u0000none",
+  );
+  if (!record || !emailMatches) {
+    return json(404, { ok: false, error: "not_found" });
+  }
+
+  const files =
+    typeof store.listFiles === "function"
+      ? await store.listFiles(reference)
+      : [];
+  return json(200, {
+    ok: true,
+    reference: record.id,
+    kind: record.kind,
+    project: record.project ?? null,
+    status: record.status ?? null,
+    createdAt: record.createdAt ?? record.created_at ?? null,
+    reviewStatus: record.reviewStatus ?? "pending",
+    reviewedAt: record.reviewedAt ?? null,
+    files: files.map((file) => ({
+      name: file.name,
+      size: file.size,
+      reviewStatus: file.reviewStatus ?? "pending",
+      reviewedAt: file.reviewedAt ?? null,
+    })),
+  });
+}
+
 /**
  * GET /api/intake — operator read path.
  *
@@ -700,6 +813,8 @@ export async function handleFileList(request, deps) {
       // key and to record the same digest. Operator-only, like this route.
       objectKey: file.objectKey,
       digest: file.digest,
+      reviewStatus: file.reviewStatus ?? "pending",
+      reviewedAt: file.reviewedAt ?? null,
     })),
   });
 }
@@ -760,9 +875,6 @@ export async function handleFileDownload(request, deps) {
     },
   });
 }
-
-const REFERENCE_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * DELETE /api/intake/<reference> — operator erasure.

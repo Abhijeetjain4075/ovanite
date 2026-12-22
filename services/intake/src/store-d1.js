@@ -105,7 +105,7 @@ export function createD1Store(db) {
       const result = await db
         .prepare(
           `SELECT id, submission_id, object_key, name, size, content_type,
-                  digest, created_at
+                  digest, created_at, review_status, reviewed_at
              FROM intake_file
             WHERE submission_id = ?
             ORDER BY created_at ASC`,
@@ -121,6 +121,8 @@ export function createD1Store(db) {
         contentType: row.content_type,
         digest: row.digest,
         createdAt: row.created_at,
+        reviewStatus: row.review_status ?? "pending",
+        reviewedAt: row.reviewed_at ?? null,
       }));
     },
 
@@ -128,7 +130,7 @@ export function createD1Store(db) {
       const row = await db
         .prepare(
           `SELECT id, submission_id, object_key, name, size, content_type,
-                  digest, created_at
+                  digest, created_at, review_status, reviewed_at
              FROM intake_file
             WHERE id = ?`,
         )
@@ -144,7 +146,138 @@ export function createD1Store(db) {
         contentType: row.content_type,
         digest: row.digest,
         createdAt: row.created_at,
+        reviewStatus: row.review_status ?? "pending",
+        reviewedAt: row.reviewed_at ?? null,
       };
+    },
+
+    /** One submission with its review state, or null. Never returns `ip_hash`. */
+    async findSubmission(submissionId) {
+      const row = await db
+        .prepare(
+          `SELECT id, kind, name, email, message, note, project, stack,
+                  repository, status, created_at, source_origin,
+                  review_status, reviewed_at
+             FROM intake WHERE id = ?`,
+        )
+        .bind(submissionId)
+        .first();
+      if (!row) return null;
+      return {
+        id: row.id,
+        kind: row.kind,
+        name: row.name,
+        email: row.email,
+        message: row.message,
+        note: row.note,
+        project: row.project,
+        stack: row.stack,
+        repository: row.repository,
+        status: row.status,
+        createdAt: row.created_at,
+        sourceOrigin: row.source_origin,
+        reviewStatus: row.review_status ?? "pending",
+        reviewedAt: row.reviewed_at ?? null,
+      };
+    },
+
+    async updateSubmissionReview(submissionId, reviewStatus, reviewedAt) {
+      const result = await db
+        .prepare(
+          "UPDATE intake SET review_status = ?, reviewed_at = ? WHERE id = ?",
+        )
+        .bind(reviewStatus, reviewedAt, submissionId)
+        .run();
+      return Number(result?.meta?.changes ?? 0) > 0;
+    },
+
+    async updateFileReview(fileId, reviewStatus, reviewedAt) {
+      const result = await db
+        .prepare(
+          "UPDATE intake_file SET review_status = ?, reviewed_at = ? WHERE id = ?",
+        )
+        .bind(reviewStatus, reviewedAt, fileId)
+        .run();
+      return Number(result?.meta?.changes ?? 0) > 0;
+    },
+
+    async insertReviewAudit(entry) {
+      await db
+        .prepare(
+          `INSERT INTO intake_review_audit
+             (id, submission_id, file_id, decision, actor_email, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          entry.id,
+          entry.submissionId,
+          entry.fileId ?? null,
+          entry.decision,
+          entry.actorEmail,
+          entry.createdAt,
+        )
+        .run();
+    },
+
+    async createAdminSession(idHash, email, createdAt, expiresAt) {
+      await db
+        .prepare(
+          `INSERT INTO intake_admin_session
+             (id_hash, email, created_at, expires_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .bind(idHash, email, createdAt, expiresAt)
+        .run();
+    },
+
+    async findAdminSession(idHash) {
+      const row = await db
+        .prepare(
+          `SELECT id_hash, email, created_at, expires_at
+             FROM intake_admin_session WHERE id_hash = ?`,
+        )
+        .bind(idHash)
+        .first();
+      if (!row) return null;
+      return {
+        idHash: row.id_hash,
+        email: row.email,
+        createdAt: row.created_at,
+        expiresAt: Number(row.expires_at),
+      };
+    },
+
+    async deleteAdminSession(idHash) {
+      const result = await db
+        .prepare("DELETE FROM intake_admin_session WHERE id_hash = ?")
+        .bind(idHash)
+        .run();
+      return Number(result?.meta?.changes ?? 0) > 0;
+    },
+
+    async deleteExpiredAdminSessions(now) {
+      await db
+        .prepare("DELETE FROM intake_admin_session WHERE expires_at <= ?")
+        .bind(now)
+        .run();
+    },
+
+    async getAdminState(key) {
+      const row = await db
+        .prepare("SELECT value FROM intake_admin_state WHERE key = ?")
+        .bind(key)
+        .first();
+      return row?.value ?? null;
+    },
+
+    async setAdminState(key, value) {
+      await db
+        .prepare(
+          `INSERT INTO intake_admin_state (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .bind(key, value)
+        .run();
     },
 
     async takeRateToken(bucket, windowStart) {
@@ -187,7 +320,8 @@ export function createD1Store(db) {
       const result = await db
         .prepare(
           `SELECT id, kind, name, email, message, note, project, stack,
-                  repository, status, created_at, source_origin
+                  repository, status, created_at, source_origin,
+                  review_status, reviewed_at
            FROM intake ORDER BY created_at DESC LIMIT ? OFFSET ?`,
         )
         .bind(limit, Math.max(0, Number(offset) || 0))

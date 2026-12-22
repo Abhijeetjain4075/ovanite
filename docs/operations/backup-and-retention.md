@@ -16,7 +16,7 @@ drills at least quarterly.
 | Object storage (presigned S3-compatible, reached through `MANUS_API_URL`) | Uploaded participant artefacts referenced by `/manus-storage/<key>` | Provider versioning + lifecycle policy | Enable bucket versioning, object lock if available, and a deletion-protection policy |
 | Motoko backend canister | All published and draft content (products, FAQs, site copy) plus admins and submissions policy in stable memory | Stable-memory snapshot on upgrade + periodic export through the admin query surface | Fund the canister, configure the owner principal, and rehearse an upgrade |
 | Frontend build artefact | Static bundle and publicly injected `env.json` | Git tag + immutable deploy artefact | Keep the deploy artefact for every released tag; never rebuild an old release from a moving branch |
-| Secrets | JWT signing key, OAuth credentials, DB URL, metrics token, webhook URL, `INTAKE_ADMIN_TOKEN` | Secret store only | Rotate on a schedule and after any suspected exposure; never back them up to the repository |
+| Secrets | JWT signing key, OAuth credentials, DB URL, metrics token, webhook URL, `INTAKE_ADMIN_TOKEN`, `ADMIN_TOTP_SECRET` | Secret store only | Rotate on a schedule and after any suspected exposure; never back them up to the repository |
 | Intake submissions | Contact, waitlist and participant records in D1 plus attachments in R2, mirrored into Supabase (records table `intake`, objects in the private bucket `intake-attachments`) | Provider-managed durability; export on demand; off-host mirror with `--sync` | Erasure and retention purge are implemented (see below); the export is `node services/intake/scripts/export-submissions.mjs`; the free-plan mirror has no point-in-time backups, so the export is still the primary recovery artefact |
 
 ## Portal MySQL
@@ -178,7 +178,18 @@ the only way to reach a file.
 Both operations below are implemented and tested; neither is scheduled, because
 scheduling them needs the operator token and a decision about the window.
 
-### Erasure on request
+### Review decisions
+
+An owner decision on a submission or one of its files updates D1's
+`review_status` / `reviewed_at` columns and appends a row to
+`intake_review_audit` (reference, optional file id, decision, owner email, time).
+The audit row holds no name or email of the submitter, and it is not deleted
+when a submission is erased: it proves the decision happened without keeping the
+personal record. Owner console sessions live in `intake_admin_session` as
+SHA-256 digests only; expired rows are removed on each sign-in. The Supabase
+mirror copies the review columns; `--sync` replays them.
+
+## Erasure on request
 
 The published privacy notice promises deletion on request. Run:
 

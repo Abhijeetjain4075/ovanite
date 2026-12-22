@@ -13,6 +13,7 @@ const Contact = lazy(() => import("@/pages/Contact"));
 const Waitlist = lazy(() => import("@/pages/Waitlist"));
 const Participants = lazy(() => import("@/pages/Participants"));
 const SubmitProject = lazy(() => import("@/pages/SubmitProject"));
+const SubmissionStatus = lazy(() => import("@/pages/SubmissionStatus"));
 const ThankYou = lazy(() => import("@/pages/ThankYou"));
 const Privacy = lazy(() => import("@/pages/Privacy"));
 const Terms = lazy(() => import("@/pages/Terms"));
@@ -48,6 +49,10 @@ export default function App() {
               <Route path="/participants" element={<Participants />} />
               <Route path="/identity-check" element={<IdentityCheck />} />
               <Route path="/participants/submit" element={<SubmitProject />} />
+              <Route
+                path="/participants/status"
+                element={<SubmissionStatus />}
+              />
               <Route
                 path="/participants/my-submissions"
                 element={<Participants />}

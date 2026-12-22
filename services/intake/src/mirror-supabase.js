@@ -71,6 +71,8 @@ export function toRecordRow(record) {
     created_at: record.createdAt,
     source_origin: record.sourceOrigin ?? null,
     request_id: record.requestId ?? null,
+    review_status: record.reviewStatus ?? "pending",
+    reviewed_at: record.reviewedAt ?? null,
     // `ip_hash` is intentionally absent: the mirror does not need the address
     // digest, so the second copy holds strictly less data than the first.
   };
@@ -86,6 +88,8 @@ export function toFileRow(row) {
     content_type: row.contentType,
     digest: row.digest,
     created_at: row.createdAt,
+    review_status: row.reviewStatus ?? "pending",
+    reviewed_at: row.reviewedAt ?? null,
   };
 }
 
@@ -204,12 +208,31 @@ export function createSupabaseClient({
       return upsert("intake_file", rows, "id");
     },
 
-    async deleteSubmission(id) {
+    async     deleteSubmission(id) {
       // Attachment rows cascade from the record, so one delete is enough; the
       // objects are removed first by the caller.
       await request(`/rest/v1/intake?id=eq.${encodeURIComponent(id)}`, {
         method: "DELETE",
         headers: { prefer: "return=minimal" },
+      });
+    },
+
+    /** Copies one review decision to the off-host row. */
+    async updateRecordReview(id, reviewStatus, reviewedAt) {
+      await request(`/rest/v1/intake?id=eq.${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        json: { review_status: reviewStatus, reviewed_at: reviewedAt },
+        headers: { prefer: "return=minimal" },
+        accept: [200, 204],
+      });
+    },
+
+    async updateFileReview(id, reviewStatus, reviewedAt) {
+      await request(`/rest/v1/intake_file?id=eq.${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        json: { review_status: reviewStatus, reviewed_at: reviewedAt },
+        headers: { prefer: "return=minimal" },
+        accept: [200, 204],
       });
     },
 
@@ -347,6 +370,18 @@ export function createSupabaseMirror({
         await client.deleteObject(objectKey);
       }
       await client.deleteSubmission(id);
+    },
+
+    /**
+     * Mirrors one owner decision. The D1 write already succeeded; a mirror
+     * failure is logged by the caller and `--sync` repairs the row.
+     */
+    async updateReview({ submissionId, fileId = null, reviewStatus, reviewedAt }) {
+      if (fileId) {
+        await client.updateFileReview(fileId, reviewStatus, reviewedAt);
+      } else {
+        await client.updateRecordReview(submissionId, reviewStatus, reviewedAt);
+      }
     },
 
     getObject(objectKey) {

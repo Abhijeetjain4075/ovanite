@@ -92,6 +92,16 @@ export default function Participants() {
                   View review stages
                 </a>
               </SecondaryButton>
+              {intakeOpen ? (
+                <SecondaryButton asChild size="lg">
+                  <Link
+                    to="/participants/status"
+                    data-ocid="participants.status_button"
+                  >
+                    Check submission status
+                  </Link>
+                </SecondaryButton>
+              ) : null}
             </div>
             <p
               id="participants-access-status"

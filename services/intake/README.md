@@ -68,6 +68,44 @@ and nothing about an attachment is reachable from the public site.
 `INTAKE_ADMIN_TOKEN` is set to at least 32 characters, and it requires
 `Authorization: Bearer <token>`. It never returns the stored IP digest.
 
+`POST /api/intake/status` with `{reference, email}` is the submitter's own status
+check. It returns the submission and each file's review decision only when both
+the reference and the record's email match. A wrong email and an unknown
+reference get the same `404`, the comparison is constant-time, and lookups are
+limited to 30 per client per hour. No file id, object key or download link is
+returned.
+
+### Owner admin console
+
+`GET /admin` serves a self-contained console for the one owner account
+(`therealabhijeetjain@gmail.com` by default). The shell carries no data; every
+value arrives from `/api/admin/*` after a session check.
+
+| Property | How it works |
+| --- | --- |
+| Who | Exactly one email: `ADMIN_EMAIL` (default `therealabhijeetjain@gmail.com`). Any other email is refused with the same `401` as a wrong code |
+| Sign-in | Owner email + a 6-digit RFC 6238 code valid for 30 seconds. The code is derived from `ADMIN_TOTP_SECRET` when set, otherwise from `INTAKE_ADMIN_TOKEN`; the secret never reaches the browser |
+| Local code | `node services/intake/scripts/admin-code.mjs --token-file ~/.config/ovanite/intake-admin-token` prints the current code. The token is never sent to the service |
+| Session | 256-bit random token in an `HttpOnly; Secure; SameSite=Strict` `__Host-ovanite_admin` cookie, 8-hour absolute expiry. Only its SHA-256 digest is stored in D1 |
+| Replay | Each TOTP time step is accepted once; the last accepted step is kept in D1 |
+| Guessing | 10 failed sign-ins per client per 5 minutes, then `429` with `retry-after` |
+| CSRF | Every mutating call must be same-origin and carry `x-ovanite-admin: 1`; the cookie is `SameSite=Strict` and never accepted cross-origin |
+| Separation | Admin routes never accept the operator bearer token; operator routes never accept the session cookie |
+| Page hardening | Strict CSP (`script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'`), no inline script, `X-Frame-Options: DENY`, no `innerHTML` with data |
+
+The console lists submissions newest first with name, email, project, stack,
+link, message, stage and each file. The owner can open a file (text/JSON preview
+in the page, PDF inline in a new tab under a sandbox CSP), download any file,
+and approve or reject the submission or any individual file. Every decision
+updates D1, writes an `intake_review_audit` row (reference, file, decision,
+owner email, time) and is mirrored to Supabase best-effort. The submitter sees
+the decision on `/participants/status` in the public site after a matching
+reference and email check.
+
+Without `ADMIN_TOTP_SECRET` or a 32+ character `INTAKE_ADMIN_TOKEN`, `/admin`
+renders but every API route answers `404`: a misconfigured deployment exposes
+nothing.
+
 ## Where a submission goes, and how to get it
 
 A submission is stored in two places, both owned by this service:
@@ -186,8 +224,11 @@ without putting a second, publicly reachable read path in front of personal data
 | Free-plan guard | object copies stop at 800 MiB (`SUPABASE_MIRROR_QUOTA_BYTES`); records keep copying |
 | Health | `GET /healthz` pings the mirror as well, so a daily health check also keeps the free project from pausing for inactivity |
 
-Apply `services/intake/supabase/001_intake_mirror.sql` once per project (SQL
-editor or `supabase db push`). It is idempotent, and it also creates the bucket.
+Apply `services/intake/supabase/001_intake_mirror.sql` and then
+`services/intake/supabase/002_intake_review.sql` once per project (SQL editor or
+`supabase db push`). Both are idempotent; `001` also creates the bucket and
+`002` adds the review columns (`review_status`, `reviewed_at`) and restates the
+deny-all grants.
 
 ```bash
 # Is the copy keeping up? Counts only — never a name or an address.
@@ -269,6 +310,9 @@ request can ever read stored data**, and that the operator path is the only one.
 | Surface | Anonymous | Operator (bearer token) |
 | --- | --- | --- |
 | `POST /api/intake` | create only; the response is a reference and attachment names | — |
+| `POST /api/intake/status` | 200 only for the matching reference + email; otherwise `404`; rate limited | — |
+| `GET /admin`, `/admin/assets/*` | static owner console shell; no data | — |
+| `/api/admin/*` | `401` without an owner session; owner-only after sign-in | — |
 | `GET /api/intake` | `401` (or `404` when no token is configured) | record list, never the IP digest |
 | `GET /api/files?submission=` | `401` | attachment metadata |
 | `GET /api/files/<id>` | `401` | the bytes, as a download |
@@ -383,6 +427,8 @@ Submissions contain personal data: retention and deletion follow
 | `SUPABASE_BUCKET` | optional | Object bucket for the copy; default `intake-attachments` |
 | `SUPABASE_MIRROR_QUOTA_BYTES` | optional | Stop copying objects above this many bytes; default `838860800` (800 MiB) |
 | `SUPABASE_MIRROR` | optional | `off` disables the copy while keeping the configuration |
+| `ADMIN_EMAIL` | optional | The one email allowed into `/admin`; default `therealabhijeetjain@gmail.com`. An invalid value disables the console |
+| `ADMIN_TOTP_SECRET` | optional | Base32 secret for an authenticator app (≥ 16 bytes decoded). When unset, the console code is derived from `INTAKE_ADMIN_TOKEN` |
 
 Set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` together. A half-configured
 pair is logged as `intake_mirror_config_incomplete` and the service runs without

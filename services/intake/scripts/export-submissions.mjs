@@ -178,6 +178,8 @@ export async function syncMirror({
           contentType: String(file.contentType ?? "application/octet-stream"),
           digest: String(file.digest ?? ""),
           createdAt: String(file.createdAt ?? row.created_at ?? row.createdAt),
+          reviewStatus: file.reviewStatus ?? "pending",
+          reviewedAt: file.reviewedAt ?? null,
         });
       }
 
@@ -197,6 +199,8 @@ export async function syncMirror({
           createdAt: row.created_at ?? row.createdAt,
           sourceOrigin: row.source_origin ?? null,
           requestId: null,
+          reviewStatus: row.review_status ?? row.reviewStatus ?? "pending",
+          reviewedAt: row.reviewed_at ?? row.reviewedAt ?? null,
         },
         files: rows,
         objects,

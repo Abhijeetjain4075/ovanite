@@ -8,12 +8,29 @@
  * token — there is no public download route.
  */
 import {
+  handleAdminFile,
+  handleAdminLogin,
+  handleAdminLogout,
+  handleAdminReviewFile,
+  handleAdminReviewSubmission,
+  handleAdminSession,
+  handleAdminSubmissions,
+  resolveAdminAuth,
+} from "./admin.js";
+import {
+  ADMIN_PAGE_CSP,
+  ADMIN_PAGE_CSS,
+  ADMIN_PAGE_HTML,
+  ADMIN_PAGE_JS,
+} from "./admin-page.js";
+import {
   handleDeleteSubmission,
   handleFileDownload,
   handleFileList,
   handleList,
   handleStatus,
   handleSubmission,
+  handleSubmissionStatus,
 } from "./core.js";
 import { mirrorFromEnv } from "./mirror-supabase.js";
 import { ensureSchema } from "./schema.js";
@@ -87,6 +104,74 @@ function createR2Attachments(bucket) {
 
 export { allowedOrigins, corsHeaders, refusalHeaders };
 
+/**
+ * Serves the static admin shell and its assets. Returns null for any other
+ * path. The shell is safe to serve when the database is down: it contains no
+ * data and every API call still fails closed.
+ */
+function adminPageResponse(url, request) {
+  if (url.pathname === "/admin" || url.pathname === "/admin/") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { allow: "GET", "cache-control": "no-store" },
+      });
+    }
+    return new Response(ADMIN_PAGE_HTML, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "x-frame-options": "DENY",
+        "content-security-policy": ADMIN_PAGE_CSP,
+        "cross-origin-resource-policy": "same-origin",
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+  if (url.pathname === "/admin/assets/admin.js") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { allow: "GET", "cache-control": "no-store" },
+      });
+    }
+    return new Response(ADMIN_PAGE_JS, {
+      status: 200,
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cross-origin-resource-policy": "same-origin",
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+  if (url.pathname === "/admin/assets/admin.css") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { allow: "GET", "cache-control": "no-store" },
+      });
+    }
+    return new Response(ADMIN_PAGE_CSS, {
+      status: 200,
+      headers: {
+        "content-type": "text/css; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cross-origin-resource-policy": "same-origin",
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+  return null;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -104,6 +189,11 @@ export default {
         status: 204,
         headers: allowlisted ? cors : refusal,
       });
+    }
+
+    const staticAdmin = adminPageResponse(url, request);
+    if (staticAdmin) {
+      if (request.method !== "OPTIONS") return staticAdmin;
     }
 
     if (!env.DB) {
@@ -143,6 +233,24 @@ export default {
       mirror = null;
     }
 
+    // The owner console is disabled (404) unless a valid owner email and a
+    // code secret are configured. A malformed value fails closed and is logged
+    // without echoing it.
+    let adminAuth = null;
+    try {
+      adminAuth = await resolveAdminAuth(env);
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "intake_admin_config_invalid",
+          requestId,
+          message: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+      adminAuth = null;
+    }
+
     const operatorDeps = {
       store,
       attachments,
@@ -160,6 +268,7 @@ export default {
           ? (task) => ctx.waitUntil(task)
           : undefined,
     };
+    const adminDeps = { ...operatorDeps, adminAuth };
 
     try {
       await ensureSchema(env.DB);
@@ -184,6 +293,34 @@ export default {
         );
       }
 
+      if (url.pathname === "/api/admin/login") {
+        return await handleAdminLogin(request, adminDeps);
+      }
+      if (url.pathname === "/api/admin/session") {
+        return await handleAdminSession(request, adminDeps);
+      }
+      if (url.pathname === "/api/admin/logout") {
+        return await handleAdminLogout(request, adminDeps);
+      }
+      if (url.pathname === "/api/admin/submissions") {
+        return await handleAdminSubmissions(request, adminDeps);
+      }
+      if (/^\/api\/admin\/submissions\/[^/]+\/review$/.test(url.pathname)) {
+        return await handleAdminReviewSubmission(request, adminDeps);
+      }
+      if (/^\/api\/admin\/files\/[^/]+\/review$/.test(url.pathname)) {
+        return await handleAdminReviewFile(request, adminDeps);
+      }
+      if (/^\/api\/admin\/files\/[^/]+$/.test(url.pathname)) {
+        return await handleAdminFile(request, adminDeps);
+      }
+      if (url.pathname.startsWith("/api/admin/")) {
+        return Response.json(
+          { ok: false, error: "not_found" },
+          { status: 404, headers: { "cache-control": "no-store" } },
+        );
+      }
+
       if (url.pathname === "/api/status") {
         return await handleStatus(request, operatorDeps);
       }
@@ -194,6 +331,22 @@ export default {
 
       if (url.pathname.startsWith("/api/files/")) {
         return await handleFileDownload(request, operatorDeps);
+      }
+
+      if (url.pathname === "/api/intake/status") {
+        const response = await handleSubmissionStatus(request, {
+          store,
+          now: Date.now(),
+          rateSalt: env.RATE_SALT ?? "ovanite-intake",
+          allowedOrigins: allowlist,
+          requestId,
+        });
+        for (const [header, value] of Object.entries(
+          allowlisted ? cors : refusal,
+        )) {
+          response.headers.set(header, value);
+        }
+        return response;
       }
 
       if (url.pathname.startsWith("/api/intake/")) {

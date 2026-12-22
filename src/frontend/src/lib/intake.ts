@@ -36,7 +36,8 @@ export type IntakeFailureReason =
   | "not_configured"
   | "not_allowed"
   | "too_large"
-  | "timeout";
+  | "timeout"
+  | "not_found";
 
 export type IntakeFieldErrors = Record<string, string>;
 
@@ -227,5 +228,141 @@ export async function submitIntake(
   throw new IntakeError(
     "unavailable",
     "We could not accept your submission. Nothing was submitted.",
+  );
+}
+
+export type ReviewStatus = "pending" | "approved" | "rejected";
+
+export type SubmissionStatusFile = {
+  name: string;
+  size: number;
+  reviewStatus: ReviewStatus;
+  reviewedAt: string | null;
+};
+
+export type SubmissionStatus = {
+  reference: string;
+  kind: string;
+  project: string | null;
+  status: string | null;
+  createdAt: string | null;
+  reviewStatus: ReviewStatus;
+  reviewedAt: string | null;
+  files: SubmissionStatusFile[];
+};
+
+function normalizeReviewStatus(value: unknown): ReviewStatus {
+  return value === "approved" || value === "rejected" ? value : "pending";
+}
+
+/**
+ * Looks up the submitter's own review status.
+ *
+ * The service answers only when the reference and the email on the record both
+ * match, so this returns nothing for another person's submission. A wrong
+ * email and an unknown reference produce the same `not_found` error.
+ */
+export async function fetchSubmissionStatus(input: {
+  reference: string;
+  email: string;
+  fetcher?: typeof fetch;
+}): Promise<SubmissionStatus> {
+  const origin = intakeApiOrigin();
+  if (!origin) {
+    throw new IntakeError(
+      "not_configured",
+      "Submission status is not available on this deployment.",
+    );
+  }
+  const fetcher = input.fetcher ?? fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await fetcher(`${origin}/api/intake/status`, {
+      method: "POST",
+      mode: "cors",
+      credentials: "omit",
+      cache: "no-store",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({
+        reference: input.reference.trim(),
+        email: input.email.trim(),
+      }),
+      signal: controller.signal,
+    });
+  } catch {
+    throw new IntakeError(
+      controller.signal.aborted ? "timeout" : "unavailable",
+      controller.signal.aborted
+        ? "The status service took too long to answer. Try again."
+        : "We could not reach the status service. Try again.",
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  const record = (body ?? {}) as Record<string, unknown>;
+
+  if (response.status === 200 && record.ok === true) {
+    const files = Array.isArray(record.files)
+      ? (record.files as Record<string, unknown>[]).map((file) => ({
+          name: typeof file.name === "string" ? file.name : "attachment",
+          size: typeof file.size === "number" ? file.size : 0,
+          reviewStatus: normalizeReviewStatus(file.reviewStatus),
+          reviewedAt:
+            typeof file.reviewedAt === "string" ? file.reviewedAt : null,
+        }))
+      : [];
+    return {
+      reference: typeof record.reference === "string" ? record.reference : "",
+      kind: typeof record.kind === "string" ? record.kind : "",
+      project: typeof record.project === "string" ? record.project : null,
+      status: typeof record.status === "string" ? record.status : null,
+      createdAt: typeof record.createdAt === "string" ? record.createdAt : null,
+      reviewStatus: normalizeReviewStatus(record.reviewStatus),
+      reviewedAt:
+        typeof record.reviewedAt === "string" ? record.reviewedAt : null,
+      files,
+    };
+  }
+
+  if (response.status === 404) {
+    throw new IntakeError(
+      "not_found",
+      "We could not find a submission with that reference and email.",
+    );
+  }
+  if (response.status === 400) {
+    throw new IntakeError(
+      "invalid",
+      "Enter the full reference from your confirmation and the email you used.",
+    );
+  }
+  if (response.status === 429) {
+    throw new IntakeError(
+      "rate_limited",
+      "Too many status checks from this connection. Try again later.",
+    );
+  }
+  if (response.status === 403) {
+    throw new IntakeError(
+      "not_allowed",
+      "This website address is not authorised to check submission status.",
+    );
+  }
+  throw new IntakeError(
+    "unavailable",
+    "We could not check the status. Try again in a moment.",
   );
 }

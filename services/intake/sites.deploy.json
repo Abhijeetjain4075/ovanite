@@ -3,6 +3,9 @@
   "compatibilityDate": "2026-11-01",
   "modules": [
     { "name": "worker.js", "type": "esm", "path": "./src/worker.js" },
+    { "name": "admin.js", "type": "esm", "path": "./src/admin.js" },
+    { "name": "admin-page.js", "type": "esm", "path": "./src/admin-page.js" },
+    { "name": "totp.js", "type": "esm", "path": "./src/totp.js" },
     { "name": "core.js", "type": "esm", "path": "./src/core.js" },
     { "name": "files.js", "type": "esm", "path": "./src/files.js" },
     { "name": "store-d1.js", "type": "esm", "path": "./src/store-d1.js" },
