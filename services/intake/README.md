@@ -437,11 +437,41 @@ a copy rather than half-mirroring.
 The frontend reaches the service through the `intake_api_origin` key in
 `env.json`, generated from `OVANITE_INTAKE_API_ORIGIN`.
 
+## Careers and recruitment
+
+The same Worker also serves the careers API and the internal recruitment
+dashboard. See [`docs/careers-recruitment.md`](../../docs/careers-recruitment.md)
+for the full contract, RBAC matrix, workflow rules, seed data and limitations
+in one place. Short version:
+
+- Public: `GET /api/careers/vacancies`, `GET /api/careers/vacancies/<slug>`,
+  `POST /api/careers/applications`, `POST /api/careers/status`.
+- Dashboard: `/admin/recruitment` behind the same owner TOTP session as `/admin`.
+  Owner adds staff, then issues a one-time 72-hour reviewer invite
+  `/admin/recruitment#reviewer=<token>` (single use, hash stored).
+- Roles: owner (`*`), editor (review and workflow, no publish/staff/decision/
+  offer/erase), viewer (read-only). All enforced server side.
+- Six seed vacancies start as **drafts** with fixed UUIDs; `/api/careers/vacancies`
+  returns `count: 0` until the owner publishes one. Seed compensation
+  (₹50,000/month) is stored with `compensation_confirmed = 0` and is never
+  public until the owner confirms it. Employment type, location and work model
+  are null until recorded.
+- Communications are portal messages (`deliveryStatus=not_sent`, reason
+  `email_not_configured`); no email provider is wired.
+- Recruitment lives in D1 only (no Supabase mirror). Owner export is the
+  recovery artefact. Every admin mutation is hash-chained in `rec_audit_event`.
+
 ## Tests
 
 ```bash
 node --test services/intake/test/*.test.mjs
 ```
+
+`test/recruitment.test.mjs` runs the recruitment schema and handlers against
+`node:sqlite` (`DatabaseSync`) as a D1 shim, exercising real SQL: scoring,
+seeded drafts, applications and files, status isolation, rate limits, RBAC and
+CSRF, invites and revocation, the full assessment-to-offer pipeline, audit-chain
+verification, export, erasure and dashboard CSP.
 
 The suite exercises the handler against an in-memory store: validation, duplicate
 handling, honeypot, rate limiting, origin refusal, payload limits, and the

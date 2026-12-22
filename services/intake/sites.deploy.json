@@ -10,6 +10,13 @@
     { "name": "files.js", "type": "esm", "path": "./src/files.js" },
     { "name": "store-d1.js", "type": "esm", "path": "./src/store-d1.js" },
     { "name": "mirror-supabase.js", "type": "esm", "path": "./src/mirror-supabase.js" },
-    { "name": "schema.js", "type": "esm", "path": "./src/schema.js" }
+    { "name": "schema.js", "type": "esm", "path": "./src/schema.js" },
+    { "name": "recruitment-data.js", "type": "esm", "path": "./src/recruitment-data.js" },
+    { "name": "scoring.js", "type": "esm", "path": "./src/scoring.js" },
+    { "name": "recruitment-schema.js", "type": "esm", "path": "./src/recruitment-schema.js" },
+    { "name": "recruitment-store.js", "type": "esm", "path": "./src/recruitment-store.js" },
+    { "name": "recruitment-core.js", "type": "esm", "path": "./src/recruitment-core.js" },
+    { "name": "recruitment-admin.js", "type": "esm", "path": "./src/recruitment-admin.js" },
+    { "name": "recruitment-page.js", "type": "esm", "path": "./src/recruitment-page.js" }
   ]
 }

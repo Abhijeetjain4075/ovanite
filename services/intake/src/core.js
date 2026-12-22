@@ -237,7 +237,7 @@ async function readSubmission(request, contentType) {
  * Validates every attached file and turns it into an upload candidate.
  * Returns `{ problem, fieldError }` on rejection.
  */
-async function prepareAttachments(files) {
+export async function prepareAttachments(files) {
   if (files.length > MAX_FILES) {
     return { fieldError: `Attach at most ${MAX_FILES} files.` };
   }

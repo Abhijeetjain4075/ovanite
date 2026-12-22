@@ -242,9 +242,10 @@ export function inspectAttachment(name, bytes) {
 }
 
 /** `intake/2026/11/<uuid>.zip` — the visitor never influences the key. */
-export function objectKeyFor(extension, now = Date.now()) {
+export function objectKeyFor(extension, now = Date.now(), prefix = "intake") {
   const date = new Date(now);
   const year = String(date.getUTCFullYear());
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  return `intake/${year}/${month}/${crypto.randomUUID()}${extension}`;
+  const safePrefix = prefix === "careers" ? "careers" : "intake";
+  return `${safePrefix}/${year}/${month}/${crypto.randomUUID()}${extension}`;
 }

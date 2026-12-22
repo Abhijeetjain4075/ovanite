@@ -1,6 +1,0 @@
-import{e as t,j as e,C as c,L as i,c as l}from"./index-BTBarht_.js";/**
- * @license lucide-react v0.511.0 - ISC
- *
- * This source code is licensed under the ISC license.
- * See the LICENSE file in the root directory of this source tree.
- */const d=[["path",{d:"m9 18 6-6-6-6",key:"mthhwq"}]],u=t("chevron-right",d);function f({items:s,className:o}){return s.length===0?null:e.jsx("nav",{"aria-label":"Breadcrumb","data-ocid":"breadcrumbs",className:l("border-b border-border bg-muted/30",o),children:e.jsx(c,{children:e.jsx("ol",{className:"flex flex-wrap items-center gap-2 py-4 font-mono text-xs uppercase tracking-[0.16em] text-muted-foreground",children:s.map((r,n)=>{const a=n===s.length-1;return e.jsxs("li",{className:"flex items-center gap-2",children:[n>0?e.jsx(u,{"aria-hidden":"true",className:"h-3.5 w-3.5 shrink-0 opacity-50"}):null,r.to&&!a?e.jsx(i,{to:r.to,className:"rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",children:r.label}):e.jsx("span",{"aria-current":a?"page":void 0,className:"text-foreground",children:r.label})]},r.label)})})})})}export{f as B};

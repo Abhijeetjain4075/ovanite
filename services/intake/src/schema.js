@@ -65,6 +65,7 @@ export const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS intake_admin_session (
     id_hash TEXT PRIMARY KEY,
     email TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'owner',
     created_at TEXT NOT NULL,
     expires_at INTEGER NOT NULL
   )`,
@@ -85,6 +86,7 @@ const ADDITIVE_COLUMNS = [
   ["intake", "reviewed_at", "TEXT"],
   ["intake_file", "review_status", "TEXT NOT NULL DEFAULT 'pending'"],
   ["intake_file", "reviewed_at", "TEXT"],
+  ["intake_admin_session", "role", "TEXT NOT NULL DEFAULT 'owner'"],
 ];
 
 async function ensureColumn(db, table, column, definition) {
@@ -96,15 +98,15 @@ async function ensureColumn(db, table, column, definition) {
     .run();
 }
 
-let ready = false;
+const ready = new WeakSet();
 
 export async function ensureSchema(db) {
-  if (ready) return;
+  if (ready.has(db)) return;
   for (const statement of SCHEMA_STATEMENTS) {
     await db.prepare(statement).run();
   }
   for (const [table, column, definition] of ADDITIVE_COLUMNS) {
     await ensureColumn(db, table, column, definition);
   }
-  ready = true;
+  ready.add(db);
 }

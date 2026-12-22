@@ -219,21 +219,21 @@ export function createD1Store(db) {
         .run();
     },
 
-    async createAdminSession(idHash, email, createdAt, expiresAt) {
+    async createAdminSession(idHash, email, createdAt, expiresAt, role = "owner") {
       await db
         .prepare(
           `INSERT INTO intake_admin_session
-             (id_hash, email, created_at, expires_at)
-           VALUES (?, ?, ?, ?)`,
+             (id_hash, email, role, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?)`,
         )
-        .bind(idHash, email, createdAt, expiresAt)
+        .bind(idHash, email, role, createdAt, expiresAt)
         .run();
     },
 
     async findAdminSession(idHash) {
       const row = await db
         .prepare(
-          `SELECT id_hash, email, created_at, expires_at
+          `SELECT id_hash, email, role, created_at, expires_at
              FROM intake_admin_session WHERE id_hash = ?`,
         )
         .bind(idHash)
@@ -242,9 +242,18 @@ export function createD1Store(db) {
       return {
         idHash: row.id_hash,
         email: row.email,
+        role: row.role ?? "owner",
         createdAt: row.created_at,
         expiresAt: Number(row.expires_at),
       };
+    },
+
+    async deleteAdminSessionsByEmail(email) {
+      const result = await db
+        .prepare("DELETE FROM intake_admin_session WHERE email = ?")
+        .bind(email)
+        .run();
+      return Number(result?.meta?.changes ?? 0);
     },
 
     async deleteAdminSession(idHash) {

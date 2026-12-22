@@ -14,6 +14,10 @@ const Waitlist = lazy(() => import("@/pages/Waitlist"));
 const Participants = lazy(() => import("@/pages/Participants"));
 const SubmitProject = lazy(() => import("@/pages/SubmitProject"));
 const SubmissionStatus = lazy(() => import("@/pages/SubmissionStatus"));
+const Careers = lazy(() => import("@/pages/Careers"));
+const CareerRole = lazy(() => import("@/pages/CareerRole"));
+const CareerApply = lazy(() => import("@/pages/CareerApply"));
+const CareerStatus = lazy(() => import("@/pages/CareerStatus"));
 const ThankYou = lazy(() => import("@/pages/ThankYou"));
 const Privacy = lazy(() => import("@/pages/Privacy"));
 const Terms = lazy(() => import("@/pages/Terms"));
@@ -47,6 +51,10 @@ export default function App() {
               <Route path="/contact" element={<Contact />} />
               <Route path="/waitlist" element={<Waitlist />} />
               <Route path="/participants" element={<Participants />} />
+              <Route path="/careers" element={<Careers />} />
+              <Route path="/careers/status" element={<CareerStatus />} />
+              <Route path="/careers/:slug" element={<CareerRole />} />
+              <Route path="/careers/:slug/apply" element={<CareerApply />} />
               <Route path="/identity-check" element={<IdentityCheck />} />
               <Route path="/participants/submit" element={<SubmitProject />} />
               <Route

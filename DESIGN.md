@@ -65,7 +65,10 @@ Sections use `py-20 md:py-28` with a `max-w-[1400px]` container and `px-6 md:px-
 - No glassmorphism, neon, gradient blobs, or generic AI imagery
 - No robots, brains, circuits, or AI symbols in the brand mark
 - Semantic tokens only — no raw hex, `rgb()`, or arbitrary color classes
-- Respect `doNotBuild`: no blog, careers, or email-notification surfaces
+- Respect `doNotBuild` for blog and email-notification surfaces. Careers was
+  previously listed here; the owner's explicit recruitment brief supersedes it,
+  so `/careers` now exists using this same design language (index rule, hairlines,
+  semantic tokens only).
 
 ## Signature Detail
 

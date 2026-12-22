@@ -33,6 +33,21 @@ import {
   handleSubmissionStatus,
 } from "./core.js";
 import { mirrorFromEnv } from "./mirror-supabase.js";
+import {
+  handleApplicationStatus,
+  handleApplicationSubmit,
+  handlePublicVacancies,
+  handlePublicVacancyDetail,
+} from "./recruitment-core.js";
+import { handleRecruitmentAdmin } from "./recruitment-admin.js";
+import {
+  RECRUITMENT_PAGE_CSP,
+  RECRUITMENT_PAGE_CSS,
+  RECRUITMENT_PAGE_HTML,
+  RECRUITMENT_PAGE_JS,
+} from "./recruitment-page.js";
+import { ensureRecruitmentSchema } from "./recruitment-schema.js";
+import { createRecruitmentStore } from "./recruitment-store.js";
 import { ensureSchema } from "./schema.js";
 import { createD1Store } from "./store-d1.js";
 
@@ -142,6 +157,68 @@ function adminPageResponse(url, request) {
       status: 200,
       headers: {
         "content-type": "text/javascript; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cross-origin-resource-policy": "same-origin",
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+  if (
+    url.pathname === "/admin/recruitment" ||
+    url.pathname === "/admin/recruitment/"
+  ) {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { allow: "GET", "cache-control": "no-store" },
+      });
+    }
+    return new Response(RECRUITMENT_PAGE_HTML, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "x-frame-options": "DENY",
+        "content-security-policy": RECRUITMENT_PAGE_CSP,
+        "cross-origin-resource-policy": "same-origin",
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+  if (url.pathname === "/admin/assets/recruitment.js") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { allow: "GET", "cache-control": "no-store" },
+      });
+    }
+    return new Response(RECRUITMENT_PAGE_JS, {
+      status: 200,
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cross-origin-resource-policy": "same-origin",
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+  if (url.pathname === "/admin/assets/recruitment.css") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { allow: "GET", "cache-control": "no-store" },
+      });
+    }
+    return new Response(RECRUITMENT_PAGE_CSS, {
+      status: 200,
+      headers: {
+        "content-type": "text/css; charset=utf-8",
         "cache-control": "no-store",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
@@ -269,9 +346,23 @@ export default {
           : undefined,
     };
     const adminDeps = { ...operatorDeps, adminAuth };
+    const recruitmentStore = createRecruitmentStore(env.DB);
+    const careersAdminDeps = {
+      ...adminDeps,
+      rec: recruitmentStore,
+    };
+    const publicCareersDeps = {
+      store: recruitmentStore,
+      attachments,
+      now: Date.now(),
+      rateSalt: env.RATE_SALT ?? "ovanite-intake",
+      allowedOrigins: allowlist,
+      requestId,
+    };
 
     try {
       await ensureSchema(env.DB);
+      await ensureRecruitmentSchema(env.DB);
 
       if (url.pathname === "/healthz") {
         await store.ping();
@@ -314,6 +405,14 @@ export default {
       if (/^\/api\/admin\/files\/[^/]+$/.test(url.pathname)) {
         return await handleAdminFile(request, adminDeps);
       }
+      if (url.pathname.startsWith("/api/admin/careers/")) {
+        const response = await handleRecruitmentAdmin(
+          request,
+          { ...careersAdminDeps, now: Date.now() },
+          url,
+        );
+        if (response) return response;
+      }
       if (url.pathname.startsWith("/api/admin/")) {
         return Response.json(
           { ok: false, error: "not_found" },
@@ -331,6 +430,46 @@ export default {
 
       if (url.pathname.startsWith("/api/files/")) {
         return await handleFileDownload(request, operatorDeps);
+      }
+
+      if (url.pathname === "/api/careers/vacancies") {
+        const response = await handlePublicVacancies(request, publicCareersDeps);
+        for (const [header, value] of Object.entries(
+          allowlisted ? cors : refusal,
+        )) {
+          response.headers.set(header, value);
+        }
+        return response;
+      }
+
+      if (url.pathname.startsWith("/api/careers/vacancies/")) {
+        const response = await handlePublicVacancyDetail(request, publicCareersDeps);
+        for (const [header, value] of Object.entries(
+          allowlisted ? cors : refusal,
+        )) {
+          response.headers.set(header, value);
+        }
+        return response;
+      }
+
+      if (url.pathname === "/api/careers/applications") {
+        const response = await handleApplicationSubmit(request, publicCareersDeps);
+        for (const [header, value] of Object.entries(
+          allowlisted ? cors : refusal,
+        )) {
+          response.headers.set(header, value);
+        }
+        return response;
+      }
+
+      if (url.pathname === "/api/careers/status") {
+        const response = await handleApplicationStatus(request, publicCareersDeps);
+        for (const [header, value] of Object.entries(
+          allowlisted ? cors : refusal,
+        )) {
+          response.headers.set(header, value);
+        }
+        return response;
       }
 
       if (url.pathname === "/api/intake/status") {

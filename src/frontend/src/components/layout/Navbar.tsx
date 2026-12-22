@@ -14,6 +14,7 @@ const NAV_LINKS = [
   { label: "Contact", to: "/contact" },
   { label: "Waitlist", to: "/waitlist" },
   { label: "Participants", to: "/participants" },
+  { label: "Careers", to: "/careers" },
 ] as const;
 
 export function Navbar() {

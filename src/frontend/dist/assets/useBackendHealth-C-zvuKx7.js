@@ -1,1 +1,0 @@
-import{b as r}from"./index-BTBarht_.js";const s=["backend","health"];function u(e,n){const a=r({queryKey:s,queryFn:async()=>{if(!e)throw new Error("Backend actor is unavailable.");return await e.getSiteContent(),!0},enabled:!!e&&!n,retry:!1,staleTime:15e3,refetchOnWindowFocus:!1});return{isHealthy:a.isSuccess,isChecking:n||a.isLoading}}export{u};

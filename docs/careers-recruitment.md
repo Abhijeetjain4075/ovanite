@@ -1,0 +1,121 @@
+# Careers and recruitment system
+
+Ovanite's careers surface and internal recruitment dashboard run inside the
+intake Worker (`services/intake`) with Cloudflare D1 and R2. The public site
+(`src/frontend`) serves `/careers`, `/careers/:slug`, `/careers/:slug/apply`
+and `/careers/status`; the authenticated dashboard is served by the Worker at
+`/admin/recruitment` behind the same owner TOTP session as `/admin`.
+
+## Components
+
+| Component | Where |
+| --- | --- |
+| Domain data, state machines, permissions, seed vacancies, rubric, gate codes | `services/intake/src/recruitment-data.js` |
+| Scoring engine (weighted score, bands, gates, disagreement, adjudication) | `services/intake/src/scoring.js` |
+| D1 schema and idempotent seeds | `services/intake/src/recruitment-schema.js` |
+| D1 store, hash-chained audit, rate tokens, erasure | `services/intake/src/recruitment-store.js` |
+| Public careers API | `services/intake/src/recruitment-core.js` |
+| Internal admin API and RBAC | `services/intake/src/recruitment-admin.js` |
+| Dashboard UI (vanilla JS, strict CSP, no `innerHTML`) | `services/intake/src/recruitment-page.js` |
+| Public pages and client | `src/frontend/src/pages/Career*.tsx`, `Careers.tsx`, `src/frontend/src/lib/careers.ts` |
+| Worker routes | `services/intake/src/worker.js` |
+
+## Public API
+
+| Route | Method | Notes |
+| --- | --- | --- |
+| `/api/careers/vacancies` | `GET` | Published vacancies only; `count: 0` until the owner publishes one |
+| `/api/careers/vacancies/<slug>` | `GET` | Published only; unknown or draft slugs return the same `404` |
+| `/api/careers/applications` | `POST` | JSON or multipart (`payload` + `files`, max 3 files, 20 MB each, 25 MB total). R2 prefix `careers/` |
+| `/api/careers/status` | `POST` | `reference` + `email`, compared in constant time; wrong pairs return the same `404` |
+
+References are random, non-sequential: `OVA-<YYYY>-<CODE>-<8 base32 chars>`.
+
+The public response omits every internal field: no reviewer identities, notes,
+scores or gate outcomes cross the public boundary. Compensation is omitted
+unless `compensation_confirmed = 1`; employment type, location and work model
+are returned only when actually recorded and confirmed.
+
+## Internal admin API
+
+All routes are under `/api/admin/careers/*` and require the `__Host-ovanite_admin`
+session cookie. State-changing requests also require the session CSRF token.
+
+| Role | Can |
+| --- | --- |
+| `owner` | Everything (`*`): publish, staff, decisions, offers, erasure |
+| `editor` | Review and workflow work: applications, assessments, scorecards, gates, interviews, comms; no publish, staff, decision, offer or erase |
+| `viewer` | Read-only |
+
+The owner signs in at `/admin` (TOTP). To add a reviewer, the owner adds their
+email under Staff and issues a one-time invite link
+`/admin/recruitment#reviewer=<token>`. Only the SHA-256 hash is stored; the
+token is single-use and expires after 72 hours. Opening the link exchanges it
+for a 12-hour reviewer session with the role recorded in `rec_staff`.
+
+## Workflow rules enforced server side
+
+- Vacancy status: `draft → pending_approval → published → paused → closed → archived`.
+  Drafts never appear on public routes.
+- Applications follow a fixed state machine with per-target permissions.
+- An assessment must be invited before a submission, and a scorecard requires
+  the reviewer to be assigned to that run (the owner is not exempt).
+- Scorecards are immutable; corrections are revision amendments.
+- Critical gates cannot be offset by score. A confirmed critical gate blocks a
+  hiring recommendation until adjudicated by two reviewers; disagreement is
+  flagged explicitly.
+- A hiring recommendation needs at least one scorecard and no unadjudicated
+  confirmed critical gate.
+- Offers move `draft → issued → accepted | declined` and require owner rights.
+- Scoring is advisory. AI never makes or scores decisions; humans enter every
+  rating and note.
+- Candidate code is never executed by the service.
+
+## Audit and privacy
+
+Every admin mutation appends to `rec_audit_event`, a hash chain over canonical
+JSON (`seq`, `prev_hash`, `hash`). Tampering with a row breaks chain
+verification in the Privacy/Audit tab. Erasure removes application rows and
+their R2 objects; staff and privacy controls are owner-only.
+
+Candidate communications are stored in-portal (`channel=portal`,
+`deliveryStatus=not_sent`, `failureReason=email_not_configured`) because no email
+provider is configured. Candidates see them on `/careers/status`; the dashboard
+shows the true delivery state instead of claiming an email was sent.
+
+The client IP is never stored; a salted digest is used only for rate limiting.
+Recruitment data lives in D1 only and is not mirrored to Supabase. The owner can
+export the recruitment dataset from the dashboard as the recovery artefact.
+
+## Seed data and go-live
+
+On first use the Worker seeds six vacancies as **drafts** (fixed UUIDs), rubric
+`v1` and two assessment templates as published. The public vacancies list
+therefore returns zero roles until the owner reviews, confirms the facts, and
+publishes each role in `/admin/recruitment`.
+
+Seed vacancies carry a stored compensation expectation of ₹50,000/month with
+`compensation_confirmed = 0`, and no employment type, location or work model.
+These stay unconfirmed and non-public until the owner explicitly sets and
+confirms them. Do not invent or imply them.
+
+## Retakes and resubmission
+
+A candidate may retake an assessment only when a reviewer records a retake
+invitation; the run history keeps earlier submissions. Duplicate identical
+applications are detected and reported as `duplicate` rather than stored twice.
+
+## Configuration
+
+Inherits the intake Worker bindings (`DB`, `FILES`, `RATE_SALT`,
+`INTAKE_ADMIN_TOKEN`, `ADMIN_EMAIL`, `ADMIN_TOTP_SECRET`). No additional secrets
+are required for recruitment. `ALLOWED_ORIGINS` must include the public site
+origin for browser calls.
+
+## Limitations (true today)
+
+- No email delivery: candidate updates are portal messages only.
+- Recruitment tables are D1-only; the Supabase mirror covers intake submissions,
+  not recruitment.
+- The dashboard is a single page with tabs; it does not replace independent
+  legal review of the privacy notice.
