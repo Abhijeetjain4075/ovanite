@@ -47,19 +47,27 @@ session cookie. State-changing requests also require the session CSRF token.
 | `editor` | Review and workflow work: applications, assessments, scorecards, gates, interviews, comms; no publish, staff, decision, offer or erase |
 | `viewer` | Read-only |
 
-The owner signs in at `/admin` (TOTP). To add a reviewer, the owner adds their
-email under Staff and issues a one-time invite link
+The owner signs in at `/admin` with `therealabhijeetjain@gmail.com` and a
+6-digit RFC 6238 code on a 30-second time step (the current step and one step
+either side are accepted for clock skew). Each time step can be used once. The
+owner session lasts 8 hours. To add a reviewer, the owner adds their email
+under Staff and issues a one-time invite link
 `/admin/recruitment#reviewer=<token>`. Only the SHA-256 hash is stored; the
 token is single-use and expires after 72 hours. Opening the link exchanges it
-for a 12-hour reviewer session with the role recorded in `rec_staff`.
+for a 12-hour reviewer session with the role recorded in `rec_staff`. Revoking
+a staff member ends their sessions and invalidates all unused invite tokens;
+reactivating them does not revive old tokens. `/admin` and `/admin/recruitment`
+serve only static sign-in shells with no data; every data API requires a valid
+session and returns `401` without one.
 
 ## Workflow rules enforced server side
 
 - Vacancy status: `draft → pending_approval → published → paused → closed → archived`.
   Drafts never appear on public routes.
 - Applications follow a fixed state machine with per-target permissions.
-- An assessment must be invited before a submission, and a scorecard requires
-  the reviewer to be assigned to that run (the owner is not exempt).
+- An assessment must be invited before a submission. A scorecard or critical
+  gate requires the reviewer to be assigned to that run; the owner is not
+  exempt and must assign themselves first.
 - Scorecards are immutable; corrections are revision amendments.
 - Critical gates cannot be offset by score. A confirmed critical gate blocks a
   hiring recommendation until adjudicated by two reviewers; disagreement is

@@ -84,10 +84,11 @@ value arrives from `/api/admin/*` after a session check.
 | Property | How it works |
 | --- | --- |
 | Who | Exactly one email: `ADMIN_EMAIL` (default `therealabhijeetjain@gmail.com`). Any other email is refused with the same `401` as a wrong code |
-| Sign-in | Owner email + a 6-digit RFC 6238 code valid for 30 seconds. The code is derived from `ADMIN_TOTP_SECRET` when set, otherwise from `INTAKE_ADMIN_TOKEN`; the secret never reaches the browser |
+| Sign-in | Owner email + a 6-digit RFC 6238 code on a 30-second time step. The current step and the two adjacent steps are accepted for clock skew (about 90 seconds of validity in total). The code is derived from `ADMIN_TOTP_SECRET` when set, otherwise from `INTAKE_ADMIN_TOKEN`; the secret never reaches the browser |
 | Local code | `node services/intake/scripts/admin-code.mjs --token-file ~/.config/ovanite/intake-admin-token` prints the current code. The token is never sent to the service |
-| Session | 256-bit random token in an `HttpOnly; Secure; SameSite=Strict` `__Host-ovanite_admin` cookie, 8-hour absolute expiry. Only its SHA-256 digest is stored in D1 |
-| Replay | Each TOTP time step is accepted once; the last accepted step is kept in D1 |
+| Session | 256-bit random token in an `HttpOnly; Secure; SameSite=Strict; Max-Age=28800` `__Host-ovanite_admin` cookie, 8-hour absolute expiry. Only its SHA-256 digest is stored in D1. Staff/reviewer sessions use the same cookie with a 12-hour expiry; only an `owner`-role session can use `/admin` and the owner `/api/admin/*` routes |
+| Replay | Each TOTP time step is accepted once; the last accepted step is kept in D1, so a code from a used or older step fails even while its 30-second window is open |
+| Sign-out | `POST /api/admin/logout` requires a valid session plus the origin and custom header; it revokes that session and clears the cookie |
 | Guessing | 10 failed sign-ins per client per 5 minutes, then `429` with `retry-after` |
 | CSRF | Every mutating call must be same-origin and carry `x-ovanite-admin: 1`; the cookie is `SameSite=Strict` and never accepted cross-origin |
 | Separation | Admin routes never accept the operator bearer token; operator routes never accept the session cookie |

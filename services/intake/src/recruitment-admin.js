@@ -183,7 +183,11 @@ async function resolveActor(request, deps) {
     return { actor: { email: session.email, role: "owner", isOwner: true } };
   }
   const staff = await deps.rec.findStaffByEmail(session.email);
-  if (!staff || staff.status !== "active") {
+  if (
+    !staff ||
+    staff.status !== "active" ||
+    !["editor", "viewer"].includes(staff.role)
+  ) {
     return { error: json(401, { ok: false, error: "unauthorized" }) };
   }
   return {
@@ -1528,8 +1532,9 @@ async function handleRuns(request, deps, segments) {
     if (read.error) return read.error;
     const run = await deps.rec.findRunById(runId);
     if (!run) return json(404, { ok: false, error: "not_found" });
+    // Assignment is required for every reviewer, including the owner.
     const assignment = await deps.rec.findAssignment(runId, auth.actor.email);
-    if (!assignment && !auth.actor.isOwner) {
+    if (!assignment) {
       return json(403, { ok: false, error: "not_assigned" });
     }
     const checked = validateCriticalGate(read.body);
@@ -1622,8 +1627,9 @@ async function handleGatesUpdate(request, deps, gateId) {
   if (!UUID_PATTERN.test(gateId)) return json(400, { ok: false, error: "invalid" });
   const gate = await deps.rec.findGateById(gateId);
   if (!gate) return json(404, { ok: false, error: "not_found" });
+  // Assignment is required for every reviewer, including the owner.
   const assignment = await deps.rec.findAssignment(gate.runId, auth.actor.email);
-  if (!assignment && !auth.actor.isOwner) {
+  if (!assignment) {
     return json(403, { ok: false, error: "not_assigned" });
   }
   const read = await readJsonBody(request);
@@ -1927,7 +1933,11 @@ async function handleStaff(request, deps, url, segments) {
       const nowIso = new Date(deps.now).toISOString();
       const id = existing ? existing.id : crypto.randomUUID();
       if (existing) {
-        // Reactivating an existing staff row updates its role too.
+        // Reactivating an existing staff row updates its role too. Old invite
+        // tokens never become valid again.
+        if (typeof deps.rec.deleteStaffTokens === "function") {
+          await deps.rec.deleteStaffTokens(existing.id);
+        }
         await deps.rec.updateStaffStatus(existing.id, "active", null);
         await deps.rec.setStaffRole(existing.id, role);
       } else {
@@ -1983,6 +1993,9 @@ async function handleStaff(request, deps, url, segments) {
   }
   if (action === "revoke") {
     await deps.rec.updateStaffStatus(id, "revoked", nowIso);
+    if (typeof deps.rec.deleteStaffTokens === "function") {
+      await deps.rec.deleteStaffTokens(id);
+    }
     if (typeof deps.store.deleteAdminSessionsByEmail === "function") {
       await deps.store.deleteAdminSessionsByEmail(member.email);
     }
@@ -2032,7 +2045,12 @@ async function handleReviewerExchange(request, deps) {
   if (!record || record.usedAt || Number(record.expiresAt) <= now) return failed();
   const staff = await deps.rec.findStaffById(record.staffId);
   if (!staff || staff.status !== "active") return failed();
-  await deps.rec.markStaffTokenUsed(record.id, new Date(now).toISOString());
+  const claimed = await deps.rec.markStaffTokenUsed(
+    record.id,
+    new Date(now).toISOString(),
+  );
+  // Single use is claimed atomically; a concurrent exchange loses the race.
+  if (claimed === false) return failed();
   const sessionToken = randomToken();
   const sessionHash = await sha256Hex(sessionToken);
   const ttl = STAFF_SESSION_TTL_MS;
@@ -2104,6 +2122,15 @@ export async function handleRecruitmentAdmin(request, deps, url) {
     return null;
   }
   const resource = segments[3] ?? "";
+
+  // Every careers admin route except the invite-token exchange requires an
+  // authenticated, active session before any id, method or body validation.
+  // This keeps unauthenticated responses at 401/403 instead of 400/404.
+  const isExchange = resource === "reviewer" && segments[4] === "exchange";
+  if (!isExchange) {
+    const gate = await authorize(request, deps, "read");
+    if (gate.denied) return gate.denied;
+  }
 
   if (resource === "me") return handleMe(request, deps);
   if (resource === "overview") return handleOverview(request, deps);

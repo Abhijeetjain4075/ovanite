@@ -152,8 +152,10 @@ function safeEqual(left, right) {
 
 /**
  * Checks a submitted code against the current step and `window` neighbouring
- * steps (clock skew). Returns `{ ok, counter }`; `counter` lets the caller
- * refuse a replay of a code that was already used.
+ * steps (clock skew). The default window of 1 accepts the previous, current
+ * and next 30-second step (about 90 seconds in total); the handler accepts
+ * each step once. Returns `{ ok, counter }`; `counter` lets the caller refuse
+ * a replay of a code that was already used.
  */
 export async function verifyTotp(
   secretBytes,

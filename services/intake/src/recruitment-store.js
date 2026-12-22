@@ -1351,11 +1351,15 @@ export function createRecruitmentStore(db) {
       };
     },
     async markStaffTokenUsed(id, usedAt) {
-      await run(
+      const result = await run(
         "UPDATE rec_staff_token SET used_at = ? WHERE id = ? AND used_at IS NULL",
         usedAt,
         id,
       );
+      return Number(result?.meta?.changes ?? 0) > 0;
+    },
+    async deleteStaffTokens(staffId) {
+      await run("DELETE FROM rec_staff_token WHERE staff_id = ?", staffId);
     },
 
     // ---------- audit (hash-chained, append-only) ----------

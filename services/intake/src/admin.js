@@ -193,7 +193,8 @@ async function authorizeAdmin(request, deps) {
   if (
     !session ||
     Number(session.expiresAt) <= now ||
-    session.email !== deps.adminAuth.ownerEmail
+    session.email !== deps.adminAuth.ownerEmail ||
+    (session.role ?? "owner") !== "owner"
   ) {
     return json(401, { ok: false, error: "unauthorized" });
   }
@@ -315,7 +316,21 @@ export async function handleAdminLogout(request, deps) {
   const originDenied = requireAdminOrigin(request);
   if (originDenied) return originDenied;
   const token = cookieValue(request, SESSION_COOKIE);
-  if (token.length >= 20 && typeof deps.store.deleteAdminSession === "function") {
+  const now = typeof deps.now === "number" ? deps.now : Date.now();
+  const session =
+    token.length >= 20 &&
+    token.length <= 200 &&
+    typeof deps.store.findAdminSession === "function"
+      ? await deps.store.findAdminSession(await sha256Hex(token))
+      : null;
+  if (!session || Number(session.expiresAt) <= now) {
+    return json(
+      401,
+      { ok: false, error: "unauthorized" },
+      { "set-cookie": sessionCookie("", 0) },
+    );
+  }
+  if (typeof deps.store.deleteAdminSession === "function") {
     await deps.store.deleteAdminSession(await sha256Hex(token));
   }
   return json(
