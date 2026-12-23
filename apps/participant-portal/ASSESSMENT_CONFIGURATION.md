@@ -42,6 +42,8 @@ In the GitHub repository's Actions configuration, set:
 
 The callback secret is delivered only to separate lightweight workflow jobs that mark a run started or return its sanitized result. Both jobs validate HTTPS, the exact allowlisted hostname, absence of URL credentials/query/fragment, and reject redirects/non-2xx responses. The secret is not set in the job that checks out and scans candidate source. The scanner job has read-only repository permissions, checks out a public repository at the pinned SHA without persisting checkout credentials, and does not execute files from that repository.
 
+The workflow has an explicit `callback_mode` dispatch input. The default is `portal`, which posts both callbacks and requires the repository variables and secret above. The `verify` mode skips both callback POSTs and instead validates the merged callback report locally on the final runner against the same summary, gate, SBOM, finding-field, and no-raw-output invariants. Use `verify` only to validate the workflow and report merge on a runner when no portal is configured; it is not proof of live portal callback delivery.
+
 The candidate workflow is present on the Ovanite repository's default branch at `.github/workflows/candidate-static-assessment.yml`. Live dispatch still requires a deployed portal, a reachable HTTPS callback URL, the required least-privilege GitHub Actions dispatch credential, the matching callback secret, an applied additive database migration, and server/repository configuration. A workflow file on `main` alone is not proof of a working end-to-end scan.
 
 ## How to verify after activation

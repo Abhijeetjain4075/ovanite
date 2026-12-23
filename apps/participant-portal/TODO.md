@@ -56,7 +56,7 @@ This file is the project ToDo fallback because no native project ToDo tool is av
 
 ## [ ] Automated static-assessment production activation and next-stage verification
 
-- The candidate assessment workflow is now present on the default branch. Verify live dispatch and callback only after the separate portal, database migration, authentication, callback credentials, and HTTPS portal URL have been configured; workflow presence alone is not an end-to-end test. Exact owner steps are in `docs/production-readiness.md`.
+- The candidate assessment workflow is now present on the default branch. Verify live dispatch and callback only after the separate portal, database migration, authentication, callback credentials, and HTTPS portal URL have been configured; workflow presence alone is not an end-to-end test. Exact owner steps are in `docs/production-readiness.md`. A `callback_mode=verify` dispatch validates all jobs and the merged report on the real runner without callback credentials; it does not replace live portal callback verification.
 - Apply the reviewed additive migrations (`0000`–`0005`) in the actual participant-portal database; do not reset or seed production data.
 - Deploy the participant portal itself with valid existing authentication and database configuration; the marketing site deployment alone does not prove that this separate portal is deployed.
 - Configure the least-privilege GitHub Actions dispatch token, matching callback secret, portal HTTPS base URL, and GitHub Actions variable/secret; verify a callback round-trip using an explicitly authorized public test repository.

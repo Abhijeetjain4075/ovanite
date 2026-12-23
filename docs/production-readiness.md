@@ -207,8 +207,7 @@ a provider or limits. The repository cannot provision this from code.
 
 ## Portal static-assessment live activation (owner only)
 
-Code, migrations, workflow, callback validation, and stale-run recovery are in
-the repository (`apps/participant-portal/TODO.md` records the evidence). Activation:
+Code, migrations, workflow, callback validation, and stale-run recovery are in the repository (`apps/participant-portal/TODO.md` records the evidence). The workflow can be dispatched manually with `callback_mode=verify` to prove all jobs and the merged report on a real runner without callback credentials; `callback_mode=portal` (default) still requires the portal callback configuration. Activation:
 
 1. Apply migrations `0000`–`0005` to the production portal database; do not
    reset or seed data.

@@ -24,6 +24,14 @@ on:
         description: Ovanite assessment-run UUID
         required: true
         type: string
+      callback_mode:
+        description: portal posts callbacks (default); verify skips callbacks and validates the merged report locally
+        required: false
+        default: portal
+        type: choice
+        options:
+          - portal
+          - verify
 
 permissions:
   contents: read
@@ -86,6 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Send authenticated running callback
+        if: inputs.callback_mode != 'verify'
         env:
           PORTAL_BASE_URL: ${{ vars.OVANITE_ASSESSMENT_PORTAL_BASE_URL }}
           PORTAL_ALLOWED_HOST: ${{ vars.OVANITE_ASSESSMENT_PORTAL_ALLOWED_HOST }}
@@ -161,6 +170,10 @@ jobs:
           if not 200 <= status < 300:
               sys.exit("Assessment running callback did not return a 2xx status.")
           PY
+
+      - name: Verification mode skips running callback
+        if: inputs.callback_mode == 'verify'
+        run: echo 'Verification mode skips the running callback by explicit workflow_dispatch input.'
 
   deep-pattern-scan:
     name: Isolated Opengrep and Gitleaks analysis (no callback secret)
@@ -670,6 +683,7 @@ jobs:
           path: reports
 
       - name: Deliver result or safe worker-failure status
+        if: inputs.callback_mode != 'verify'
         env:
           PORTAL_BASE_URL: ${{ vars.OVANITE_ASSESSMENT_PORTAL_BASE_URL }}
           PORTAL_ALLOWED_HOST: ${{ vars.OVANITE_ASSESSMENT_PORTAL_ALLOWED_HOST }}
@@ -759,4 +773,89 @@ jobs:
               sys.exit("Assessment result callback request failed.")
           if not 200 <= status < 300:
               sys.exit("Assessment result callback did not return a 2xx status.")
+          PY
+
+      - name: Validate merged callback report locally (verification mode)
+        if: inputs.callback_mode == 'verify'
+        env:
+          ASSESSMENT_RUN_ID: ${{ needs.validate-inputs.outputs.assessment_run_id }}
+          CANDIDATE_REPOSITORY: ${{ needs.validate-inputs.outputs.candidate_repository }}
+          CANDIDATE_SHA: ${{ needs.validate-inputs.outputs.candidate_sha }}
+        run: |
+          python - <<'PY'
+          import json, os, re, sys
+
+          path = "reports/callback.json"
+          try:
+              with open(path, encoding="utf-8") as source:
+                  payload = json.load(source)
+          except (OSError, json.JSONDecodeError) as error:
+              sys.exit("Callback artifact is missing or invalid: " + type(error).__name__)
+          if not isinstance(payload, dict):
+              sys.exit("Callback artifact must be a JSON object.")
+          if payload.get("assessmentRunId") != os.environ["ASSESSMENT_RUN_ID"]:
+              sys.exit("Callback run id mismatch.")
+          if payload.get("sourceRepository") != os.environ["CANDIDATE_REPOSITORY"]:
+              sys.exit("Callback repository mismatch.")
+          if payload.get("sourceSha") != os.environ["CANDIDATE_SHA"]:
+              sys.exit("Callback revision mismatch.")
+          if payload.get("status") != "completed":
+              sys.exit("Verification mode requires a completed assessment.")
+          report = payload.get("report")
+          if not isinstance(report, dict):
+              sys.exit("Completed callback requires a report.")
+          sbom = report.get("sbom")
+          summary = report.get("summary")
+          findings = report.get("findings")
+          if not isinstance(sbom, dict) or not isinstance(summary, dict) or not isinstance(findings, list):
+              sys.exit("Report shape is incomplete.")
+          if sbom.get("format") != "CycloneDX" or sbom.get("fileName") != "candidate.sbom.cdx.json":
+              sys.exit("SBOM metadata is invalid.")
+          if not isinstance(sbom.get("componentCount"), int) or sbom["componentCount"] < 0:
+              sys.exit("SBOM component count is invalid.")
+          if not isinstance(sbom.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", sbom["sha256"]):
+              sys.exit("SBOM digest is invalid.")
+          summary_keys = (
+              "totalFindings", "critical", "high", "medium", "low", "unknown",
+              "vulnerabilities", "secrets", "misconfigurations", "licenses",
+          )
+          for key in summary_keys:
+              value = summary.get(key)
+              if not isinstance(value, int) or value < 0:
+                  sys.exit("Summary count is invalid: " + key)
+          if summary.get("gateStatus") not in ("blocked", "review", "passed"):
+              sys.exit("Gate status is invalid.")
+          if not isinstance(summary.get("truncated"), bool):
+              sys.exit("Truncated flag is invalid.")
+          category_total = summary["vulnerabilities"] + summary["secrets"] + summary["misconfigurations"] + summary["licenses"]
+          severity_total = summary["critical"] + summary["high"] + summary["medium"] + summary["low"] + summary["unknown"]
+          if summary["totalFindings"] != category_total or summary["totalFindings"] != severity_total:
+              sys.exit("Summary totals are inconsistent.")
+          if len(findings) > summary["totalFindings"] or len(findings) > 200:
+              sys.exit("Visible findings exceed the summary or schema cap.")
+          if not summary["truncated"] and len(findings) != summary["totalFindings"]:
+              sys.exit("Untruncated report must include every finding.")
+          expected_gate = "blocked" if summary["critical"] + summary["high"] > 0 or summary["secrets"] > 0 else (
+              "review" if summary["medium"] + summary["low"] + summary["unknown"] > 0 or summary["misconfigurations"] > 0 else "passed")
+          if summary["gateStatus"] != expected_gate:
+              sys.exit("Gate status does not match findings.")
+          allowed_types = {"vulnerability", "secret", "misconfiguration", "license", "other"}
+          allowed_severities = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}
+          allowed_fields = {"tool", "type", "severity", "ruleId", "title", "message", "path", "line", "packageName", "installedVersion", "fixedVersion", "referenceUrl"}
+          for item in findings:
+              if not isinstance(item, dict) or set(item) - allowed_fields:
+                  sys.exit("A finding contains unexpected fields.")
+              if item.get("type") not in allowed_types or item.get("severity") not in allowed_severities:
+                  sys.exit("A finding has an invalid type or severity.")
+              for key, limit in (("tool", 40), ("ruleId", 200), ("title", 500), ("message", 1500), ("path", 1024)):
+                  value = item.get(key)
+                  if not isinstance(value, str) or len(value) > limit:
+                      sys.exit("A finding field is missing or oversized: " + key)
+              if "referenceUrl" in item:
+                  value = item["referenceUrl"]
+                  if not isinstance(value, str) or not value.startswith("https://") or len(value) > 2048:
+                      sys.exit("A finding reference is invalid.")
+              if "line" in item and (not isinstance(item["line"], int) or not 1 <= item["line"] <= 100000000):
+                  sys.exit("A finding line is invalid.")
+          print("Verification mode callback report valid:", json.dumps(summary))
           PY
