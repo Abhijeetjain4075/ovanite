@@ -9,6 +9,7 @@ export default function NotFound() {
   return (
     <>
       <PageMeta
+        noIndex
         title="Page not found"
         description="The page you were looking for does not exist. Return to the Ovanite home page or explore our products."
       />

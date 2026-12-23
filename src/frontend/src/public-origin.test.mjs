@@ -75,6 +75,10 @@ describe("public metadata origin", () => {
       path.join(directory, "sitemap.xml"),
       '<?xml version="1.0"?><urlset><url><loc>__PUBLIC_ORIGIN__/</loc></url><url><loc>__PUBLIC_ORIGIN__/about</loc></url></urlset>',
     );
+    await writeFile(
+      path.join(directory, "llms.txt"),
+      "# Ovanite\n\nCanonical site: __PUBLIC_ORIGIN__/\n",
+    );
 
     await preparePublicAssets({
       distDir: directory,
@@ -83,10 +87,13 @@ describe("public metadata origin", () => {
 
     const robots = await readFile(path.join(directory, "robots.txt"), "utf8");
     const sitemap = await readFile(path.join(directory, "sitemap.xml"), "utf8");
+    const llms = await readFile(path.join(directory, "llms.txt"), "utf8");
     expect(robots).toContain("Sitemap: https://ovanite.vercel.app/sitemap.xml");
     expect(sitemap).toContain("<loc>https://ovanite.vercel.app/</loc>");
     expect(sitemap).toContain("<loc>https://ovanite.vercel.app/about</loc>");
+    expect(llms).toContain("Canonical site: https://ovanite.vercel.app/");
     expect(robots).not.toContain("__PUBLIC_ORIGIN__");
     expect(sitemap).not.toContain("__PUBLIC_ORIGIN__");
+    expect(llms).not.toContain("__PUBLIC_ORIGIN__");
   });
 });

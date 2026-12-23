@@ -2,7 +2,7 @@
 
 ## Current implementation boundary
 
-The participant portal branch implements durable assessment-run records, server-side staff authorization, public GitHub revision pinning, workflow dispatch, a schema-validated callback, sanitized result storage, and a staff review panel. The candidate workflow runs Trivy filesystem checks for dependency vulnerabilities, secret patterns, supported misconfigurations, and license findings, and generates a CycloneDX SBOM whose SHA-256 digest and component count are recorded in the report.
+The participant portal branch implements durable assessment-run records, server-side staff authorization, public GitHub revision pinning, workflow dispatch, a schema-validated callback, sanitized result storage, and a staff review panel. The candidate workflow runs Trivy filesystem checks for dependency vulnerabilities, secret patterns, supported misconfigurations, and license findings, and generates a CycloneDX SBOM whose SHA-256 digest and component count are recorded in the report. A separate isolated `deep-pattern-scan` job runs pinned Opengrep with curated rules from the trusted Ovanite revision and checksum-verified Gitleaks on its own runner; it has no callback secret, never reads candidate files as rules, deletes raw scanner output, and uploads only sanitized metadata findings that are merged into the same report.
 
 It does **not** run candidate build scripts, package lifecycle hooks, tests, or applications. This is intentional: candidate repositories are untrusted code. No candidate repository is fetched directly by the portal server; it uses fixed-origin `api.github.com` metadata calls to verify a public GitHub repository and resolve its default branch to a full commit SHA.
 
@@ -53,7 +53,7 @@ The candidate workflow is present on the Ovanite repository's default branch at 
 5. Confirm the callback moves the run from dispatched/running to completed or failed and writes an audit event.
 6. Confirm findings contain only sanitized metadata. Secret values, matched source excerpts, raw scanner JSON, access tokens, environment variables, and full source archives must never be persisted or rendered into the admin UI.
 7. Verify a duplicate request reuses an active run, the per-reviewer five-runs-per-hour quota is enforced across concurrent requests, viewer/participant calls are forbidden, malformed callbacks fail closed, and a wrong run ID or source SHA is rejected.
-8. Confirm the Trivy job scans the exact pinned commit, has no callback secret, and never runs the candidate's build/test scripts. Review the workflow artifact retention policy and delete artifacts under the applicable retention schedule.
+8. Confirm the Trivy, Opengrep, and Gitleaks jobs scan the exact pinned commit, have no callback secret, never use candidate files as scanner rules, and never run the candidate's build/test scripts. Confirm raw scanner output is deleted and only sanitized findings and the SBOM are retained. Review the workflow artifact retention policy and delete artifacts under the applicable retention schedule.
 
 ## Interpreting outcomes
 

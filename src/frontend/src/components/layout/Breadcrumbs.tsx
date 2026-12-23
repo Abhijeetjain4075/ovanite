@@ -1,7 +1,9 @@
 import { ChevronRight } from "lucide-react";
-import { Link } from "react-router-dom";
+import { useEffect } from "react";
+import { Link, useLocation } from "react-router-dom";
 
 import { Container } from "@/components/layout/Container";
+import { absolutePublicUrl } from "@/lib/seo";
 import { cn } from "@/lib/utils";
 
 export type Crumb = {
@@ -20,6 +22,30 @@ type BreadcrumbsProps = {
  * current page and is not a link.
  */
 export function Breadcrumbs({ items, className }: BreadcrumbsProps) {
+  const location = useLocation();
+  const breadcrumbJsonLd = JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: items.map((item, index) => ({
+      "@type": "ListItem",
+      position: index + 1,
+      name: item.label,
+      item: absolutePublicUrl(item.to ?? location.pathname),
+    })),
+  });
+
+  useEffect(() => {
+    if (items.length === 0) return;
+    const script = document.createElement("script");
+    script.type = "application/ld+json";
+    script.id = "breadcrumb-jsonld";
+    script.textContent = breadcrumbJsonLd;
+    document.head.appendChild(script);
+    return () => {
+      script.remove();
+    };
+  }, [breadcrumbJsonLd, items.length]);
+
   if (items.length === 0) return null;
 
   return (

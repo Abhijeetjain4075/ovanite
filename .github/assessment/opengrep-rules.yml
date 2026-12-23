@@ -1,0 +1,78 @@
+# Curated, offline Opengrep rules for the isolated candidate assessment pass.
+# This file is loaded from the trusted Ovanite repository revision, never from
+# candidate source. Rules report metadata only; matched code is discarded before
+# sanitized findings leave the isolated runner.
+rules:
+  - id: ovanite-js-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Dynamic code execution with eval can run untrusted input.
+    pattern: eval(...)
+
+  - id: ovanite-js-function-constructor
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: The Function constructor compiles strings as executable code.
+    pattern: new Function(...)
+
+  - id: ovanite-js-innerhtml
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Assigning innerHTML can introduce cross-site scripting when input is not trusted.
+    pattern: $ELEMENT.innerHTML = $VALUE
+
+  - id: ovanite-js-outerhtml
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Assigning outerHTML can introduce cross-site scripting when input is not trusted.
+    pattern: $ELEMENT.outerHTML = $VALUE
+
+  - id: ovanite-js-document-write
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: document.write can inject untrusted markup into the page.
+    pattern: document.write(...)
+
+  - id: ovanite-python-eval
+    languages: [python]
+    severity: ERROR
+    message: Python eval can execute untrusted input as code.
+    pattern: eval(...)
+
+  - id: ovanite-python-exec
+    languages: [python]
+    severity: ERROR
+    message: Python exec can execute untrusted input as code.
+    pattern: exec(...)
+
+  - id: ovanite-python-pickle
+    languages: [python]
+    severity: ERROR
+    message: Deserializing untrusted pickle data can execute arbitrary code.
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+
+  - id: ovanite-python-subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: Running a subprocess with shell=True can execute injected commands.
+    pattern: subprocess.$FUNCTION(..., shell=True, ...)
+
+  - id: ovanite-python-os-system
+    languages: [python]
+    severity: ERROR
+    message: os.system runs a command through the shell and can execute injected commands.
+    pattern: os.system(...)
+
+  - id: ovanite-go-exec-command
+    languages: [go]
+    severity: WARNING
+    message: Review command construction for untrusted input before execution.
+    pattern: exec.Command(...)
+
+  - id: ovanite-java-runtime-exec
+    languages: [java]
+    severity: WARNING
+    message: Review process execution for untrusted input.
+    pattern: Runtime.getRuntime().exec(...)

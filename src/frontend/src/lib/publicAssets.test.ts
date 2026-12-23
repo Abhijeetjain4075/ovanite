@@ -19,6 +19,9 @@ const PUBLIC_ROUTES = [
   "/",
   "/products",
   "/about",
+  "/participants",
+  "/careers",
+  "/participants/submit",
   "/contact",
   "/waitlist",
   "/privacy",
@@ -52,5 +55,16 @@ describe("robots.txt", () => {
     const robots = readPublic("robots.txt");
 
     expect(robots).toContain("Disallow: /admin");
+  });
+});
+
+describe("llms.txt", () => {
+  it("lists canonical public pages with the deployment origin token", () => {
+    const llms = readPublic("llms.txt");
+
+    expect(llms).toContain("# Ovanite");
+    expect(llms).toContain("__PUBLIC_ORIGIN__/products");
+    expect(llms).toContain("__PUBLIC_ORIGIN__/participants");
+    expect(llms).not.toContain("/admin");
   });
 });

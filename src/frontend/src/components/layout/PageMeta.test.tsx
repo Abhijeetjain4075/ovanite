@@ -14,7 +14,7 @@ function metaContent(selector: string): string | null {
 afterEach(() => {
   cleanup();
   for (const element of document.head.querySelectorAll(
-    'meta[property="og:image"], meta[property="og:image:alt"], meta[name="twitter:image"]',
+    'meta[property="og:image"], meta[property="og:image:alt"], meta[name="twitter:image"], meta[name="robots"], meta[property="og:url"], link[rel="canonical"]',
   )) {
     element.remove();
   }
@@ -30,17 +30,41 @@ describe("PageMeta", () => {
     );
   });
 
-  it("does not use a third-party template image when none is supplied", () => {
+  it("uses the default first-party share image and canonical URL", () => {
     render(<PageMeta title="About" description="About Ovanite." />);
 
     expect(metaContent('meta[property="og:title"]')).toBe("About — Ovanite");
     expect(metaContent('meta[property="og:description"]')).toBe(
       "About Ovanite.",
     );
-    expect(metaContent('meta[property="og:image"]')).toBeNull();
-    expect(metaContent('meta[property="og:image:alt"]')).toBeNull();
-    expect(metaContent('meta[name="twitter:image"]')).toBeNull();
-    expect(metaContent('meta[name="twitter:card"]')).toBe("summary");
+    expect(metaContent('meta[property="og:image"]')).toBe(
+      "https://ovanite.vercel.app/assets/images/ovanite-social.png",
+    );
+    expect(metaContent('meta[property="og:image:alt"]')).toBe(
+      "About — Ovanite — About Ovanite.",
+    );
+    expect(metaContent('meta[name="twitter:image"]')).toBe(
+      "https://ovanite.vercel.app/assets/images/ovanite-social.png",
+    );
+    expect(metaContent('meta[name="twitter:card"]')).toBe(
+      "summary_large_image",
+    );
+    expect(
+      document.head
+        .querySelector('link[rel="canonical"]')
+        ?.getAttribute("href"),
+    ).toBe("https://ovanite.vercel.app/");
+    expect(metaContent('meta[property="og:url"]')).toBe(
+      "https://ovanite.vercel.app/",
+    );
+    expect(metaContent('meta[name="robots"]')).toContain("index, follow");
+    expect(metaContent('meta[property="og:site_name"]')).toBe("Ovanite");
+  });
+
+  it("supports an explicit no-index route", () => {
+    render(<PageMeta title="Missing" description="Not found." noIndex />);
+
+    expect(metaContent('meta[name="robots"]')).toBe("noindex, nofollow");
   });
 
   it("sets an explicitly supplied first-party social image", () => {
@@ -66,7 +90,7 @@ describe("PageMeta", () => {
     );
   });
 
-  it("removes a previously set social image when the next route has none", () => {
+  it("restores the default share image when the next route has no explicit image", () => {
     const { rerender } = render(
       <PageMeta
         title="About"
@@ -74,13 +98,20 @@ describe("PageMeta", () => {
         image="https://ovanite.vercel.app/assets/ovanite-social.png"
       />,
     );
+    expect(metaContent('meta[property="og:image"]')).toBe(
+      "https://ovanite.vercel.app/assets/ovanite-social.png",
+    );
 
     rerender(
       <PageMeta title="Contact" description="Contact intake is closed." />,
     );
 
-    expect(metaContent('meta[property="og:image"]')).toBeNull();
-    expect(metaContent('meta[name="twitter:image"]')).toBeNull();
+    expect(metaContent('meta[property="og:image"]')).toBe(
+      "https://ovanite.vercel.app/assets/images/ovanite-social.png",
+    );
+    expect(metaContent('meta[name="twitter:image"]')).toBe(
+      "https://ovanite.vercel.app/assets/images/ovanite-social.png",
+    );
   });
 
   it("updates the title when the route changes", () => {

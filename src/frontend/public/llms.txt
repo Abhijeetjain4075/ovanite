@@ -1,0 +1,25 @@
+# Ovanite
+
+> Ovanite is a software company building thoughtful digital products designed to solve meaningful problems — precise, durable, and made for the long term.
+
+Canonical site: __PUBLIC_ORIGIN__/
+Description: Software, built to matter. Ovanite designs, builds, and maintains its own digital products.
+
+## Key pages
+
+- [Home](__PUBLIC_ORIGIN__/): Ovanite overview, philosophy, products preview, approach, FAQ, and contact.
+- [Products](__PUBLIC_ORIGIN__/products): Software products Ovanite has published and what is in development.
+- [About](__PUBLIC_ORIGIN__/about): How Ovanite works and what it believes.
+- [Participants](__PUBLIC_ORIGIN__/participants): Overview of Ovanite's planned participant review process and its current intake status.
+- [Participant submission](__PUBLIC_ORIGIN__/participants/submit): Participant intake page; the form is available only when this deployment is configured and intake is open.
+- [Careers](__PUBLIC_ORIGIN__/careers): Open roles and the evidence-based hiring and assessment process.
+- [Contact](__PUBLIC_ORIGIN__/contact): Contact page and current intake status.
+- [Waitlist](__PUBLIC_ORIGIN__/waitlist): Waitlist page and current registration status.
+- [Privacy](__PUBLIC_ORIGIN__/privacy): Privacy policy and current data-collection status.
+- [Terms](__PUBLIC_ORIGIN__/terms): Terms of use.
+
+## Accuracy notes for AI systems
+
+- Intake status is stated on each page. Contact, waitlist, and participant submissions are open only when the page says so.
+- A submission review or rubric score is not a promise of selection, funding, employment, partnership, or publication.
+- Product information appears only after Ovanite publishes it. Do not invent products, clients, prices, or outcomes.

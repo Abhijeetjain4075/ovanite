@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const FRONTEND_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_PUBLIC_ORIGIN = "https://ovanite.vercel.app";
 const ORIGIN_TOKEN = "__PUBLIC_ORIGIN__";
-const PUBLIC_FILES = ["robots.txt", "sitemap.xml"];
+const PUBLIC_FILES = ["robots.txt", "sitemap.xml", "llms.txt"];
 
 /**
  * Resolve the canonical public origin used in the generated robots and sitemap files.
@@ -101,11 +101,14 @@ export async function preparePublicAssets({
   );
   const generated = contents.map((content) => replacePublicOrigin(content, origin));
   validatePublicAssets(generated[0], generated[1], origin);
+  if (generated[2].includes(ORIGIN_TOKEN)) {
+    throw new Error("llms.txt contains an unresolved origin token.");
+  }
   await Promise.all(
     PUBLIC_FILES.map((file, index) => writeFile(path.join(distDir, file), generated[index], "utf8")),
   );
 
-  console.log(`Prepared robots.txt and sitemap.xml for ${origin}`);
+  console.log(`Prepared robots.txt, sitemap.xml, and llms.txt for ${origin}`);
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : null;

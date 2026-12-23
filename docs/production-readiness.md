@@ -17,9 +17,11 @@ that a service is deployed, financed, monitored or lawful.
 | Frontend typecheck, lint, unit tests, production build | Ready | Frontend quality workflow |
 | Frontend runtime configuration fails loudly | Ready | `src/frontend/src/lib/runtimeConfig*.ts`, console error + visible panel on a deployed origin |
 | Frontend deployability gate | Ready | `node src/frontend/scripts/verify-runtime-config.mjs` (release gates workflow verifies both refusal and acceptance) |
+| Frontend SEO, GEO, AEO metadata | Ready (technical); rankings are owner/measured | Per-route canonical/robots/Open Graph/Twitter metadata, first-party 1200×630 share image, `Organization`/`WebSite`/`FAQPage`/`BreadcrumbList` JSON-LD, canonical sitemap, robots, and `llms.txt` materialized from `PUBLIC_ORIGIN` — `PageMeta`, `Breadcrumbs`, `prepare-public-assets.mjs` and tests. Ranking #1 on any platform cannot be guaranteed from code; it depends on indexing, content, links, and measurement |
 | Production preflight (owner principal, canister id, backend host, portal secrets) | Ready and armed | `node scripts/preflight-production.mjs --self-test` |
 | Participant portal typecheck, unit tests, build | Ready | `pnpm check`, `pnpm test` (164 tests), and `pnpm build` pass locally with locked dependencies (Node 24, pnpm 10.18.0); enforced by the participant portal quality workflow |
 | Portal assessment stale-run recovery and operator controls | Ready | `server/portal/assessmentRecovery.ts`, recovery/cancel procedures and admin UI controls; `assessmentRecovery.test.ts`; exact activation steps below |
+| Isolated Opengrep/Gitleaks candidate pass | Ready (workflow) | `.github/workflows/candidate-static-assessment.yml` `deep-pattern-scan` job; pinned Opengrep `2.2.0` with trusted `.github/assessment/opengrep-rules.yml`, checksum-verified Gitleaks `8.30.1`, no callback secret, sanitized findings only |
 | Portal API rate limiting (in-process defence-in-depth) | Ready (code) | `server/_core/rateLimit.ts` covers every `/api/` surface with bounded sliding windows; unit and HTTP tests; persistent edge/gateway limit is owner-only below |
 | Dependency, secret and configuration scanning | Ready | `security.yml`, Trivy `vuln,secret,misconfig` for all three trees, HIGH/CRITICAL, `ignore-unfixed` |
 | Repository secret and forbidden-path scan (tracked, history, credential shapes) | Ready | `security.yml` `secret-scan` job runs `scripts/scan-secrets.mjs` over full git history and its tests |
@@ -267,7 +269,7 @@ blocked and why.
 | Static-assessment live activation | Applied migrations, deployed portal, GitHub token/secret/variables, test repository | Workflow and portal must both be configured; no round-trip has run |
 | Intake Supabase mirror | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Not set in production intake; mirror inactive (see section above) |
 | Portal retention decisions | Owner/legal retention and legal-hold policy | Automated purge is deliberately not scheduled until decisions are recorded |
-| SBOM isolation / Playwright staging / dynamic scans | Authorized isolated staging target and runner design | Must not run against arbitrary third-party or production targets |
+| Playwright staging / dynamic scans / retained scan evidence | Authorized isolated staging target and runner design | Must not run against arbitrary third-party or production targets; Opengrep/Gitleaks pass exists in the candidate workflow but has not run live |
 | Restore drill and load baseline | Deployed staging/production target | No target exists yet; load-test harness is ready only |
 | Repository governance | Branch protection, required checks, org secret scanning, owner-only approvals | Repository settings, not files |
 | Branch consolidation (`mavis` and obsolete branches) | Repository runbook ruling and remote push credentials | `docs/operations/branch-consolidation.md` still says obsolete branches must not be merged; do not merge without updating that runbook |
