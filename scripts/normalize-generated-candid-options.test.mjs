@@ -10,7 +10,7 @@ test("optional string fields preserve an explicitly provided empty string", () =
   assert.equal(result.replacements, 1);
   assert.equal(
     result.content,
-    "message: value.message !== undefined ? candid_some(value.message) : candid_none()",
+    "message: value.message != null ? candid_some(value.message) : candid_none()",
   );
 });
 
@@ -19,7 +19,42 @@ test("optional numeric fields preserve the valid zero value", () => {
   const result = normalizeOptionalCandidValues(source);
 
   assert.equal(result.replacements, 1);
-  assert.match(result.content, /value\.sortOrder !== undefined/);
+  assert.match(result.content, /value\.sortOrder != null/);
+});
+
+test("wrapped optional encoders normalize truthiness checks to != null", () => {
+  const source = [
+    "status: value.status ? candid_some(to_candid_SubmissionStatus_n60(_uploadFile, _downloadFile, value.status)) : candid_none(),",
+    "imageKey: value.imageKey ? candid_some(await to_candid_ExternalBlob_n22(_uploadFile, _downloadFile, value.imageKey)) : candid_none(),",
+  ].join("\n");
+  const result = normalizeOptionalCandidValues(source);
+
+  assert.equal(result.replacements, 2);
+  assert.equal(
+    result.content,
+    [
+      "status: value.status != null ? candid_some(to_candid_SubmissionStatus_n60(_uploadFile, _downloadFile, value.status)) : candid_none(),",
+      "imageKey: value.imageKey != null ? candid_some(await to_candid_ExternalBlob_n22(_uploadFile, _downloadFile, value.imageKey)) : candid_none(),",
+    ].join("\n"),
+  );
+});
+
+test("normalizes SubmissionStatus.new and { new_: null } deterministically", () => {
+  const source = [
+    'return "new" in value ? SubmissionStatus.new : "read" in value ? SubmissionStatus.read : value;',
+    "return value == SubmissionStatus.new ? {",
+    "    new_: null",
+    "} : value == SubmissionStatus.new_ ? {",
+    "    new: null",
+    "} : value;",
+  ].join("\n");
+  const result = normalizeOptionalCandidValues(source);
+
+  assert.equal(result.replacements, 3);
+  assert.ok(!result.content.includes("SubmissionStatus.new "));
+  assert.ok(!result.content.includes("new_: null"));
+  assert.match(result.content, /SubmissionStatus\.new_/);
+  assert.match(result.content, /new: null/);
 });
 
 test("normalizes multiple optional fields but leaves unrelated code intact", () => {
@@ -32,8 +67,8 @@ test("normalizes multiple optional fields but leaves unrelated code intact", () 
   const result = normalizeOptionalCandidValues(source);
 
   assert.equal(result.replacements, 2);
-  assert.match(result.content, /value\.name !== undefined/);
-  assert.match(result.content, /value\.sortOrder !== undefined/);
+  assert.match(result.content, /value\.name != null/);
+  assert.match(result.content, /value\.sortOrder != null/);
   assert.match(result.content, /required: value\.required/);
   assert.match(result.content, /value === undefined \? candid_none\(\)/);
 });
@@ -41,12 +76,14 @@ test("normalizes multiple optional fields but leaves unrelated code intact", () 
 test("normalization is idempotent", () => {
   const input = [
     "link: value.link ? candid_some(value.link) : candid_none(),",
-    "imageUrl: value.imageUrl !== undefined ? candid_some(value.imageUrl) : candid_none(),",
+    "kind: value.kind ? candid_some(to_candid_SubmissionKind_n62(value.kind)) : candid_none(),",
+    "imageUrl: value.imageUrl != null ? candid_some(value.imageUrl) : candid_none(),",
+    "return value == SubmissionStatus.new ? { new_: null } : value;",
   ].join("\n");
   const once = normalizeOptionalCandidValues(input);
   const twice = normalizeOptionalCandidValues(once.content);
 
-  assert.equal(once.replacements, 1);
+  assert.equal(once.replacements, 4);
   assert.equal(twice.replacements, 0);
   assert.equal(twice.content, once.content);
 });

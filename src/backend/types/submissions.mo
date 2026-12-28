@@ -40,9 +40,9 @@ module {
   };
 
   /// Outcome of a public submission. `#created` carries the newly stored
-  /// record; `#duplicate` carries the existing record that matched the
-  /// normalized email plus message/note, so the frontend can show an
-  /// "Already received" message instead of a generic error.
+  /// record; `#duplicate` carries a redacted receipt (no stored name, email,
+  /// message, id, or timestamps) so the frontend can show an "Already received"
+  /// message without exposing another caller's data.
   public type SubmitResult = {
     #created : Submission;
     #duplicate : Submission;

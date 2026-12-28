@@ -22,11 +22,21 @@ const MAX_PENDING = 1;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const directory = path.join(root, MIGRATIONS_DIR);
 
+const MIGRATION_FILENAME_PATTERN = /^\d{8}_\d{6}\.mo$/;
+
 const entries = (await readdir(directory))
   .filter(name => name.endsWith(".mo"))
-  .sort();
+  .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
 const failures = [];
+
+for (const name of entries) {
+  if (!MIGRATION_FILENAME_PATTERN.test(name)) {
+    failures.push(
+      `Invalid migration filename ${name}; expected strict YYYYMMDD_HHMMSS.mo format.`,
+    );
+  }
+}
 
 for (const forbidden of FORBIDDEN) {
   if (entries.includes(forbidden)) {
@@ -36,7 +46,9 @@ for (const forbidden of FORBIDDEN) {
   }
 }
 
-const pending = entries.filter(name => name.slice(0, 15) > BASELINE_PREFIX);
+const pending = entries.filter(
+  name => MIGRATION_FILENAME_PATTERN.test(name) && name.slice(0, 15) > BASELINE_PREFIX,
+);
 if (pending.length !== MAX_PENDING) {
   failures.push(
     `Expected exactly ${MAX_PENDING} pending migration after ${BASELINE_PREFIX}, found ${pending.length}: ${pending.join(", ") || "(none)"}.`,

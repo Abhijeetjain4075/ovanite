@@ -267,23 +267,23 @@ export interface backendInterface {
      */
     claimOwner(email: string): Promise<boolean>;
     /**
-     * / Creates an FAQ. Admin only.
+     * / Creates an FAQ. Editor or owner only.
      */
     createFaq(input: FaqInput): Promise<Faq>;
     /**
-     * / Creates a product. Admin only.
+     * / Creates a product. Editor or owner only.
      */
     createProduct(input: ProductInput): Promise<Product>;
     /**
-     * / Deletes an FAQ. Admin only.
+     * / Deletes an FAQ. Editor or owner only.
      */
     deleteFaq(id: bigint): Promise<boolean>;
     /**
-     * / Deletes a product. Admin only.
+     * / Deletes a product. Editor or owner only.
      */
     deleteProduct(id: bigint): Promise<boolean>;
     /**
-     * / Deletes a submission. Admin only.
+     * / Deletes a submission. Editor or owner only.
      */
     deleteSubmission(id: bigint): Promise<boolean>;
     execute(qJson: string): Promise<Result>;
@@ -371,15 +371,15 @@ export interface backendInterface {
      */
     setAdminRole(principal: Principal, role: AdminRole): Promise<Admin | null>;
     /**
-     * / Publishes or unpublishes an FAQ. Admin only.
+     * / Publishes or unpublishes an FAQ. Editor or owner only.
      */
     setFaqState(id: bigint, state: PublishState): Promise<Faq | null>;
     /**
-     * / Publishes or unpublishes a product. Admin only.
+     * / Publishes or unpublishes a product. Editor or owner only.
      */
     setProductState(id: bigint, state: PublishState): Promise<Product | null>;
     /**
-     * / Sets a submission's review status. Admin only.
+     * / Sets a submission's review status. Editor or owner only.
      */
     setSubmissionStatus(id: bigint, status: SubmissionStatus): Promise<Submission | null>;
     /**
@@ -393,15 +393,15 @@ export interface backendInterface {
      */
     submitWaitlist(input: WaitlistInput): Promise<SubmitResult>;
     /**
-     * / Applies a partial update to an FAQ. Admin only.
+     * / Applies a partial update to an FAQ. Editor or owner only.
      */
     updateFaq(id: bigint, patch: FaqPatch): Promise<Faq | null>;
     /**
-     * / Applies a partial update to a product. Admin only.
+     * / Applies a partial update to a product. Editor or owner only.
      */
     updateProduct(id: bigint, patch: ProductPatch): Promise<Product | null>;
     /**
-     * / Merges a partial patch into the editable site copy. Admin only.
+     * / Merges a partial patch into the editable site copy. Editor or owner only.
      */
     updateSiteContent(patch: SiteContentPatch): Promise<SiteContent>;
 }

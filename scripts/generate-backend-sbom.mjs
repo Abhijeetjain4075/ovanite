@@ -19,17 +19,30 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const LOCK_PATH = "mops.lock";
+const APP_REF = "pkg:generic/ovanite-backend";
 
-function parseArgs(argv) {
+function compareCodeUnits(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+export function parseArgs(argv) {
   const args = { output: null, check: false };
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
     if (value === "--check") args.check = true;
     else if (value === "--output") {
-      args.output = argv[index + 1];
+      const next = argv[index + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error("--output requires a file path.");
+      }
+      args.output = next;
       index += 1;
     } else if (value.startsWith("--output=")) {
-      args.output = value.slice("--output=".length);
+      const target = value.slice("--output=".length);
+      if (!target) {
+        throw new Error("--output= requires a non-empty file path.");
+      }
+      args.output = target;
     } else {
       throw new Error(`Unknown argument: ${value}`);
     }
@@ -47,7 +60,23 @@ function parseComponentKey(key) {
   return { name, version };
 }
 
-/** Deterministic UUID derived from the component set, so unchanged locks match. */
+function normalizedDedupKey(parsed) {
+  return `${parsed.name.toLowerCase()}@${parsed.version}`;
+}
+
+function computePackageDigest(fileHashes) {
+  if (typeof fileHashes !== "object" || fileHashes === null || Array.isArray(fileHashes)) {
+    return null;
+  }
+  const entries = Object.keys(fileHashes)
+    .sort(compareCodeUnits)
+    .filter((filePath) => typeof fileHashes[filePath] === "string" && /^[0-9a-f]{64}$/i.test(fileHashes[filePath]))
+    .map((filePath) => `${filePath}:${fileHashes[filePath].toLowerCase()}`);
+  if (entries.length === 0) return null;
+  return createHash("sha256").update(entries.join("\n")).digest("hex");
+}
+
+/** Deterministic UUID derived from the component set and hashes, so unchanged locks match. */
 function serialNumber(seed) {
   const hash = createHash("sha256").update(seed).digest();
   const bytes = Buffer.from(hash.subarray(0, 16));
@@ -70,34 +99,90 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
     throw new Error("mops.lock has no dependency graph; run `mops install` before generating an SBOM.");
   }
 
+  const lockHashes = typeof lock?.hashes === "object" && lock.hashes !== null ? lock.hashes : {};
+  const lockDeps = typeof lock?.deps === "object" && lock.deps !== null && !Array.isArray(lock.deps)
+    ? lock.deps
+    : {};
+
   const components = [];
   const seen = new Set();
-  for (const key of Object.keys(graph)) {
+  const refByNormalizedKey = new Map();
+  const rawDepsByRef = new Map();
+
+  for (const key of Object.keys(graph).sort(compareCodeUnits)) {
     const parsed = parseComponentKey(key);
     if (!parsed) {
       throw new Error(`Unparseable dependency key in mops.lock: ${key}`);
     }
-    if (seen.has(key)) continue;
-    seen.add(key);
-    components.push({
+    const dedupKey = normalizedDedupKey(parsed);
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    const bomRef = `pkg:mops/${parsed.name}@${parsed.version}`;
+    refByNormalizedKey.set(dedupKey, bomRef);
+
+    const component = {
       type: "library",
       name: parsed.name,
       version: parsed.version,
-      purl: `pkg:mops/${parsed.name}@${parsed.version}`,
-      "bom-ref": `pkg:mops/${parsed.name}@${parsed.version}`,
-    });
+      purl: bomRef,
+      "bom-ref": bomRef,
+    };
+    const digest = computePackageDigest(lockHashes[key]);
+    if (digest) {
+      component.hashes = [{ alg: "SHA-256", content: digest }];
+    }
+    components.push(component);
+
+    const childMap = graph[key];
+    const children = typeof childMap === "object" && childMap !== null && !Array.isArray(childMap)
+      ? Object.entries(childMap)
+          .filter(([, version]) => typeof version === "string" && version.length > 0)
+          .map(([name, version]) => `${name.trim().toLowerCase()}@${version.trim()}`)
+      : [];
+    rawDepsByRef.set(bomRef, children);
   }
 
   components.sort(
     (left, right) =>
-      left.name.localeCompare(right.name) || left.version.localeCompare(right.version),
+      compareCodeUnits(left.name, right.name) || compareCodeUnits(left.version, right.version),
   );
 
   if (components.length === 0) {
     throw new Error("Refusing to emit an empty backend SBOM; the lockfile graph is empty.");
   }
 
-  const seed = components.map((component) => component["bom-ref"]).join("\n");
+  const rootDependsOn = Object.entries(lockDeps)
+    .filter(([, version]) => typeof version === "string" && version.length > 0)
+    .map(([name, version]) => refByNormalizedKey.get(`${name.trim().toLowerCase()}@${version.trim()}`))
+    .filter(Boolean)
+    .sort(compareCodeUnits);
+
+  const dependencies = [
+    {
+      ref: APP_REF,
+      dependsOn: [...new Set(rootDependsOn)],
+    },
+    ...components.map((component) => {
+      const ref = component["bom-ref"];
+      const resolvedChildren = (rawDepsByRef.get(ref) ?? [])
+        .map((childKey) => refByNormalizedKey.get(childKey))
+        .filter(Boolean)
+        .sort(compareCodeUnits);
+      return {
+        ref,
+        dependsOn: [...new Set(resolvedChildren)],
+      };
+    }),
+  ];
+
+  const seed = [
+    ...components.map((component) => {
+      const hash = component.hashes?.[0]?.content ?? "";
+      return `${component["bom-ref"]}:${hash}`;
+    }),
+    ...dependencies.map((edge) => `${edge.ref}->${edge.dependsOn.join(",")}`),
+  ].join("\n");
 
   return {
     bomFormat: "CycloneDX",
@@ -110,16 +195,17 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
         {
           vendor: "Ovanite",
           name: "generate-backend-sbom",
-          version: "1.0.0",
+          version: "1.1.0",
         },
       ],
       component: {
         type: "application",
         name: "ovanite-backend",
-        "bom-ref": "pkg:generic/ovanite-backend",
+        "bom-ref": APP_REF,
       },
     },
     components,
+    dependencies,
   };
 }
 
@@ -131,7 +217,7 @@ async function main() {
 
   if (args.check) {
     console.info(
-      `Backend SBOM is valid: ${sbom.components.length} Mops components, serial ${sbom.serialNumber}.`,
+      `Backend SBOM is valid: ${sbom.components.length} Mops components, ${sbom.dependencies.length} dependency nodes, serial ${sbom.serialNumber}.`,
     );
     return;
   }

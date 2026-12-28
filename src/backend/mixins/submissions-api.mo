@@ -70,13 +70,13 @@ mixin (
 
   // ---- Admin writes -------------------------------------------------------
 
-  /// Sets a submission's review status. Admin only.
+  /// Sets a submission's review status. Editor or owner only.
   public shared ({ caller }) func setSubmissionStatus(id : Nat, status : Types.SubmissionStatus) : async ?Types.Submission {
     requireSubmissionEditor(caller);
     SubmissionLib.setSubmissionStatus(submissions, id, status, Time.now().toNat());
   };
 
-  /// Deletes a submission. Admin only.
+  /// Deletes a submission. Editor or owner only.
   public shared ({ caller }) func deleteSubmission(id : Nat) : async Bool {
     requireSubmissionEditor(caller);
     SubmissionLib.deleteSubmission(submissions, id);

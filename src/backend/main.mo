@@ -196,7 +196,7 @@ actor {
         .build(),
       // `siteContent` is a singleton record, not a collection: expose it as a
       // one-row entity so the editable site copy is queryable. The iterator
-      // yields the current record (or nothing before the first save).
+      // always yields 1 row (the current record, with optional fields initially `null`).
       OQL.Entity.manual<ContentTypes.SiteContent>(
         "siteContent",
         func () = [siteContent.value].values(),

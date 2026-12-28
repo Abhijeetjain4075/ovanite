@@ -228,23 +228,23 @@ export interface _SERVICE {
    */
   'claimOwner' : ActorMethod<[string], boolean>,
   /**
-   * / Creates an FAQ. Admin only.
+   * / Creates an FAQ. Editor or owner only.
    */
   'createFaq' : ActorMethod<[FaqInput], Faq>,
   /**
-   * / Creates a product. Admin only.
+   * / Creates a product. Editor or owner only.
    */
   'createProduct' : ActorMethod<[ProductInput], Product>,
   /**
-   * / Deletes an FAQ. Admin only.
+   * / Deletes an FAQ. Editor or owner only.
    */
   'deleteFaq' : ActorMethod<[bigint], boolean>,
   /**
-   * / Deletes a product. Admin only.
+   * / Deletes a product. Editor or owner only.
    */
   'deleteProduct' : ActorMethod<[bigint], boolean>,
   /**
-   * / Deletes a submission. Admin only.
+   * / Deletes a submission. Editor or owner only.
    */
   'deleteSubmission' : ActorMethod<[bigint], boolean>,
   'execute' : ActorMethod<[string], Result>,
@@ -332,15 +332,15 @@ export interface _SERVICE {
    */
   'setAdminRole' : ActorMethod<[Principal, AdminRole], [] | [Admin]>,
   /**
-   * / Publishes or unpublishes an FAQ. Admin only.
+   * / Publishes or unpublishes an FAQ. Editor or owner only.
    */
   'setFaqState' : ActorMethod<[bigint, PublishState], [] | [Faq]>,
   /**
-   * / Publishes or unpublishes a product. Admin only.
+   * / Publishes or unpublishes a product. Editor or owner only.
    */
   'setProductState' : ActorMethod<[bigint, PublishState], [] | [Product]>,
   /**
-   * / Sets a submission's review status. Admin only.
+   * / Sets a submission's review status. Editor or owner only.
    */
   'setSubmissionStatus' : ActorMethod<
     [bigint, SubmissionStatus],
@@ -357,15 +357,15 @@ export interface _SERVICE {
    */
   'submitWaitlist' : ActorMethod<[WaitlistInput], SubmitResult>,
   /**
-   * / Applies a partial update to an FAQ. Admin only.
+   * / Applies a partial update to an FAQ. Editor or owner only.
    */
   'updateFaq' : ActorMethod<[bigint, FaqPatch], [] | [Faq]>,
   /**
-   * / Applies a partial update to a product. Admin only.
+   * / Applies a partial update to a product. Editor or owner only.
    */
   'updateProduct' : ActorMethod<[bigint, ProductPatch], [] | [Product]>,
   /**
-   * / Merges a partial patch into the editable site copy. Admin only.
+   * / Merges a partial patch into the editable site copy. Editor or owner only.
    */
   'updateSiteContent' : ActorMethod<[SiteContentPatch], SiteContent>,
 }

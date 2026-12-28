@@ -69,6 +69,15 @@ mixin (
   /// Grants admin access to `principal` with `role`. Owner only.
   public shared ({ caller }) func addAdmin(principal : Principal, role : Types.AdminRole) : async Bool {
     requireOwner(caller);
+    if (principal.isAnonymous()) {
+      Runtime.trap("Invalid admin principal: anonymous principal is not allowed");
+    };
+    if (principal.toText() == "aaaaa-aa") {
+      Runtime.trap("Invalid admin principal: management canister is not allowed");
+    };
+    if (admins.get(principal) == null and admins.size() >= AdminLib.maxAdminCount) {
+      Runtime.trap("Maximum of 50 admins reached");
+    };
     AdminLib.addAdmin(admins, principal, null, role, Time.now().toNat());
   };
 
