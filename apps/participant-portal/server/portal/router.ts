@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, count, desc, eq, gte, like, lte, ne, or } from "drizzle-orm";
+import { and, count, desc, eq, gte, lte, ne, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
@@ -25,7 +25,7 @@ import { declarationsSchema, draftDataSchema, parsePublicGitHubRepository, REQUI
 import { assessmentConfigurationProblem, AssessmentDispatchError, ASSESSMENT_PIPELINE_VERSION, assessmentWorkflowUrl, dispatchStaticAssessment, resolvePublicGitHubRevision } from "./assessment";
 import { OPERATOR_CANCELLED_ERROR_CODE, isActiveAssessmentRun, staleAssessmentRunReason } from "./assessmentRecovery";
 import { ASSIGNABLE_STAFF_ROLES, describeRoleAssignmentRefusal, evaluateRoleAssignment, planRoleAssignment } from "./staff";
-import { appendAuditEvent, verifyAuditChain } from "./auditChain";
+import { appendAuditEvent, lockAuditChainState, verifyAuditChain } from "./auditChain";
 
 const submissionIdSchema = z.string().uuid();
 const versionSchema = z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
@@ -62,9 +62,28 @@ function requireDatabase() {
 export function normalizeRepositoryKey(value: string): string {
   if (!value) return "";
   const url = new URL(value);
-  const hostname = url.hostname.toLowerCase();
-  const canonicalHost = hostname === "www.github.com" ? "github.com" : hostname;
-  const path = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+  const hostNoDot = url.hostname.toLowerCase().replace(/\.$/, "");
+  const isGitHub = hostNoDot === "github.com" || hostNoDot === "www.github.com";
+  if (isGitHub) {
+    const normalizedInput = new URL(url.toString());
+    normalizedInput.protocol = "https:";
+    normalizedInput.hostname = "github.com";
+    normalizedInput.port = "";
+    normalizedInput.search = "";
+    normalizedInput.hash = "";
+    const parsed = parsePublicGitHubRepository(normalizedInput.toString());
+    if (parsed) {
+      return `github.com/${parsed.fullName}`.toLowerCase();
+    }
+  }
+  const canonicalHost = isGitHub ? "github.com" : (url.port ? `${hostNoDot}:${url.port}` : hostNoDot);
+  let decodedPath = url.pathname;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    decodedPath = url.pathname;
+  }
+  const path = decodedPath.replace(/\/+/g, "/").replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
   return `${canonicalHost}${path}`.toLowerCase();
 }
 
@@ -162,6 +181,7 @@ export const portalRouter = router({
       }
 
       return db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [target] = await tx.select({
           id: users.id,
           portalRole: users.portalRole,
@@ -277,9 +297,10 @@ export const portalRouter = router({
     const db = await requireDatabase();
     const id = input.id ?? randomUUID();
     if (input.id) {
-      // Lock the draft row and append its audit link in one transaction so
-      // concurrent submit/save calls cannot overwrite a non-draft or drop audit events.
+      // Lock the audit chain head first, then the draft row, so all transactions
+      // share one global lock order and cannot AB-BA deadlock.
       await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [existing] = await tx.select({ id: submissions.id, status: submissions.status })
           .from(submissions)
           .where(and(eq(submissions.id, id), eq(submissions.participantId, ctx.user.id)))
@@ -300,6 +321,7 @@ export const portalRouter = router({
       });
     } else {
       await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [participant] = await tx.select({ id: users.id }).from(users)
           .where(eq(users.id, ctx.user.id)).limit(1).for("update");
         if (!participant) {
@@ -330,9 +352,13 @@ export const portalRouter = router({
   })).mutation(async ({ ctx, input }) => {
     const db = await requireDatabase();
     const repositoryKey = normalizeRepositoryKey(input.data.repositoryUrl);
+    if (repositoryKey.length > 512) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Repository URL canonical key exceeds the maximum allowed length." });
+    }
     const acceptedAt = new Date();
     try {
       await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [currentTerms] = await tx.select().from(termsVersions)
           .where(eq(termsVersions.status, "published"))
           .orderBy(desc(termsVersions.publishedAt), desc(termsVersions.version))
@@ -389,8 +415,12 @@ export const portalRouter = router({
   updateSubmitted: protectedProcedure.input(z.object({ id: submissionIdSchema, data: submissionDataSchema })).mutation(async ({ ctx, input }) => {
     const db = await requireDatabase();
     const repositoryKey = normalizeRepositoryKey(input.data.repositoryUrl);
+    if (repositoryKey.length > 512) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Repository URL canonical key exceeds the maximum allowed length." });
+    }
     try {
       await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [existing] = await tx.select().from(submissions)
           .where(and(eq(submissions.id, input.id), eq(submissions.participantId, ctx.user.id)))
           .limit(1).for("update");
@@ -449,6 +479,7 @@ export const portalRouter = router({
   withdraw: protectedProcedure.input(z.object({ id: submissionIdSchema, reason: z.string().trim().max(1000).optional() })).mutation(async ({ ctx, input }) => {
     const db = await requireDatabase();
     await db.transaction(async tx => {
+      await lockAuditChainState(tx);
       const [record] = await tx.select().from(submissions)
         .where(and(eq(submissions.id, input.id), eq(submissions.participantId, ctx.user.id)))
         .limit(1).for("update");
@@ -456,9 +487,30 @@ export const portalRouter = router({
       if (!ACTIVE_PARTICIPANT_WITHDRAWAL_STATES.includes(record.status)) {
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: "This submission cannot be withdrawn in its current status." });
       }
-      await tx.update(submissions).set({ status: "withdrawn", updatedAt: new Date() })
+      const now = new Date();
+      await tx.update(submissions).set({ status: "withdrawn", updatedAt: now })
         .where(and(eq(submissions.id, input.id), eq(submissions.participantId, ctx.user.id), eq(submissions.status, record.status)));
       await tx.insert(withdrawals).values({ submissionId: input.id, participantId: ctx.user.id, reason: input.reason || null });
+      const activeRuns = await tx.select({ id: automatedAssessmentRuns.id, status: automatedAssessmentRuns.status, sourceSha: automatedAssessmentRuns.sourceSha })
+        .from(automatedAssessmentRuns)
+        .where(and(
+          eq(automatedAssessmentRuns.submissionId, input.id),
+          or(
+            eq(automatedAssessmentRuns.status, "queued"),
+            eq(automatedAssessmentRuns.status, "dispatched"),
+            eq(automatedAssessmentRuns.status, "running"),
+          ),
+        )).for("update");
+      for (const run of activeRuns) {
+        await tx.update(automatedAssessmentRuns).set({
+          status: "cancelled", errorCode: OPERATOR_CANCELLED_ERROR_CODE, finishedAt: now, updatedAt: now,
+        }).where(and(eq(automatedAssessmentRuns.id, run.id), eq(automatedAssessmentRuns.status, run.status)));
+        await appendAuditEvent(tx, auditValues({
+          submissionId: input.id, actorId: ctx.user.id, actorRole: "participant",
+          eventType: "automated_assessment_cancelled",
+          details: { assessmentRunId: run.id, sourceSha: run.sourceSha, previousStatus: run.status, reason: "participant_withdrawal" },
+        }));
+      }
       await appendAuditEvent(tx, auditValues({
         submissionId: input.id, actorId: ctx.user.id, actorRole: "participant", eventType: "participant_withdrawal",
         fromStatus: record.status, toStatus: "withdrawn", details: { reasonProvided: Boolean(input.reason) },
@@ -478,7 +530,11 @@ export const portalRouter = router({
       if (input.q) {
         const escaped = input.q.replace(/[\\%_]/g, "\\$&");
         const term = `%${escaped}%`;
-        filters.push(or(like(submissions.projectName, term), like(submissions.participantName, term), like(submissions.participantEmail, term))!);
+        filters.push(or(
+          sql`${submissions.projectName} LIKE ${term} ESCAPE '\\'`,
+          sql`${submissions.participantName} LIKE ${term} ESCAPE '\\'`,
+          sql`${submissions.participantEmail} LIKE ${term} ESCAPE '\\'`,
+        )!);
       }
       const whereClause = filters.length ? and(...filters) : undefined;
       const [total] = await db.select({ value: count() }).from(submissions).where(whereClause);
@@ -551,6 +607,14 @@ export const portalRouter = router({
         });
       }
 
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+      const recentRequests = await db.select({ id: automatedAssessmentRuns.id }).from(automatedAssessmentRuns)
+        .where(and(eq(automatedAssessmentRuns.requestedBy, ctx.user.id), gte(automatedAssessmentRuns.createdAt, oneHourAgo)))
+        .limit(5);
+      if (recentRequests.length >= 5) {
+        throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "The assessment limit is five requests per staff account per hour. Retry after older requests leave the rolling window." });
+      }
+
       const [activeRun] = await db.select().from(automatedAssessmentRuns)
         .where(and(
           eq(automatedAssessmentRuns.submissionId, input.id),
@@ -568,14 +632,6 @@ export const portalRouter = router({
         };
       }
 
-      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-      const recentRequests = await db.select({ id: automatedAssessmentRuns.id }).from(automatedAssessmentRuns)
-        .where(and(eq(automatedAssessmentRuns.requestedBy, ctx.user.id), gte(automatedAssessmentRuns.createdAt, oneHourAgo)))
-        .limit(5);
-      if (recentRequests.length >= 5) {
-        throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "The assessment limit is five requests per staff account per hour. Retry after older requests leave the rolling window." });
-      }
-
       let revision: { branch: string; sha: string };
       try {
         revision = await resolvePublicGitHubRevision(repository.fullName);
@@ -588,6 +644,7 @@ export const portalRouter = router({
 
       const runId = randomUUID();
       const created = await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         // Serialize per-staff dispatches so concurrent requests cannot trivially bypass the hourly quota.
         const [requester] = await tx.select({ id: users.id }).from(users)
           .where(eq(users.id, ctx.user.id)).limit(1).for("update");
@@ -682,6 +739,7 @@ export const portalRouter = router({
           repository: repository.fullName, sha: revision.sha, branch: revision.branch,
         });
         await db.transaction(async tx => {
+          await lockAuditChainState(tx);
           const [current] = await tx.select().from(automatedAssessmentRuns)
             .where(eq(automatedAssessmentRuns.id, created.id)).limit(1).for("update");
           // A fast worker callback may arrive before the dispatch response is processed.
@@ -706,6 +764,7 @@ export const portalRouter = router({
         // (or stale recovery can clean it up later) rather than risking duplicates.
         if (safeCode === "github_network_error") {
           await db.transaction(async tx => {
+            await lockAuditChainState(tx);
             await appendAuditEvent(tx, auditValues({
               submissionId: input.id, actorId: ctx.user.id, actorRole: ctx.portalRole,
               eventType: "automated_assessment_dispatch_unconfirmed",
@@ -718,6 +777,7 @@ export const portalRouter = router({
           });
         }
         const dispatchStillFailed = await db.transaction(async tx => {
+          await lockAuditChainState(tx);
           const [current] = await tx.select().from(automatedAssessmentRuns)
             .where(eq(automatedAssessmentRuns.id, created.id)).limit(1).for("update");
           if (!current || !["queued", "dispatched"].includes(current.status)) return false;
@@ -747,6 +807,7 @@ export const portalRouter = router({
       const db = await requireDatabase();
       const now = new Date();
       const recovered = await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [submission] = await tx.select({ id: submissions.id }).from(submissions)
           .where(and(eq(submissions.id, input.id), ne(submissions.status, "draft")))
           .limit(1).for("update");
@@ -785,6 +846,7 @@ export const portalRouter = router({
     })).mutation(async ({ ctx, input }) => {
       const db = await requireDatabase();
       return db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [run] = await tx.select().from(automatedAssessmentRuns)
           .where(and(eq(automatedAssessmentRuns.id, input.runId), eq(automatedAssessmentRuns.submissionId, input.id)))
           .limit(1).for("update");
@@ -823,6 +885,7 @@ export const portalRouter = router({
     })).mutation(async ({ ctx, input }) => {
       const db = await requireDatabase();
       const result = await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [record] = await tx.select().from(submissions)
           .where(eq(submissions.id, input.id)).limit(1).for("update");
         if (!record) throw new TRPCError({ code: "NOT_FOUND", message: "Submission not found." });
@@ -847,6 +910,7 @@ export const portalRouter = router({
     })).mutation(async ({ ctx, input }) => {
       const db = await requireDatabase();
       await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [record] = await tx.select().from(submissions).where(eq(submissions.id, input.id)).limit(1).for("update");
         if (!record) throw new TRPCError({ code: "NOT_FOUND", message: "Submission not found." });
         if (!canTransition(record.status as SubmissionStatus, input.to)) {
@@ -874,7 +938,7 @@ export const portalRouter = router({
         }
         await appendAuditEvent(tx, auditValues({
           submissionId: input.id, actorId: ctx.user.id, actorRole: ctx.portalRole, eventType: input.to === "archived" ? "submission_archived" : "status_changed",
-          fromStatus: record.status, toStatus: input.to, details: input.note ? { note: input.note } : null,
+          fromStatus: record.status, toStatus: input.to, details: input.note ? { noteProvided: true } : null,
         }));
       });
       return { status: input.to };
@@ -894,6 +958,7 @@ export const portalRouter = router({
     })).mutation(async ({ ctx, input }) => {
       const db = await requireDatabase();
       const result = await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [record] = await tx.select().from(submissions)
           .where(eq(submissions.id, input.id)).limit(1).for("update");
         if (!record) throw new TRPCError({ code: "NOT_FOUND", message: "Submission not found." });
@@ -946,6 +1011,7 @@ export const portalRouter = router({
       if (existing) throw new TRPCError({ code: "CONFLICT", message: "That terms version already exists. Create a new version identifier." });
       try {
         await db.transaction(async tx => {
+          await lockAuditChainState(tx);
           await tx.insert(termsVersions).values({
             version: input.version, title: input.title, content: input.content,
             declarations: REQUIRED_DECLARATIONS.map(declaration => declaration.label), createdBy: ctx.user.id,
@@ -965,6 +1031,7 @@ export const portalRouter = router({
     })).mutation(async ({ ctx, input }) => {
       const db = await requireDatabase();
       await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [draft] = await tx.select().from(termsVersions).where(eq(termsVersions.version, input.version)).limit(1).for("update");
         if (!draft || draft.status !== "draft") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Published or retired terms versions are immutable. Create a new draft." });
         await tx.update(termsVersions).set({ title: input.title, content: input.content, updatedAt: new Date() })
@@ -979,9 +1046,7 @@ export const portalRouter = router({
       await db.transaction(async tx => {
         // Serialize publish operations using the singleton audit chain lock
         // before mutating status rows so only one terms version stays published.
-        const [chainLock] = await tx.select({ id: portalAuditChainState.id })
-          .from(portalAuditChainState).where(eq(portalAuditChainState.id, 1)).limit(1).for("update");
-        if (!chainLock) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Audit chain state row is missing." });
+        await lockAuditChainState(tx);
         const [draft] = await tx.select().from(termsVersions).where(eq(termsVersions.version, input.version)).limit(1).for("update");
         if (!draft || draft.status !== "draft") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Only a draft terms version can be published." });
         if (draft.content.includes("CONFIGURABLE PROGRAM TERMS — PLACEHOLDER")) {
@@ -1006,6 +1071,7 @@ export const portalRouter = router({
       if (existing) throw new TRPCError({ code: "CONFLICT", message: "That rubric version already exists." });
       try {
         await db.transaction(async tx => {
+          await lockAuditChainState(tx);
           await tx.insert(rubricVersions).values({ version: input.version, criteria: input.criteria, createdBy: ctx.user.id });
           await appendAuditEvent(tx, auditValues({ actorId: ctx.user.id, actorRole: ctx.portalRole, eventType: "rubric_draft_created", details: { version: input.version } }));
         });
@@ -1018,6 +1084,7 @@ export const portalRouter = router({
     updateRubricDraft: ownerProcedure.input(z.object({ version: versionSchema, criteria: criteriaSchema })).mutation(async ({ ctx, input }) => {
       const db = await requireDatabase();
       await db.transaction(async tx => {
+        await lockAuditChainState(tx);
         const [draft] = await tx.select().from(rubricVersions).where(eq(rubricVersions.version, input.version)).limit(1).for("update");
         if (!draft || draft.status !== "draft") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Published or retired rubrics are immutable. Create a new draft." });
         await tx.update(rubricVersions).set({ criteria: input.criteria, updatedAt: new Date() })
@@ -1032,9 +1099,7 @@ export const portalRouter = router({
       await db.transaction(async tx => {
         // Serialize publish operations using the singleton audit chain lock
         // before mutating status rows so only one rubric version stays published.
-        const [chainLock] = await tx.select({ id: portalAuditChainState.id })
-          .from(portalAuditChainState).where(eq(portalAuditChainState.id, 1)).limit(1).for("update");
-        if (!chainLock) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Audit chain state row is missing." });
+        await lockAuditChainState(tx);
         const [draft] = await tx.select().from(rubricVersions).where(eq(rubricVersions.version, input.version)).limit(1).for("update");
         if (!draft || draft.status !== "draft") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Only a draft rubric version can be published." });
         await tx.update(rubricVersions).set({ status: "retired", updatedAt: new Date() }).where(eq(rubricVersions.status, "published"));

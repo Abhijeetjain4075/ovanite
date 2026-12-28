@@ -35,13 +35,15 @@ const GENESIS = "genesis";
 const CURRENT_HASH_VERSION = 2;
 
 function canonicalValue(value: unknown): unknown {
+  if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map(canonicalValue);
   if (value && typeof value === "object") {
     const source = value as Record<string, unknown>;
-    return Object.keys(source).sort().reduce<Record<string, unknown>>((acc, key) => {
-      acc[key] = canonicalValue(source[key]);
-      return acc;
-    }, {});
+    const target = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(source).sort()) {
+      target[key] = canonicalValue(source[key]);
+    }
+    return target;
   }
   return value;
 }
@@ -106,14 +108,10 @@ function normalize(values: AuditEventValues) {
 }
 
 /**
- * Appends one event. The caller must pass its existing DB transaction so the
- * state change and audit row commit atomically. New V2 hashes include createdAt;
- * old V1 events remain verifiable during the migration.
+ * Acquire the singleton audit chain lock before mutating domain tables so all
+ * transactions follow one global lock order and avoid AB-BA InnoDB deadlocks.
  */
-export async function appendAuditEvent(
-  executor: AuditExecutor,
-  values: AuditEventValues,
-): Promise<string> {
+export async function lockAuditChainState(executor: AuditExecutor): Promise<string | null> {
   const [state] = await executor
     .select({ tipHash: portalAuditChainState.tipHash })
     .from(portalAuditChainState)
@@ -124,8 +122,19 @@ export async function appendAuditEvent(
   if (!state) {
     throw new Error("Audit chain state row is missing; apply the portal audit-chain migration.");
   }
+  return state.tipHash ?? null;
+}
 
-  const prevHash = state.tipHash ?? null;
+/**
+ * Appends one event. The caller must pass its existing DB transaction so the
+ * state change and audit row commit atomically. New V2 hashes include createdAt;
+ * old V1 events remain verifiable during the migration.
+ */
+export async function appendAuditEvent(
+  executor: AuditExecutor,
+  values: AuditEventValues,
+): Promise<string> {
+  const prevHash = await lockAuditChainState(executor);
   const createdAt = new Date();
   createdAt.setMilliseconds(0);
   const hash = computeAuditHash(prevHash, values, CURRENT_HASH_VERSION, createdAt);

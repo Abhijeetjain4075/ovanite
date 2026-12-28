@@ -11,6 +11,7 @@ const SAFE_NAMES = new Set(["Error","TypeError","RangeError","SyntaxError","Refe
 const SAFE_CODES = new Set([
   "ER_ACCESS_DENIED_ERROR","ER_ACCESS_DENIED_NO_PASSWORD_ERROR","ER_DBACCESS_DENIED_ERROR",
   "ER_DUP_ENTRY","ER_NO_REFERENCED_ROW_2","ER_ROW_IS_REFERENCED_2","ER_BAD_NULL_ERROR",
+  "ER_DATA_TOO_LONG",
   "ER_CON_COUNT_ERROR","ER_TOO_MANY_USER_CONNECTIONS","ER_LOCK_DEADLOCK","ER_LOCK_WAIT_TIMEOUT",
   "ER_NO_SUCH_TABLE","ER_BAD_FIELD_ERROR","ER_PARSE_ERROR","ETIMEDOUT","PROTOCOL_SEQUENCE_TIMEOUT",
   "ECONNREFUSED","ECONNRESET","EHOSTUNREACH","ENOTFOUND","EAI_AGAIN","PROTOCOL_CONNECTION_LOST",
@@ -28,6 +29,7 @@ const ERRNO_TO_CODE: Record<number, string> = {
   1203: "ER_TOO_MANY_USER_CONNECTIONS",
   1205: "ER_LOCK_WAIT_TIMEOUT",
   1213: "ER_LOCK_DEADLOCK",
+  1406: "ER_DATA_TOO_LONG",
   1451: "ER_ROW_IS_REFERENCED_2",
   1452: "ER_NO_REFERENCED_ROW_2",
 };
@@ -104,7 +106,7 @@ export function describeDatabaseError(error: unknown): DatabaseErrorDescription 
 
   let category: DatabaseErrorCategory = "unknown";
   if (code === "ER_ACCESS_DENIED_ERROR" || code === "ER_ACCESS_DENIED_NO_PASSWORD_ERROR" || code === "ER_DBACCESS_DENIED_ERROR") category = "authentication";
-  else if (code === "ER_DUP_ENTRY" || code === "ER_NO_REFERENCED_ROW_2" || code === "ER_ROW_IS_REFERENCED_2" || code === "ER_BAD_NULL_ERROR") category = "constraint";
+  else if (code === "ER_DUP_ENTRY" || code === "ER_NO_REFERENCED_ROW_2" || code === "ER_ROW_IS_REFERENCED_2" || code === "ER_BAD_NULL_ERROR" || code === "ER_DATA_TOO_LONG") category = "constraint";
   else if (code === "ETIMEDOUT" || code === "PROTOCOL_SEQUENCE_TIMEOUT" || code === "ER_LOCK_WAIT_TIMEOUT") category = "timeout";
   else if (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EHOSTUNREACH" || code === "PROTOCOL_CONNECTION_LOST" || code === "ENOTFOUND" || code === "EAI_AGAIN") category = "connection";
   else if (code === "ER_CON_COUNT_ERROR" || code === "ER_TOO_MANY_USER_CONNECTIONS") category = "unavailable";

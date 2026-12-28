@@ -34,7 +34,8 @@ export const startLogin = () => {
 
   const redirectUri = `${window.location.origin}/api/oauth/callback`;
   const nonce = crypto.randomUUID();
-  const secureFlag = window.location.protocol === "https:" ? "; Secure" : "";
+  const isHostCookie = OAUTH_STATE_COOKIE.startsWith("__Host-");
+  const secureFlag = isHostCookie || window.location.protocol === "https:" ? "; Secure" : "";
   document.cookie = `${OAUTH_STATE_COOKIE}=${nonce}; Path=/; Max-Age=600; SameSite=Lax${secureFlag}`;
   const state = encodeOAuthState({ redirectUri, nonce });
 

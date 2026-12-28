@@ -173,7 +173,8 @@ export function rateLimitClass(method: string, path: string): RateLimitClass | n
       normalizedPath.startsWith("/api/oauth/") ||
       normalizedPath === "/api/auth" ||
       normalizedPath.startsWith("/api/auth/") ||
-      normalizedPath === "/api/trpc/auth.logout") {
+      normalizedPath === "/api/trpc/auth.logout" ||
+      normalizedPath === "/api/trpc/auth.logout/") {
     return "auth";
   }
 

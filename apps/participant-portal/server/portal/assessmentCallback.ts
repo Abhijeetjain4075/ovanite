@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import type { Request, Response } from "express";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -6,7 +7,7 @@ import { ENV } from "../_core/env";
 import { describeOperationalFailure } from "../_core/redact";
 import { getDb } from "../db";
 import { automatedAssessmentRuns } from "../../drizzle/schema";
-import { appendAuditEvent } from "./auditChain";
+import { appendAuditEvent, lockAuditChainState } from "./auditChain";
 import { isValidGitHubFullName } from "./validation";
 
 const MIN_CALLBACK_SECRET_BYTES = 32;
@@ -30,11 +31,18 @@ const findingSchema = z.object({
   referenceUrl: z.string().url().max(2048).refine(value => {
     try {
       const url = new URL(value);
-      return url.protocol === "https:" && !url.username && !url.password;
+      const host = url.hostname.toLowerCase();
+      const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+      return url.protocol === "https:" && !url.username && !url.password &&
+        (url.port === "" || url.port === "443") &&
+        Boolean(host) && !host.endsWith(".") &&
+        host !== "localhost" && !host.endsWith(".localhost") &&
+        !host.endsWith(".local") && !host.endsWith(".internal") &&
+        isIP(bare) === 0;
     } catch {
       return false;
     }
-  }, "References must use HTTPS without embedded credentials.").optional(),
+  }, "References must use public HTTPS URLs without embedded credentials.").optional(),
 }).strict();
 
 const reportSchema = z.object({
@@ -172,6 +180,9 @@ export const assessmentCallbackSchema = z.object({
   if (value.status === "running" && (value.finishedAt || value.errorCode || value.report)) {
     ctx.addIssue({ code: "custom", path: ["status"], message: "A running callback cannot contain terminal output." });
   }
+  if (value.status === "failed" && value.report) {
+    ctx.addIssue({ code: "custom", path: ["report"], message: "A failed callback cannot include a completed report." });
+  }
   if (value.status === "completed" && value.errorCode) {
     ctx.addIssue({ code: "custom", path: ["errorCode"], message: "A completed callback cannot contain a failure code." });
   }
@@ -234,17 +245,23 @@ function hasValidBearer(req: Request, expectedSecret: string): boolean {
   return timingSafeEqual(receivedDigest, expectedDigest);
 }
 
-export async function assessmentCallbackHandler(req: Request, res: Response): Promise<void> {
+/** Verify Bearer secret before running express.json so unauthenticated traffic cannot force body parsing. */
+export function verifyAssessmentCallbackAuth(req: Request, res: Response): boolean {
   res.setHeader("Cache-Control", "no-store");
   const configuredSecret = ENV.assessmentCallbackSecret.trim();
   if (!configuredSecret || Buffer.byteLength(configuredSecret, "utf8") < MIN_CALLBACK_SECRET_BYTES) {
     res.status(503).json({ error: "Assessment callback is not configured." });
-    return;
+    return false;
   }
   if (!hasValidBearer(req, configuredSecret)) {
     res.status(401).json({ error: "Unauthorized." });
-    return;
+    return false;
   }
+  return true;
+}
+
+export async function assessmentCallbackHandler(req: Request, res: Response): Promise<void> {
+  if (!verifyAssessmentCallbackAuth(req, res)) return;
 
   const parsed = assessmentCallbackSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -265,6 +282,7 @@ export async function assessmentCallbackHandler(req: Request, res: Response): Pr
 
   try {
     const result = await db.transaction(async tx => {
+      await lockAuditChainState(tx);
       const [run] = await tx.select().from(automatedAssessmentRuns)
         .where(eq(automatedAssessmentRuns.id, callback.assessmentRunId))
         .limit(1).for("update");
@@ -284,6 +302,10 @@ export async function assessmentCallbackHandler(req: Request, res: Response): Pr
         return transition;
       }
       if (transition !== "update") return transition;
+      if (callback.status !== "running" && callback.finishedAt && run.startedAt &&
+          Date.parse(callback.finishedAt) < run.startedAt.getTime()) {
+        return "invalid_transition" as const;
+      }
 
       const now = new Date();
       const startedAt = callback.startedAt ? new Date(callback.startedAt) : now;

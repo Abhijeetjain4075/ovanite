@@ -1,6 +1,5 @@
 import { AXIOS_TIMEOUT_MS, COOKIE_NAME, SESSION_LIFETIME_MS, decodeOAuthState } from "@shared/const";
 import { ForbiddenError } from "@shared/_core/errors";
-import axios, { type AxiosInstance } from "axios";
 import { parse as parseCookieHeader } from "cookie";
 import type { Request } from "express";
 import { SignJWT, jwtVerify } from "jose";
@@ -30,17 +29,67 @@ const EXCHANGE_TOKEN_PATH = `/webdev.v1.WebDevAuthPublicService/ExchangeToken`;
 const GET_USER_INFO_PATH = `/webdev.v1.WebDevAuthPublicService/GetUserInfo`;
 const GET_USER_INFO_WITH_JWT_PATH = `/webdev.v1.WebDevAuthPublicService/GetUserInfoWithJwt`;
 const SESSION_CLOCK_SKEW_SECONDS = 5;
+const MAX_OAUTH_JSON_BYTES = 128 * 1024;
+
+export interface OAuthHttpClient {
+  post<T>(path: string, payload: unknown, config: { baseURL: string }): Promise<{ data: T }>;
+}
+
+function resolveValidatedOAuthBaseUrl(rawBaseUrl: string): URL {
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed) {
+    throw new Error("MANUS_OAUTH_API_URL is not configured");
+  }
+  const parsed = new URL(trimmed);
+  const allowedProtocol = parsed.protocol === "https:" || (!ENV.isProduction && parsed.protocol === "http:");
+  if (!allowedProtocol || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("MANUS_OAUTH_API_URL must be a valid HTTPS origin URL without credentials");
+  }
+  return parsed;
+}
+
+async function readBoundedOAuthJson<T>(response: Response): Promise<T> {
+  const declared = response.headers.get("content-length");
+  if (declared && /^\d+$/.test(declared) && Number(declared) > MAX_OAUTH_JSON_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("OAuth response exceeded size limit");
+  }
+  if (!response.body) {
+    throw new Error("OAuth response body was empty");
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_OAUTH_JSON_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("OAuth response exceeded size limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(merged)) as T;
+}
 
 class OAuthService {
-  constructor(private client: ReturnType<typeof axios.create>) {
+  constructor(private client: OAuthHttpClient) {
     console.log("[OAuth] Provider endpoint configured:", Boolean(ENV.oAuthServerUrl));
   }
 
   private resolveRequestConfig() {
-    const baseURL = ENV.oAuthServerUrl.trim();
-    if (!baseURL) {
-      throw new Error("MANUS_OAUTH_API_URL is not configured");
-    }
+    const baseURL = resolveValidatedOAuthBaseUrl(ENV.oAuthServerUrl).toString().replace(/\/+$/, "");
     return { baseURL };
   }
 
@@ -87,16 +136,38 @@ class OAuthService {
   }
 }
 
-const createOAuthHttpClient = (): AxiosInstance =>
-  axios.create({
-    timeout: AXIOS_TIMEOUT_MS,
-  });
+const createOAuthHttpClient = (): OAuthHttpClient => ({
+  async post<T>(path: string, payload: unknown, config: { baseURL: string }): Promise<{ data: T }> {
+    const base = resolveValidatedOAuthBaseUrl(config.baseURL);
+    const target = new URL(path.replace(/^\/+/, ""), base.toString().replace(/\/+$/, "") + "/");
+    if (target.origin !== base.origin) {
+      throw new Error("OAuth request path escaped configured origin");
+    }
+    const response = await fetch(target, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(AXIOS_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`OAuth upstream request failed (${response.status})`);
+    }
+    const data = await readBoundedOAuthJson<T>(response);
+    return { data };
+  },
+});
 
 class SDKServer {
-  private readonly client: AxiosInstance;
+  private readonly client: OAuthHttpClient;
   private readonly oauthService: OAuthService;
 
-  constructor(client: AxiosInstance = createOAuthHttpClient()) {
+  constructor(client: OAuthHttpClient = createOAuthHttpClient()) {
     this.client = client;
     this.oauthService = new OAuthService(this.client);
   }

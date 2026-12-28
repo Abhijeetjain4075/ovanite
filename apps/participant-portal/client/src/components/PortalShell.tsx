@@ -64,8 +64,8 @@ function SessionLoading() {
   return <div className="session-loading" role="status" aria-live="polite"><span className="loading-line" />Checking secure session…</div>;
 }
 
-function AccessDenied() {
-  return <div className="gate-page"><div className="gate-grid" aria-hidden="true" /><header className="gate-header"><Brand /><span className="mono eyebrow">OVANITE / ACCESS CONTROL</span></header><main className="gate-content"><p className="eyebrow accent-label"><span className="marker" /> PRIVATE REVIEW WORKSPACE</p><h1>This workspace is restricted.</h1><p className="gate-copy">Your account does not have an Ovanite staff review role. Your participant records remain available from your own workspace.</p><Link className="button button-primary" href="/">Return to my workspace <ArrowUpRight size={16} /></Link></main><footer className="gate-footer"><span>Software, built to matter.</span><span className="mono">ACCESS DENIED / 403</span></footer></div>;
+function AccessDenied({ onLogout }: { onLogout: () => void }) {
+  return <div className="gate-page"><div className="gate-grid" aria-hidden="true" /><header className="gate-header"><Brand /><span className="mono eyebrow">OVANITE / ACCESS CONTROL</span></header><main className="gate-content"><p className="eyebrow accent-label"><span className="marker" /> PRIVATE REVIEW WORKSPACE</p><h1>This workspace is restricted.</h1><p className="gate-copy">Your account does not have an Ovanite staff review role. Your participant records remain available from your own workspace.</p><div style={{ display: "flex", flexWrap: "wrap", gap: "12px" }}><Link className="button button-primary" href="/">Return to my workspace <ArrowUpRight size={16} /></Link><button className="button button-secondary" type="button" onClick={onLogout}><LogOut size={15} /> Sign out</button></div></main><footer className="gate-footer"><span>Software, built to matter.</span><span className="mono">ACCESS DENIED / 403</span></footer></div>;
 }
 
 export default function PortalShell({ children, staffOnly = false }: { children: React.ReactNode; staffOnly?: boolean }) {
@@ -77,9 +77,6 @@ export default function PortalShell({ children, staffOnly = false }: { children:
 
   const role = user.portalRole ?? "participant";
   const isStaff = role !== "participant";
-  if (staffOnly && !isStaff) return <AccessDenied />;
-  const initials = (user.name || user.email || "O").split(/[\s@]+/).filter(Boolean).slice(0, 2).map(part => part[0]?.toUpperCase()).join("");
-
   async function handleLogout() {
     setLogoutError("");
     try {
@@ -88,6 +85,8 @@ export default function PortalShell({ children, staffOnly = false }: { children:
       setLogoutError("Sign-out failed. Please retry.");
     }
   }
+  if (staffOnly && !isStaff) return <AccessDenied onLogout={() => void handleLogout()} />;
+  const initials = (user.name || user.email || "O").split(/[\s@]+/).filter(Boolean).slice(0, 2).map(part => part[0]?.toUpperCase()).join("");
 
   return (
     <div className="portal-layout">
@@ -96,7 +95,7 @@ export default function PortalShell({ children, staffOnly = false }: { children:
         <Brand />
         <div className="sidebar-divider" />
         <p className="mono nav-caption">WORKSPACE</p>
-        <nav className="side-nav">
+        <nav className="side-nav" aria-label="Participant workspace">
           {participantNav.map(item => {
             const Icon = item.icon;
             const active = item.href === "/" ? path === "/" : path === item.href || path.startsWith(`${item.href}/`);
@@ -106,7 +105,7 @@ export default function PortalShell({ children, staffOnly = false }: { children:
         {isStaff && <>
           <div className="sidebar-divider staff-divider" />
           <p className="mono nav-caption">OVANITE REVIEW</p>
-          <nav className="side-nav">
+          <nav className="side-nav" aria-label="Staff review workspace">
             {staffNav.map(item => {
               const Icon = item.icon;
               const active = path === item.href || path.startsWith(`${item.href}/`);

@@ -119,23 +119,30 @@ export async function resolvePublicGitHubRevision(fullName: string): Promise<{ b
       cache: "no-store",
     });
     if (repoResponse.status === 403 || repoResponse.status === 429) {
+      await repoResponse.body?.cancel().catch(() => undefined);
       throw new AssessmentDispatchError("github_rate_limited", "GitHub temporarily limited metadata requests. Retry later.");
     }
     if (repoResponse.status === 404) {
+      await repoResponse.body?.cancel().catch(() => undefined);
       throw new AssessmentDispatchError("repository_unavailable", "The repository is unavailable or is not public.");
     }
     if (!repoResponse.ok) {
+      await repoResponse.body?.cancel().catch(() => undefined);
       throw new AssessmentDispatchError("repository_unavailable", "GitHub could not verify this repository.");
     }
     const repoData = objectValue(await readBoundedJson(repoResponse, MAX_GITHUB_JSON_BYTES));
     if (!repoData || repoData.private !== false || repoData.archived === true || repoData.disabled === true) {
       throw new AssessmentDispatchError("repository_not_public", "Only active public GitHub repositories can be assessed.");
     }
+    if (typeof repoData.full_name !== "string" || repoData.full_name.toLowerCase() !== fullName.toLowerCase()) {
+      throw new AssessmentDispatchError("repository_unavailable", "Repository identifier does not match the canonical GitHub repository name.");
+    }
     const branch = repoData.default_branch;
     if (typeof branch !== "string" || !isValidWorkflowRef(branch)) {
       throw new AssessmentDispatchError("revision_unavailable", "GitHub returned an unsupported default branch name.");
     }
-    const commitUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/commits/${encodeURIComponent(branch)}`;
+    const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
+    const commitUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/commits/${encodedBranch}`;
     const commitResponse = await fetch(commitUrl, {
       headers: apiHeaders,
       redirect: "error",
@@ -143,9 +150,11 @@ export async function resolvePublicGitHubRevision(fullName: string): Promise<{ b
       cache: "no-store",
     });
     if (commitResponse.status === 403 || commitResponse.status === 429) {
+      await commitResponse.body?.cancel().catch(() => undefined);
       throw new AssessmentDispatchError("github_rate_limited", "GitHub temporarily limited revision requests. Retry later.");
     }
     if (!commitResponse.ok) {
+      await commitResponse.body?.cancel().catch(() => undefined);
       throw new AssessmentDispatchError("revision_unavailable", "Could not resolve the repository's default branch to a commit.");
     }
     const commitData = objectValue(await readBoundedJson(commitResponse, MAX_GITHUB_JSON_BYTES));
@@ -195,7 +204,11 @@ export async function dispatchStaticAssessment(input: {
       signal: AbortSignal.timeout(15000),
       cache: "no-store",
     });
-    if (response.status === 204) return;
+    if (response.status === 204) {
+      await response.body?.cancel().catch(() => undefined);
+      return;
+    }
+    await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403 || response.status === 404) {
       throw new AssessmentDispatchError("github_dispatch_rejected", "GitHub rejected the workflow dispatch. Verify token permissions and that the workflow exists on the configured ref.");
     }

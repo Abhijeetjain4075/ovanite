@@ -53,12 +53,14 @@ export function isValidGitHubFullName(fullName: string): boolean {
   return parts.length === 2 && isValidGitHubOwner(parts[0]) && isValidGitHubRepoName(parts[1]);
 }
 
-const text = (max: number) => z.string().trim().max(max);
+const UNSAFE_TEXT_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/;
+const noUnsafeChars = (value: string) => !UNSAFE_TEXT_CHARS.test(value);
+const text = (max: number) => z.string().trim().max(max).refine(noUnsafeChars, "Remove unsupported control or invisible characters.");
 const draftField = text(10000).optional().default("");
 
 export const draftDataSchema = z.object({
   participantName: text(180).optional().default(""),
-  participantEmail: z.string().trim().max(320).optional().default(""),
+  participantEmail: z.string().trim().max(320).refine(noUnsafeChars, "Remove unsupported control or invisible characters.").optional().default(""),
   country: text(120).optional().default(""),
   profileUrl: text(2048).optional().default(""),
   projectName: text(180).optional().default(""),
@@ -76,7 +78,7 @@ export const draftDataSchema = z.object({
 export type SubmissionFormData = z.infer<typeof draftDataSchema>;
 
 function safeWebUrl(required = false) {
-  const schema = z.string().trim().max(2048);
+  const schema = z.string().trim().max(2048).refine(noUnsafeChars, "Remove unsupported control or invisible characters.");
   const valueSchema = required ? schema.min(1, "Enter a URL.") : schema.optional().default("");
   return valueSchema.superRefine((value: string, ctx) => {
     if (!value) return;
@@ -136,6 +138,16 @@ export const submissionDataSchema = z.object({
 }).superRefine((data, ctx) => {
   if (!data.repositoryUrl && !data.liveUrl && !data.documentationUrl && !data.demoVideoUrl) {
     ctx.addIssue({ code: "custom", path: ["repositoryUrl"], message: "Add at least one project evidence link." });
+  }
+  if (data.repositoryUrl && data.repositoryUrl.length > 512) {
+    try {
+      const parsed = new URL(data.repositoryUrl);
+      if (`${parsed.host}${parsed.pathname}`.length > 512) {
+        ctx.addIssue({ code: "custom", path: ["repositoryUrl"], message: "Repository URL path is too long." });
+      }
+    } catch {
+      ctx.addIssue({ code: "custom", path: ["repositoryUrl"], message: "Enter a valid repository URL." });
+    }
   }
 });
 

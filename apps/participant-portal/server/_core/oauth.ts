@@ -46,10 +46,11 @@ function isAllowedRedirectUri(redirectUri: string, req: Request): boolean {
       return false;
     }
   }
+  if (ENV.isProduction) return false;
 
   const host = req.get("host");
   if (!host || parsed.host.toLowerCase() !== host.toLowerCase()) return false;
-  return parsed.protocol === "https:" || (!ENV.isProduction && parsed.protocol === "http:");
+  return parsed.protocol === "https:" || parsed.protocol === "http:";
 }
 
 export function registerOAuthRoutes(app: Express) {
@@ -77,10 +78,6 @@ export function registerOAuthRoutes(app: Express) {
       res.status(403).json({ error: "invalid oauth state" });
       return;
     }
-    if (!isAllowedRedirectUri(redirectUri, req)) {
-      res.status(400).json({ error: "invalid oauth redirect URI" });
-      return;
-    }
     const cookieOptions = getSessionCookieOptions(req);
     res.clearCookie(OAUTH_STATE_COOKIE, {
       path: "/",
@@ -88,6 +85,10 @@ export function registerOAuthRoutes(app: Express) {
       sameSite: cookieOptions.sameSite,
       httpOnly: true,
     });
+    if (!isAllowedRedirectUri(redirectUri, req)) {
+      res.status(400).json({ error: "invalid oauth redirect URI" });
+      return;
+    }
 
     try {
       const tokenResponse = await sdk.exchangeCodeForToken(code, state);
@@ -97,12 +98,31 @@ export function registerOAuthRoutes(app: Express) {
         res.status(400).json({ error: "openId missing from user info" });
         return;
       }
+      if (userInfo.openId.startsWith("cron:")) {
+        res.status(403).json({ error: "Forbidden identity" });
+        return;
+      }
+      if (typeof (userInfo as { projectId?: unknown }).projectId === "string" &&
+          (userInfo as { projectId?: string }).projectId !== ENV.appId) {
+        res.status(403).json({ error: "OAuth project mismatch" });
+        return;
+      }
+      const loginMethod = userInfo.loginMethod ?? userInfo.platform ?? null;
+      if (
+        userInfo.openId.length > 64 ||
+        (userInfo.name && userInfo.name.length > 255) ||
+        (userInfo.email && userInfo.email.length > 320) ||
+        (loginMethod && loginMethod.length > 64)
+      ) {
+        res.status(400).json({ error: "User profile field exceeds allowed length" });
+        return;
+      }
 
       await db.upsertUser({
         openId: userInfo.openId,
         name: userInfo.name || null,
         email: userInfo.email ?? null,
-        loginMethod: userInfo.loginMethod ?? userInfo.platform ?? null,
+        loginMethod,
         lastSignedIn: new Date(),
       });
 

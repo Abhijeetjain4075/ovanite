@@ -14,7 +14,7 @@ function matchesAllowedHosts(hostname: string, rawAllowlist: string): boolean {
     .split(",")
     .map(item => item.trim().toLowerCase().replace(/\.$/, ""))
     .filter(Boolean);
-  if (entries.length === 0) return true;
+  if (entries.length === 0) return !ENV.isProduction;
   return entries.some(entry =>
     entry.startsWith(".")
       ? hostname.endsWith(entry) && hostname.length > entry.length

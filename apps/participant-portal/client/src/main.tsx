@@ -12,6 +12,15 @@ const queryClient = new QueryClient();
 
 let redirectingToLogin = false;
 
+if (typeof window !== "undefined") {
+  window.addEventListener("pageshow", () => {
+    redirectingToLogin = false;
+  });
+}
+
+const safeErrorCode = (error: unknown) =>
+  error instanceof TRPCClientError ? (error.data?.code ?? "TRPC_ERROR") : "ERROR";
+
 const redirectToLoginIfUnauthorized = (error: unknown) => {
   if (!(error instanceof TRPCClientError)) return;
   if (typeof window === "undefined" || redirectingToLogin) return;
@@ -26,7 +35,7 @@ const redirectToLoginIfUnauthorized = (error: unknown) => {
     startLogin();
   } catch (loginError) {
     redirectingToLogin = false;
-    console.error("[Auth Redirect Error]", loginError);
+    if (import.meta.env.DEV) console.error("[Auth Redirect Error]", loginError);
   }
 };
 
@@ -34,7 +43,7 @@ queryClient.getQueryCache().subscribe(event => {
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.query.state.error;
     redirectToLoginIfUnauthorized(error);
-    console.error("[API Query Error]", error);
+    if (import.meta.env.DEV) console.error("[API Query Error]", safeErrorCode(error));
   }
 });
 
@@ -42,7 +51,7 @@ queryClient.getMutationCache().subscribe(event => {
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.mutation.state.error;
     redirectToLoginIfUnauthorized(error);
-    console.error("[API Mutation Error]", error);
+    if (import.meta.env.DEV) console.error("[API Mutation Error]", safeErrorCode(error));
   }
 });
 

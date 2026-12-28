@@ -28,7 +28,10 @@ export async function getDb() {
       });
       pool.on("connection", connection => {
         connection.query("SET time_zone = '+00:00'", error => {
-          if (error) console.warn(describeDatabaseOperation("set_time_zone", error));
+          if (error) {
+            console.warn(describeDatabaseOperation("set_time_zone", error));
+            connection.destroy();
+          }
         });
       });
       _pool = pool;

@@ -103,7 +103,7 @@ describe("assessment revision resolution", () => {
     const sha = "a".repeat(40);
     const mockFetch = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({
-        private: false, archived: false, disabled: false, default_branch: "main",
+        full_name: "ExampleOwner/example-repo", private: false, archived: false, disabled: false, default_branch: "main",
       }), { status: 200, headers: { "Content-Type": "application/json" } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ sha }), {
         status: 200, headers: { "Content-Type": "application/json" },

@@ -66,15 +66,35 @@ function isAllowedMutationOrigin(req: express.Request): boolean {
   const configuredBase = ENV.assessmentPortalBaseUrl.trim();
   if (configuredBase) {
     try {
-      if (origin.origin === new URL(configuredBase).origin) return true;
+      return origin.origin === new URL(configuredBase).origin;
     } catch {
       return false;
     }
   }
+  if (ENV.isProduction && origin.protocol !== "https:") return false;
 
   const host = req.get("host");
   if (!host) return false;
   return origin.host.toLowerCase() === host.toLowerCase();
+}
+
+function resolveFrameAncestors(allowIframe: boolean): string {
+  if (!allowIframe) return "'none'";
+  const raw = (process.env.OVANITE_IFRAME_ALLOWED_ORIGINS ?? "").trim();
+  if (!raw) return "'none'";
+  const origins = raw.split(",").map(s => s.trim()).filter(Boolean);
+  const valid: string[] = [];
+  for (const item of origins) {
+    try {
+      const parsed = new URL(item);
+      if (parsed.protocol === "https:" && !parsed.username && !parsed.password && parsed.pathname === "/" && !parsed.search && !parsed.hash) {
+        valid.push(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origins so CSP stays restrictive.
+    }
+  }
+  return valid.length > 0 ? valid.join(" ") : "'none'";
 }
 
 async function startServer() {
@@ -94,8 +114,9 @@ async function startServer() {
   app.use(createHttpMetricsMiddleware(metrics));
   app.use((_req, res, next) => {
     const allowIframe = ENV.allowIframeCookies;
+    const frameAncestors = resolveFrameAncestors(allowIframe);
     res.setHeader("X-Content-Type-Options", "nosniff");
-    if (!allowIframe) res.setHeader("X-Frame-Options", "DENY");
+    if (frameAncestors === "'none'") res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     const cspDirectives = [
@@ -107,7 +128,7 @@ async function startServer() {
       "connect-src 'self'",
       "base-uri 'self'",
       "form-action 'self'",
-      ...(allowIframe ? [] : ["frame-ancestors 'none'"]),
+      `frame-ancestors ${frameAncestors}`,
     ];
     res.setHeader("Content-Security-Policy", cspDirectives.join("; "));
     // Only in production: local and test traffic is plain HTTP, and HSTS there

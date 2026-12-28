@@ -18,6 +18,44 @@ const materialFields = [
   ["repositoryUrl", "Repository"], ["liveUrl", "Live demo"], ["documentationUrl", "Documentation"], ["demoVideoUrl", "Demo video"],
 ] as const;
 
+const DEFAULT_VALIDATION_CHECKS: Record<string, boolean> = Object.fromEntries(
+  validationChecks.map(item => [item.id, false]),
+);
+
+function normalizeValidationChecks(raw: Record<string, boolean> | undefined): Record<string, boolean> {
+  const next: Record<string, boolean> = { ...DEFAULT_VALIDATION_CHECKS };
+  if (raw) {
+    for (const item of validationChecks) {
+      if (typeof raw[item.id] === "boolean") next[item.id] = raw[item.id];
+    }
+  }
+  return next;
+}
+
+function isAssessableGitHubUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    const host = url.hostname.toLowerCase();
+    if (
+      url.protocol !== "https:" ||
+      (host !== "github.com" && host !== "www.github.com") ||
+      url.port || url.username || url.password || url.search
+    ) {
+      return false;
+    }
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length !== 2) return false;
+    const owner = parts[0];
+    const repo = parts[1].replace(/\.git$/i, "");
+    return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner) &&
+      /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(repo) &&
+      repo !== "." && repo !== ".." && !repo.endsWith(".");
+  } catch {
+    return false;
+  }
+}
+
 export default function AdminSubmissionPage() {
   const { id } = useParams<{ id: string }>();
   const [, navigate] = useLocation();
@@ -38,8 +76,9 @@ export default function AdminSubmissionPage() {
       refetchInterval: query => query.state.data?.some(run => ["queued", "dispatched", "running"].includes(run.status)) ? 5000 : false,
     },
   );
-  const [checks, setChecks] = useState<Record<string, boolean>>({});
+  const [checks, setChecks] = useState<Record<string, boolean>>(() => ({ ...DEFAULT_VALIDATION_CHECKS }));
   const [validationNotes, setValidationNotes] = useState("");
+  const [validationDirty, setValidationDirty] = useState(false);
   const [scores, setScores] = useState<Record<string, number>>({});
   const [criterionNotes, setCriterionNotes] = useState<Record<string, string>>({});
   const [evaluationNotes, setEvaluationNotes] = useState("");
@@ -48,10 +87,10 @@ export default function AdminSubmissionPage() {
   const [error, setError] = useState("");
   const latestValidationCandidate = query.data?.validations[0]?.result;
   useEffect(() => {
-    if (!latestValidationCandidate) return;
-    setChecks(latestValidationCandidate.checks);
+    if (!latestValidationCandidate || validationDirty) return;
+    setChecks(normalizeValidationChecks(latestValidationCandidate.checks));
     setValidationNotes(latestValidationCandidate.notes ?? "");
-  }, [latestValidationCandidate?.id]);
+  }, [latestValidationCandidate?.id, validationDirty]);
   const role = user?.portalRole ?? "participant";
   const canReview = role === "owner" || role === "editor";
   const isOwner = role === "owner";
@@ -85,7 +124,10 @@ export default function AdminSubmissionPage() {
   async function saveValidation() {
     setError(""); setMessage("");
     try {
-      const result = await validationMutation.mutateAsync({ id: id ?? "", checks, notes: validationNotes || undefined });
+      const normalized = normalizeValidationChecks(checks);
+      const result = await validationMutation.mutateAsync({ id: id ?? "", checks: normalized, notes: validationNotes || undefined });
+      setChecks(normalized);
+      setValidationDirty(false);
       setMessage(`Validation recorded: ${result.outcome}.`);
       await refresh();
     } catch (problem) { setError(problem instanceof Error ? problem.message : "Validation could not be saved."); }
@@ -134,12 +176,17 @@ export default function AdminSubmissionPage() {
 
   async function saveEvaluation() {
     setError(""); setMessage("");
+    const activeIds = new Set(publishedRubric?.criteria.map(criterion => criterion.id) ?? []);
+    const prunedNotes: Record<string, string> = {};
+    for (const [key, value] of Object.entries(criterionNotes)) {
+      if (activeIds.has(key)) prunedNotes[key] = value;
+    }
     try {
       const result = await evaluationMutation.mutateAsync({
         id: id ?? "",
         rubricVersion: publishedRubric?.version,
         scores,
-        criterionNotes,
+        criterionNotes: prunedNotes,
         notes: evaluationNotes || undefined,
       });
       setMessage(`Evaluation saved · weighted score ${result.overallScore}/5 using rubric ${result.rubricVersion}.`);
@@ -162,8 +209,7 @@ export default function AdminSubmissionPage() {
   const participantEmail = query.data.userEmail || submission.participantEmail;
   const mailtoHref = safeMailto(participantEmail);
   const safeProfileUrl = safeHttpUrl(submission.profileUrl);
-  const hasAssessableRepo = /^https:\/\/(?:www\.)?github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}(?:\.git)?\/?$/.test(submission.repositoryUrl || "")
-    && !/(?:\/\.|\/\.\.|\/\.\.\/|\.)\/?$/.test((submission.repositoryUrl || "").replace(/\.git\/?$/i, ""));
+  const hasAssessableRepo = isAssessableGitHubUrl(submission.repositoryUrl);
 
   return (
     <div className="page-wrap">
@@ -176,7 +222,7 @@ export default function AdminSubmissionPage() {
 
           <section className="detail-panel"><div className="panel-heading"><div><p className="eyebrow mono">PARTICIPANT DECLARATIONS</p><h2>Acceptance record</h2></div><LockKeyhole size={16} /></div><div className="review-meta-grid"><div><span>Terms version</span><strong className="mono">{submission.termsVersion || "—"}</strong></div><div><span>Accepted at</span><strong>{dateLabel(submission.termsAcceptedAt)}</strong></div><div><span>Submission received</span><strong>{dateLabel(submission.submittedAt)}</strong></div><div><span>Authenticated participant</span><strong>{query.data.userName || submission.participantName || "—"}</strong></div></div><div className="staff-declarations">{Object.entries(submission.declarations ?? {}).map(([key, accepted]) => <div key={key}><span className={accepted ? "check-dot checked" : "check-dot"}>{accepted ? <Check size={11} /> : <Circle size={11} />}</span><span>{key.replaceAll(/([A-Z])/g, " $1").replace(/^./, letter => letter.toUpperCase())}</span><strong>{accepted ? "Accepted" : "Not accepted"}</strong></div>)}</div>{acceptedTerms && <details className="accepted-terms"><summary><FileText size={14} /> View immutable accepted terms · {acceptedTerms.version}</summary><div><h3>{acceptedTerms.title}</h3><pre>{acceptedTerms.content}</pre></div></details>}</section>
 
-          {submission.status === "validation" && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">01 / VALIDATION</p><h2>Record validation checks</h2></div><span className="status-pill status-validation">Manual review</span></div><p className="section-copy">These checks are recorded by a reviewer. The portal does not fetch participant URLs or execute submitted code.</p><div className="validation-checks">{validationChecks.map(item => <label key={item.id} className="check-row"><input type="checkbox" checked={Boolean(checks[item.id])} onChange={event => setChecks(current => ({ ...current, [item.id]: event.target.checked }))} disabled={!canReview} /><span>{item.label}</span></label>)}</div><label className="field-label" htmlFor="validation-notes">Validation notes</label><textarea id="validation-notes" value={validationNotes} onChange={event => setValidationNotes(event.target.value)} rows={3} maxLength={5000} placeholder="Document the outcome or follow-up needed" disabled={!canReview} /><div className="wizard-actions"><span>{latestValidation && `Latest result: ${latestValidation.outcome} · ${dateLabel(latestValidation.createdAt)}`}</span><button className="button button-primary" type="button" onClick={() => void saveValidation()} disabled={!canReview || validationMutation.isPending}>{validationMutation.isPending ? "Saving…" : "Record validation"}<Save size={14} /></button></div>{latestValidation && <div className={`validation-result ${latestValidation.outcome}`}><strong>Latest validation: {latestValidation.outcome}</strong><span>To move forward, the most recent validation must pass.</span></div>}</section>}
+          {submission.status === "validation" && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">01 / VALIDATION</p><h2>Record validation checks</h2></div><span className="status-pill status-validation">Manual review</span></div><p className="section-copy">These checks are recorded by a reviewer. The portal does not fetch participant URLs or execute submitted code.</p><div className="validation-checks">{validationChecks.map(item => <label key={item.id} className="check-row"><input type="checkbox" checked={Boolean(checks[item.id])} onChange={event => { setValidationDirty(true); setChecks(current => ({ ...current, [item.id]: event.target.checked })); }} disabled={!canReview} /><span>{item.label}</span></label>)}</div><label className="field-label" htmlFor="validation-notes">Validation notes</label><textarea id="validation-notes" value={validationNotes} onChange={event => { setValidationDirty(true); setValidationNotes(event.target.value); }} rows={3} maxLength={5000} placeholder="Document the outcome or follow-up needed" disabled={!canReview} /><div className="wizard-actions"><span>{latestValidation && `Latest result: ${latestValidation.outcome} · ${dateLabel(latestValidation.createdAt)}`}</span><button className="button button-primary" type="button" onClick={() => void saveValidation()} disabled={!canReview || validationMutation.isPending}>{validationMutation.isPending ? "Saving…" : "Record validation"}<Save size={14} /></button></div>{latestValidation && <div className={`validation-result ${latestValidation.outcome}`}><strong>Latest validation: {latestValidation.outcome}</strong><span>To move forward, the most recent validation must pass.</span></div>}</section>}
 
           {isEvaluating && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">02 / STRUCTURED EVALUATION</p><h2>Evaluate against the rubric</h2></div><span className="status-pill status-evaluation">In evaluation</span></div>{publishedRubric ? <><p className="section-copy">Use the published rubric version <span className="mono">{publishedRubric.version}</span>. Score each dimension from 0–5 and note evidence where useful.</p><div className="rubric-score-list">{publishedRubric.criteria.map(criterion => <div className="rubric-score-row" key={criterion.id}><div className="rubric-criterion-copy"><span className="mono weight-label">{criterion.weight}%</span><strong>{criterion.label}</strong><p>{criterion.description}</p></div><label className="score-select-label"><span>Score</span><select aria-label={`${criterion.label} score`} value={scores[criterion.id] ?? ""} onChange={event => {
             const raw = event.target.value;

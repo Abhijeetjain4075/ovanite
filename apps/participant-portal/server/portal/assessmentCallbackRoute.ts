@@ -1,5 +1,5 @@
 import express, { type ErrorRequestHandler, type Express } from "express";
-import { assessmentCallbackHandler } from "./assessmentCallback";
+import { assessmentCallbackHandler, verifyAssessmentCallbackAuth } from "./assessmentCallback";
 
 /**
  * Register the callback with its own bounded JSON parser. The production server
@@ -8,6 +8,10 @@ import { assessmentCallbackHandler } from "./assessmentCallback";
 export function registerAssessmentCallbackRoute(app: Express): void {
   app.post(
     "/api/assessment/callback",
+    (req, res, next) => {
+      if (!verifyAssessmentCallbackAuth(req, res)) return;
+      next();
+    },
     express.json({ limit: "1mb", strict: true }),
     (req, res, next) => {
       void assessmentCallbackHandler(req, res).catch(next);

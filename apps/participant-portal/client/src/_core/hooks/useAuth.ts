@@ -11,7 +11,16 @@ type UseAuthOptions = {
 
 function safeRelativePath(path: string | undefined): string | null {
   if (!path) return null;
+  if (/[\x00-\x1f\x7f\s]/.test(path)) return null;
   if (!/^\/(?!\/|\\)/.test(path)) return null;
+  if (typeof window !== "undefined") {
+    try {
+      const parsed = new URL(path, window.location.origin);
+      if (parsed.origin !== window.location.origin) return null;
+    } catch {
+      return null;
+    }
+  }
   return path;
 }
 
@@ -48,6 +57,7 @@ export function useAuth(options?: UseAuthOptions) {
       }
     }
     if (shouldClear) {
+      logoutMutation.reset();
       try {
         sessionStorage.removeItem("manus-cookie");
       } catch {}

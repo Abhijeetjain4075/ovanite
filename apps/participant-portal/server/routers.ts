@@ -9,7 +9,18 @@ export const appRouter = router({
     // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
   system: systemRouter,
   auth: router({
-    me: publicProcedure.query(({ ctx }) => ctx.user ? { ...ctx.user, portalRole: resolvePortalRole(ctx.user) } : null),
+    me: publicProcedure.query(({ ctx }) => ctx.user ? {
+      id: ctx.user.id,
+      openId: ctx.user.openId,
+      name: ctx.user.name,
+      email: ctx.user.email,
+      loginMethod: ctx.user.loginMethod,
+      role: ctx.user.role,
+      portalRole: resolvePortalRole(ctx.user),
+      createdAt: ctx.user.createdAt,
+      updatedAt: ctx.user.updatedAt,
+      lastSignedIn: ctx.user.lastSignedIn,
+    } : null),
     logout: publicProcedure.mutation(({ ctx }) => {
       const cookieOptions = getSessionCookieOptions(ctx.req);
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });

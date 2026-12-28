@@ -49,7 +49,11 @@ export default function SubmitPage() {
   const [requestError, setRequestError] = useState("");
   const [success, setSuccess] = useState(false);
   const [hydrated, setHydrated] = useState(false);
+  const saveDraftMutateAsync = saveDraft.mutateAsync;
   const dataRef = useRef(data);
+  const lastFailedSnapshotRef = useRef<SubmissionFormData | null>(null);
+  const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const successHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const autosaveTimerRef = useRef<number | undefined>(undefined);
   const redirectTimerRef = useRef<number | undefined>(undefined);
   const submittingRef = useRef(false);
@@ -64,7 +68,7 @@ export default function SubmitPage() {
 
   useEffect(() => {
     if (!draftQuery.isSuccess || hydrated) return;
-    if (draftQuery.data) {
+    if (!dirty && draftQuery.data) {
       setDraftId(draftQuery.data.id);
       const raw = draftQuery.data.data;
       setData(current => ({
@@ -77,22 +81,26 @@ export default function SubmitPage() {
       }));
     }
     setHydrated(true);
-  }, [draftQuery.data, draftQuery.isSuccess, hydrated, user?.email, user?.name]);
+  }, [dirty, draftQuery.data, draftQuery.isSuccess, hydrated, user?.email, user?.name]);
 
   useEffect(() => {
     if (!hydrated || !dirty || saveDraft.isPending || submittingRef.current || success) return;
+    if (lastFailedSnapshotRef.current === data) return;
     const snapshot = data;
     autosaveTimerRef.current = window.setTimeout(async () => {
       if (submittingRef.current) return;
       try {
-        const saved = await saveDraft.mutateAsync({ id: draftId, data: snapshot });
+        const saved = await saveDraftMutateAsync({ id: draftId, data: snapshot });
         setDraftId(saved.id);
+        lastFailedSnapshotRef.current = null;
         if (dataRef.current === snapshot) {
           setDirty(false);
           setSavedLabel(`Saved at ${new Intl.DateTimeFormat("en", { hour: "numeric", minute: "2-digit" }).format(new Date())}`);
         }
-      } catch {
-        setSavedLabel("Draft save failed — your current page still has your changes");
+      } catch (saveError) {
+        lastFailedSnapshotRef.current = snapshot;
+        const reason = saveError instanceof Error && saveError.message ? ` (${saveError.message.slice(0, 120)})` : "";
+        setSavedLabel(`Draft save failed — your current page still has your changes${reason}`);
       }
     }, 800);
     return () => {
@@ -101,7 +109,13 @@ export default function SubmitPage() {
         autosaveTimerRef.current = undefined;
       }
     };
-  }, [data, dirty, draftId, hydrated, saveDraft, success]);
+  }, [data, dirty, draftId, hydrated, saveDraft.isPending, saveDraftMutateAsync, success]);
+
+  useEffect(() => {
+    if (success) {
+      successHeadingRef.current?.focus();
+    }
+  }, [success]);
 
   useEffect(() => {
     if (!dirty && !saveDraft.isPending) return;
@@ -114,6 +128,7 @@ export default function SubmitPage() {
   }, [dirty, saveDraft.isPending]);
 
   const setField = (key: keyof SubmissionFormData, value: string) => {
+    lastFailedSnapshotRef.current = null;
     setData(current => ({ ...current, [key]: value }));
     setDirty(true);
     setSavedLabel("Saving draft…");
@@ -124,7 +139,7 @@ export default function SubmitPage() {
     const next: FieldErrors = {};
     if (!data.participantName.trim()) next.participantName = "Enter your name.";
     if (!data.participantEmail.trim()) next.participantEmail = "Enter your email address.";
-    else if (!/^\S+@\S+\.\S+$/.test(data.participantEmail)) next.participantEmail = "Enter a valid email address.";
+    else if (data.participantEmail.trim().length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(data.participantEmail.trim())) next.participantEmail = "Enter a valid email address.";
     if (!data.country.trim()) next.country = "Enter your country or region.";
     if (data.profileUrl && !safeLink(data.profileUrl)) next.profileUrl = "Use a complete http or https URL.";
     return next;
@@ -151,7 +166,10 @@ export default function SubmitPage() {
     setErrors(next);
     if (Object.keys(next).length) { focusFirstError(next); return; }
     setStep(current => Math.min(current + 1, steps.length - 1));
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    requestAnimationFrame(() => {
+      stepHeadingRef.current?.focus();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
   }
 
   async function submitProject() {
@@ -203,7 +221,7 @@ export default function SubmitPage() {
     }
   }
 
-  if (success) return <div className="page-wrap"><div className="success-panel" role="status"><span className="success-icon"><CheckCircle2 size={24} /></span><p className="eyebrow mono">SUBMISSION RECEIVED</p><h1>Your work is in the queue.</h1><p>We’ve recorded the current terms version and your acceptance. You’ll find the complete status history in your submission record.</p><span className="mono success-meta">REDIRECTING TO YOUR RECORD…</span></div></div>;
+  if (success) return <div className="page-wrap"><div className="success-panel" role="status"><span className="success-icon"><CheckCircle2 size={24} /></span><p className="eyebrow mono">SUBMISSION RECEIVED</p><h1 ref={successHeadingRef} tabIndex={-1}>Your work is in the queue.</h1><p>We’ve recorded the current terms version and your acceptance. You’ll find the complete status history in your submission record.</p><span className="mono success-meta">REDIRECTING TO YOUR RECORD…</span></div></div>;
 
   return (
     <div className="page-wrap submit-wrap">
@@ -218,9 +236,10 @@ export default function SubmitPage() {
 
       <div className="submit-layout">
         <div className="form-main">
+          {draftQuery.isError && <div className="inline-error request-error" role="alert"><AlertCircle size={16} /><span>We could not load your saved draft. Editing now will start a new draft unless you retry first.</span><button className="button button-secondary button-small" type="button" onClick={() => void draftQuery.refetch()}>Retry</button></div>}
           {requestError && <div className="inline-error request-error" role="alert"><AlertCircle size={16} />{requestError}</div>}
           {step === 0 && <section className="form-section" aria-labelledby="participant-title">
-            <p className="eyebrow mono">01 / PARTICIPANT</p><h2 id="participant-title">Who is submitting?</h2><p className="section-copy">We use this information to associate the record with your account and contact you about the review.</p>
+            <p className="eyebrow mono">01 / PARTICIPANT</p><h2 id="participant-title" ref={stepHeadingRef} tabIndex={-1}>Who is submitting?</h2><p className="section-copy">We use this information to associate the record with your account and contact you about the review.</p>
             <div className="form-grid two-col">
               <TextField id="participantName" label="Full name" value={data.participantName} onChange={value => setField("participantName", value)} required error={errors.participantName} autoComplete="name" maxLength={160} />
               <TextField id="participantEmail" label="Email address" type="email" value={data.participantEmail} onChange={value => setField("participantEmail", value)} required error={errors.participantEmail} autoComplete="email" maxLength={254} />
@@ -231,7 +250,7 @@ export default function SubmitPage() {
           </section>}
 
           {step === 1 && <section className="form-section" aria-labelledby="project-title">
-            <p className="eyebrow mono">02 / PROJECT</p><h2 id="project-title">The work, in context.</h2><p className="section-copy">Link to the software and supporting evidence. Source-code uploads are not required.</p>
+            <p className="eyebrow mono">02 / PROJECT</p><h2 id="project-title" ref={stepHeadingRef} tabIndex={-1}>The work, in context.</h2><p className="section-copy">Link to the software and supporting evidence. Source-code uploads are not required.</p>
             <div className="form-grid two-col">
               <TextField id="projectName" label="Project name" value={data.projectName} onChange={value => setField("projectName", value)} required error={errors.projectName} maxLength={180} />
               <SelectField id="category" label="Category" value={data.category} onChange={value => setField("category", value)} required options={submissionCategories} placeholder="Choose a category" error={errors.category} />
@@ -247,16 +266,17 @@ export default function SubmitPage() {
           </section>}
 
           {step === 2 && <section className="form-section" aria-labelledby="terms-title">
-            <p className="eyebrow mono">03 / TERMS & REVIEW</p><h2 id="terms-title">Read before you submit.</h2><p className="section-copy">Review the currently published program terms and each declaration. Your exact accepted version and timestamp will be retained with this record.</p>
+            <p className="eyebrow mono">03 / TERMS & REVIEW</p><h2 id="terms-title" ref={stepHeadingRef} tabIndex={-1}>Read before you submit.</h2><p className="section-copy">Review the currently published program terms and each declaration. Your exact accepted version and timestamp will be retained with this record.</p>
             {termsQuery.isLoading ? <div className="loading-panel" role="status"><span className="loading-line" />Loading the current terms…</div> : termsQuery.error ? <div className="state-panel state-error" role="alert"><strong>Current program terms are unavailable.</strong><p>Try again. No acceptance has been recorded.</p><button className="button button-secondary" type="button" onClick={() => void termsQuery.refetch()}>Retry</button></div> : !termsQuery.data ? <div className="terms-unavailable"><CircleHelp size={18} /><div><strong>Submissions are not open yet.</strong><p>Ovanite has not published a current program-terms version. You can save this project as a draft and return when terms are available.</p></div></div> : <>
-              <div className="terms-document"><div className="terms-document-head"><span className="mono">CURRENT VERSION / {termsQuery.data.version}</span><span className="terms-configurable">Published program text</span></div><h3>{termsQuery.data.title}</h3><div className="terms-content">{termsQuery.data.content}</div><div className="terms-declarations"><p className="eyebrow mono">DECLARATIONS RECORDED WITH ACCEPTANCE</p>{declarations.map(item => <p key={item.id}>{item.label}</p>)}</div></div>
-              <div className="declarations-list" aria-describedby={acceptanceError ? "declaration-error" : undefined}>
+              <div className="terms-document"><div className="terms-document-head"><span className="mono">CURRENT VERSION / {termsQuery.data.version}</span><span className="terms-configurable">Published program text</span></div><h3>{termsQuery.data.title}</h3><div className="terms-content" tabIndex={0}>{termsQuery.data.content}</div><div className="terms-declarations"><p className="eyebrow mono">DECLARATIONS RECORDED WITH ACCEPTANCE</p>{declarations.map(item => <p key={item.id}>{item.label}</p>)}</div></div>
+              <fieldset className="declarations-list" style={{ border: 0, padding: 0, margin: "14px 0 0" }} aria-describedby={acceptanceError ? "declaration-error" : undefined}>
+                <legend className="sr-only">Required participant declarations</legend>
                 {declarations.map((item, index) => <label className="declaration-row" key={item.id} htmlFor={`declaration-${item.id}`}>
                   <input id={`declaration-${item.id}`} type="checkbox" checked={acceptance[item.id]} onChange={event => { setAcceptance(current => ({ ...current, [item.id]: event.target.checked })); setAcceptanceError(false); }} />
                   <span className="declaration-copy"><span className="mono declaration-index">0{index + 1}</span>{item.label}</span>
                 </label>)}
                 {acceptanceError && <p className="field-error" id="declaration-error" role="alert">Confirm each declaration before submitting.</p>}
-              </div>
+              </fieldset>
             </>}
             <div className="review-summary"><p className="eyebrow mono">FINAL REVIEW</p><div><span>Project</span><strong>{data.projectName || "Not entered"}</strong></div><div><span>Evidence links</span><strong>{[data.repositoryUrl, data.liveUrl, data.documentationUrl, data.demoVideoUrl].filter(Boolean).length} provided</strong></div><div><span>Participant</span><strong>{data.participantName || "Not entered"}</strong></div>{termsQuery.data && <div><span>Terms version</span><strong className="mono">{termsQuery.data.version}</strong></div>}</div>
             <div className="outcome-note"><ShieldCheck size={16} /><span>Submitting does not guarantee selection, funding, employment, partnership, publication, or any other outcome. The review process and any decision are recorded separately.</span></div>
