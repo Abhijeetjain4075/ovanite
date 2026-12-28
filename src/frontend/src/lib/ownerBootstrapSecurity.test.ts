@@ -15,7 +15,7 @@ describe("owner bootstrap security invariant", () => {
       "public let ownerPrincipalText : ?Text = null;",
     );
     expect(adminApi).toContain(
-      "not AdminLib.isEmpty(admins) or not AdminLib.isOwnerBootstrapConfigured()",
+      "not AdminLib.isOwnerBootstrapConfigured() or AdminLib.hasActiveOwner(admins);",
     );
   });
 
@@ -32,9 +32,10 @@ describe("owner bootstrap security invariant", () => {
     expect(adminLibrary).toContain(
       "if (principal.isAnonymous()) { return false }",
     );
-    expect(adminLibrary).toContain(
-      'trimmed == "" or trimmed == managementCanisterText or trimmed == "2vxsx-fae"',
-    );
+    expect(adminLibrary).toContain('trimmed == "" or');
+    expect(adminLibrary).toContain("trimmed == managementCanisterText or");
+    expect(adminLibrary).toContain('trimmed == "2vxsx-fae" or');
+    expect(adminLibrary).toContain("not isValidPrincipalText(trimmed)");
     expect(adminLibrary).toContain("case (?expected) { text == expected }");
   });
 

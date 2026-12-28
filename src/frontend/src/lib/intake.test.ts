@@ -152,7 +152,7 @@ describe("submitIntake", () => {
       },
     ).catch((caught: unknown) => caught);
     expect((offline as IntakeError).reason).toBe("unavailable");
-    expect((offline as IntakeError).message).toMatch(/Nothing was submitted/);
+    expect((offline as IntakeError).message).toMatch(/confirm delivery/i);
   });
 
   it("explains a refused origin instead of claiming an outage", async () => {
@@ -224,7 +224,7 @@ describe("submitIntake", () => {
     await vi.advanceTimersByTimeAsync(20_000);
     const error = await pending;
     expect((error as IntakeError).reason).toBe("timeout");
-    expect((error as IntakeError).message).toMatch(/nothing was submitted/i);
+    expect((error as IntakeError).message).toMatch(/could not confirm/i);
   });
 
   it("gives an upload a longer budget than a plain record", async () => {

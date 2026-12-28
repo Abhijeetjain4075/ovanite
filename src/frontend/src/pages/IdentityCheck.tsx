@@ -6,10 +6,12 @@ import { PageMeta } from "@/components/layout/PageMeta";
 import { Button } from "@/components/ui/button";
 import { useIdentity } from "@/hooks/useIdentity";
 
-export const CANONICAL_OVANITE_ORIGIN = "https://ovanite.vercel.app";
+import { currentPublicOrigin } from "@/lib/seo";
+
+export const CANONICAL_OVANITE_ORIGIN = currentPublicOrigin();
 
 export function isCanonicalOvaniteOrigin(origin: string): boolean {
-  return origin === CANONICAL_OVANITE_ORIGIN;
+  return origin === currentPublicOrigin();
 }
 
 type IdentityCheckProps = {

@@ -55,7 +55,7 @@ export default function AdminProducts() {
   const [deleteErrorId, setDeleteErrorId] = useState<bigint | null>(null);
 
   const products = data ?? [];
-  const sorted = products.toSorted((a, b) => {
+  const sorted = [...products].sort((a, b) => {
     if (a.sortOrder === b.sortOrder)
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     return a.sortOrder < b.sortOrder ? -1 : 1;

@@ -52,7 +52,7 @@ export default function AdminFaqs() {
   const [deleteErrorId, setDeleteErrorId] = useState<bigint | null>(null);
 
   const faqs = data ?? [];
-  const sorted = faqs.toSorted((a, b) => {
+  const sorted = [...faqs].sort((a, b) => {
     if (a.sortOrder === b.sortOrder)
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     return a.sortOrder < b.sortOrder ? -1 : 1;

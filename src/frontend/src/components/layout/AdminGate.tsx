@@ -1,4 +1,4 @@
-import { Loader2, RefreshCw, ShieldCheck } from "lucide-react";
+import { Loader2, LogOut, RefreshCw, ShieldCheck } from "lucide-react";
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -11,12 +11,24 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAdmin } from "@/hooks/useAdmin";
 import { useClaimOwner, useIsOwnerClaimed } from "@/hooks/useAdminTeam";
+import { useBackendActor } from "@/hooks/useBackendActor";
 import { useIdentity } from "@/hooks/useIdentity";
 import { isBackendConfigured } from "@/lib/runtimeConfigStore";
 
 /** Turn a backend trap into a short, human message. */
 function friendlyClaimError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
+  if (/already claimed|owner exists/i.test(raw)) {
+    return "Owner access has already been claimed.";
+  }
+  if (/no owner principal|not configured|owner principal.*unset/i.test(raw)) {
+    return "No owner principal is configured for this deployment yet.";
+  }
+  if (
+    /not the configured owner principal|principal does not match/i.test(raw)
+  ) {
+    return "This Internet Identity principal does not match the configured owner.";
+  }
   if (/email is not the configured owner/i.test(raw)) {
     return "That email does not match the configured owner address.";
   }
@@ -37,7 +49,9 @@ const ADMIN_META_DESCRIPTION = "Restricted Ovanite administration portal.";
  * and otherwise are told they lack access. Renders children only for admins.
  */
 export function AdminGate({ children }: { children: ReactNode }) {
-  const { isAuthenticated, login, isLoggingIn } = useIdentity();
+  const { isAuthenticated, login, clear, isLoggingIn, isLoginError } =
+    useIdentity();
+  const { isFetching: actorFetching } = useBackendActor();
   const {
     data: admin,
     isLoading,
@@ -103,6 +117,15 @@ export function AdminGate({ children }: { children: ReactNode }) {
             <p className="mt-4 text-muted-foreground">
               Sign in to manage products, FAQs, site copy, and submissions.
             </p>
+            {isLoginError ? (
+              <p
+                role="alert"
+                data-ocid="admin.login_error"
+                className="mt-4 text-sm text-destructive"
+              >
+                Sign-in did not complete. Try again to open Internet Identity.
+              </p>
+            ) : null}
             <Button
               type="button"
               size="lg"
@@ -119,7 +142,11 @@ export function AdminGate({ children }: { children: ReactNode }) {
     );
   }
 
-  if (isLoading || isClaimedLoading) {
+  if (admin) {
+    return <>{children}</>;
+  }
+
+  if (actorFetching || isLoading || isClaimedLoading) {
     return (
       <>
         <PageMeta title="Admin" description={ADMIN_META_DESCRIPTION} noIndex />
@@ -154,20 +181,33 @@ export function AdminGate({ children }: { children: ReactNode }) {
               We could not reach the backend to confirm your permissions. Retry
               in a moment.
             </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="lg"
-              className="mt-8 rounded-sm"
-              data-ocid="admin.retry_button"
-              onClick={() => {
-                void refetchAdmin();
-                void refetchClaimed();
-              }}
-            >
-              <RefreshCw aria-hidden="true" className="mr-2 h-4 w-4" />
-              Retry
-            </Button>
+            <div className="mt-8 flex flex-wrap justify-center gap-3">
+              <Button
+                type="button"
+                variant="outline"
+                size="lg"
+                className="rounded-sm"
+                data-ocid="admin.retry_button"
+                onClick={() => {
+                  void refetchAdmin();
+                  void refetchClaimed();
+                }}
+              >
+                <RefreshCw aria-hidden="true" className="mr-2 h-4 w-4" />
+                Retry
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="lg"
+                className="rounded-sm"
+                data-ocid="admin.sign_out_button"
+                onClick={() => clear()}
+              >
+                <LogOut aria-hidden="true" className="mr-2 h-4 w-4" />
+                Sign out
+              </Button>
+            </div>
           </div>
         </Container>
       </>
@@ -272,16 +312,29 @@ export function AdminGate({ children }: { children: ReactNode }) {
             <p className="mt-4 text-muted-foreground">
               This account does not have admin access to Ovanite.
             </p>
-            <Button
-              asChild
-              variant="outline"
-              size="lg"
-              className="mt-8 rounded-sm"
-            >
-              <Link to="/" data-ocid="admin.back_home_link">
-                Back to home
-              </Link>
-            </Button>
+            <div className="mt-8 flex flex-wrap justify-center gap-3">
+              <Button
+                asChild
+                variant="outline"
+                size="lg"
+                className="rounded-sm"
+              >
+                <Link to="/" data-ocid="admin.back_home_link">
+                  Back to home
+                </Link>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="lg"
+                className="rounded-sm"
+                data-ocid="admin.sign_out_button"
+                onClick={() => clear()}
+              >
+                <LogOut aria-hidden="true" className="mr-2 h-4 w-4" />
+                Sign out
+              </Button>
+            </div>
           </div>
         </Container>
       </>

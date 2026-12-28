@@ -42,7 +42,8 @@ export function absolutePublicUrl(
 
 /** True for routes that must never be indexed by search engines (case-insensitive). */
 export function isPrivateRoute(pathname: string): boolean {
+  const collapsed = `/${pathname.replace(/^\/+/, "")}`;
   return /^\/(admin|identity-check|thank-you|participants\/status|participants\/my-submissions|careers\/status|careers\/[^/]+\/apply)(\/|$)/i.test(
-    pathname,
+    collapsed,
   );
 }

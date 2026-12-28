@@ -87,10 +87,16 @@ export default function AdminDashboard() {
     },
     {
       label: "Submissions",
-      value: submissions.isError ? "—" : String(submissionList.length),
+      value: submissions.isError
+        ? "—"
+        : submissionList.length >= 100
+          ? "100+"
+          : String(submissionList.length),
       detail: submissions.isError
         ? "Failed to load"
-        : `${unreadSubmissions} unread`,
+        : submissionList.length >= 100
+          ? `${unreadSubmissions} unread in latest 100`
+          : `${unreadSubmissions} unread`,
       to: "/admin/submissions",
       ocid: "admin.dashboard.submissions_card",
       isError: submissions.isError,

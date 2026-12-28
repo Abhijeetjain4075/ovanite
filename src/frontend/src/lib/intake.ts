@@ -29,7 +29,7 @@ export type IntakeOutcome =
       reference?: string;
       attachments?: { name: string; size: number }[];
     }
-  | { status: "duplicate" };
+  | { status: "duplicate"; reference?: string };
 
 export type IntakeFailureReason =
   | "unavailable"
@@ -185,6 +185,7 @@ export async function submitIntake(
   }
 
   let response: Response;
+  let body: unknown = null;
   try {
     response = await fetcher(`${origin}/api/intake`, {
       method: "POST",
@@ -195,6 +196,11 @@ export async function submitIntake(
       body: bodyPayload,
       signal: controller.signal,
     });
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
   } catch {
     if (options.signal?.aborted) {
       throw new IntakeError(
@@ -205,25 +211,18 @@ export async function submitIntake(
     if (controller.signal.aborted) {
       throw new IntakeError(
         "timeout",
-        "The submission service took too long to answer, so nothing was submitted. Check your connection and try again; a smaller attachment sends faster.",
+        "The submission service took too long to answer, so we could not confirm whether your submission was saved. Check your email or retry safely (identical submissions are deduplicated).",
       );
     }
     throw new IntakeError(
       "unavailable",
-      "We could not reach the submission service. Nothing was submitted.",
+      "We could not reach the submission service to confirm delivery. Check your connection and retry safely (identical submissions are deduplicated).",
     );
   } finally {
     clearTimeout(timeout);
     if (options.signal) {
       options.signal.removeEventListener("abort", onCallerAbort);
     }
-  }
-
-  let body: unknown = null;
-  try {
-    body = await response.json();
-  } catch {
-    body = null;
   }
   const record = (body ?? {}) as {
     status?: unknown;
@@ -243,7 +242,11 @@ export async function submitIntake(
   }
 
   if (response.status === 200 && record.status === "duplicate") {
-    return { status: "duplicate" };
+    return {
+      status: "duplicate",
+      reference:
+        typeof record.reference === "string" ? record.reference : undefined,
+    };
   }
 
   if (response.status === 400 && record.fields) {

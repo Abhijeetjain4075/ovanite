@@ -1,5 +1,6 @@
 import {
   type InternetIdentityContext,
+  InternetIdentityProvider,
   useInternetIdentity,
 } from "@caffeineai/core-infrastructure";
 import { useQueryClient } from "@tanstack/react-query";
@@ -133,7 +134,9 @@ export function IdentityProvider({ children }: { children: ReactNode }) {
   }
   return (
     <IdentityFailureBoundary>
-      <ConnectedIdentityProvider>{children}</ConnectedIdentityProvider>
+      <InternetIdentityProvider>
+        <ConnectedIdentityProvider>{children}</ConnectedIdentityProvider>
+      </InternetIdentityProvider>
     </IdentityFailureBoundary>
   );
 }

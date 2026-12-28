@@ -142,7 +142,11 @@ export default function AdminSubmissions() {
         description="Contact and waitlist entries, newest first. No emails are sent — every submission is retained here for review."
         action={
           <MicroBadge data-ocid="admin.submissions.unread_badge">
-            {isAllError ? "—" : `${unreadCount} unread`}
+            {isAllError
+              ? "—"
+              : allSubmissions.length >= 100
+                ? `${unreadCount}+ unread (latest 100)`
+                : `${unreadCount} unread`}
           </MicroBadge>
         }
       >

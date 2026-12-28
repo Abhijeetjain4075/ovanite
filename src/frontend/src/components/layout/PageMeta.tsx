@@ -61,8 +61,9 @@ function PageMetaInner({
   useEffect(() => {
     const fullTitle = `${title} — Ovanite`;
     const origin = currentPublicOrigin();
+    const collapsedPath = `/${pathname.replace(/^\/+/, "")}`;
     const normalizedPath =
-      pathname === "/" ? "/" : pathname.replace(/\/+$/, "") || "/";
+      collapsedPath === "/" ? "/" : collapsedPath.replace(/\/+$/, "") || "/";
     const canonical = `${origin}${normalizedPath}`;
     const defaultShareImage = `${origin}${SOCIAL_IMAGE_PATH}`;
     const shareImage = image ?? defaultShareImage;

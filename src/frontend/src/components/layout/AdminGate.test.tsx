@@ -14,6 +14,7 @@ const { useActorMock, useInternetIdentityMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("@caffeineai/core-infrastructure", () => ({
+  InternetIdentityProvider: ({ children }: { children: unknown }) => children,
   useActor: useActorMock,
   useInternetIdentity: useInternetIdentityMock,
 }));

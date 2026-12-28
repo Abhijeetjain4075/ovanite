@@ -17,5 +17,6 @@ export function useSiteContent() {
       return actor.getSiteContent();
     },
     enabled: !!actor && !isFetching,
+    staleTime: 60_000,
   });
 }

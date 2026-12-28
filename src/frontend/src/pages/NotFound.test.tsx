@@ -5,6 +5,7 @@ import { renderWithProviders } from "@/test/utils";
 
 // The shared provider tree reads the Caffeine actor; this page never needs one.
 vi.mock("@caffeineai/core-infrastructure", () => ({
+  InternetIdentityProvider: ({ children }: { children: unknown }) => children,
   useActor: () => ({ actor: null, isFetching: false }),
   useInternetIdentity: () => ({
     isAuthenticated: false,

@@ -44,7 +44,6 @@
   "dependencies": {
     "@caffeineai/core-infrastructure": "^1.4.1",
     "@caffeineai/object-storage": "^1.1.2",
-    "@icp-sdk/auth": "^7.1.0",
     "@icp-sdk/core": "^5.3.0",
     "@radix-ui/react-accordion": "^1.1.2",
     "@radix-ui/react-alert-dialog": "^1.1.2",
@@ -72,15 +71,10 @@
     "@radix-ui/react-toggle": "^1.1.0",
     "@radix-ui/react-toggle-group": "^1.1.0",
     "@radix-ui/react-tooltip": "^1.1.2",
-    "@react-three/cannon": "~6.6.0",
-    "@react-three/drei": "~10.0.8",
-    "@react-three/fiber": "~9.1.2",
     "@tanstack/react-query": "^5.24.0",
-    "@tanstack/react-router": "~1.131.8",
     "class-variance-authority": "^0.7.0",
     "clsx": "^2.1.1",
     "cmdk": "^1.0.0",
-    "date-fns": "^3.6.0",
     "embla-carousel-react": "^8.2.1",
     "input-otp": "^1.4.1",
     "lucide-react": "0.511.0",
@@ -90,17 +84,12 @@
     "react-day-picker": "^9.5.0",
     "react-dom": "~19.1.0",
     "react-hook-form": "^7.53.0",
-    "react-icons": "^5.4.0",
-    "react-quill-new": "3.4.6",
     "react-resizable-panels": "^2.1.7",
-    "react-router-dom": "^7.18.4",
-    "react-use": "~17.6.0",
-    "recharts": "^2.15.1",
+    "react-router-dom": "^7.18.8",
     "sonner": "^1.7.4",
     "tailwind-merge": "^2.5.2",
     "three": "^0.176.0",
-    "vaul": "^1.1.2",
-    "zustand": "~5.0.5"
+    "vaul": "^1.1.2"
   },
   "engines": {
     "node": ">=22.0.0 <26"

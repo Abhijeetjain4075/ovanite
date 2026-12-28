@@ -63,6 +63,7 @@ const readString = readRuntimeConfigValue;
  * contract the same way.
  */
 export function isCanonicalPrincipal(value: string): boolean {
+  if (value === "aaaaa-aa" || value === "2vxsx-fae") return false;
   try {
     return Principal.fromText(value).toText() === value;
   } catch {
@@ -184,11 +185,19 @@ export function findRuntimeConfigProblems(config: unknown): string[] {
 export async function loadRuntimeConfig(
   fetcher: typeof fetch = fetch,
 ): Promise<RuntimeConfig> {
-  const response = await fetcher(RUNTIME_CONFIG_PATH, {
-    cache: "no-store",
-    credentials: "same-origin",
-    headers: { accept: "application/json" },
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5_000);
+  let response: Response;
+  try {
+    response = await fetcher(RUNTIME_CONFIG_PATH, {
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
   if (!response.ok) {
     throw new Error(
       `${RUNTIME_CONFIG_PATH} returned HTTP ${response.status} ${response.statusText}.`.trim(),

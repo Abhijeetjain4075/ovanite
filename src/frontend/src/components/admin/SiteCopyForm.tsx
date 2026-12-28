@@ -155,6 +155,8 @@ export function SiteCopyForm({
   const [isDirty, setIsDirty] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [awaitingSave, setAwaitingSave] = useState(false);
+
   const contentVersion = String(content.updatedAt);
   const syncedVersion = useRef(contentVersion);
   useEffect(() => {
@@ -165,13 +167,22 @@ export function SiteCopyForm({
   }, [content, contentVersion, isDirty]);
 
   useEffect(() => {
-    if (isSuccess && !isDirty) {
+    if (awaitingSave && isSuccess && !isPending) {
+      setAwaitingSave(false);
+      setIsDirty(false);
       setNotice("Site copy saved.");
     }
-  }, [isSuccess, isDirty]);
+  }, [awaitingSave, isPending, isSuccess]);
+
+  useEffect(() => {
+    if (awaitingSave && errorMessage && !isPending) {
+      setAwaitingSave(false);
+    }
+  }, [awaitingSave, errorMessage, isPending]);
 
   function setField(key: keyof SiteContentPatch, value: string) {
     setIsDirty(true);
+    setAwaitingSave(false);
     setNotice(null);
     setDraft((current) => ({ ...current, [key]: value }));
   }
@@ -192,11 +203,12 @@ export function SiteCopyForm({
     }
     if (changed === 0) {
       setIsDirty(false);
+      setAwaitingSave(false);
       setNotice("No changes to save.");
       return;
     }
     setNotice(null);
-    setIsDirty(false);
+    setAwaitingSave(true);
     onSubmit(patch);
   }
 

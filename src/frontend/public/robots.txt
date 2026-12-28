@@ -6,6 +6,7 @@ Disallow: /identity-check
 Disallow: /participants/status
 Disallow: /participants/my-submissions
 Disallow: /careers/status
+Disallow: /careers/*/apply
 Disallow: /thank-you
 
 Sitemap: __PUBLIC_ORIGIN__/sitemap.xml

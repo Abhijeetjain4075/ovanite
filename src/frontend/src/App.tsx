@@ -1,12 +1,29 @@
-import { Component, type ReactNode, Suspense, lazy } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { Component, type ReactNode, Suspense, lazy, useEffect } from "react";
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router-dom";
 
 import { AdminGate } from "@/components/layout/AdminGate";
 import { Container } from "@/components/layout/Container";
+import { PageMeta } from "@/components/layout/PageMeta";
 import { RouteFallback } from "@/components/layout/RouteFallback";
 import { SiteLayout } from "@/components/layout/SiteLayout";
 import { PrimaryButton } from "@/components/shared/primitives";
 import { BackendActorProvider } from "@/hooks/useBackendActor";
+
+function ScrollToTop() {
+  const { pathname, hash } = useLocation();
+  useEffect(() => {
+    void pathname;
+    if (hash) return;
+    window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+  }, [pathname, hash]);
+  return null;
+}
 
 const Home = lazy(() => import("@/pages/Home"));
 const Products = lazy(() => import("@/pages/Products"));
@@ -49,31 +66,38 @@ class AppErrorBoundary extends Component<
   render(): ReactNode {
     if (this.state.hasError) {
       return (
-        <main
-          role="alert"
-          data-ocid="app.error_boundary"
-          className="flex min-h-screen items-center bg-background"
-        >
-          <Container className="py-24 text-center">
-            <p className="eyebrow">Error</p>
-            <h1 className="mt-4 font-display text-3xl font-bold tracking-tight">
-              This page did not load
-            </h1>
-            <p className="mx-auto mt-4 max-w-md text-sm text-muted-foreground">
-              Something interrupted rendering. Reloading the page usually fixes
-              it.
-            </p>
-            <PrimaryButton
-              type="button"
-              size="lg"
-              className="mt-8"
-              data-ocid="app.error_boundary.reload_button"
-              onClick={() => window.location.reload()}
-            >
-              Reload
-            </PrimaryButton>
-          </Container>
-        </main>
+        <>
+          <PageMeta
+            title="Page error"
+            description="An unexpected rendering error occurred."
+            noIndex
+          />
+          <main
+            role="alert"
+            data-ocid="app.error_boundary"
+            className="flex min-h-screen items-center bg-background"
+          >
+            <Container className="py-24 text-center">
+              <p className="eyebrow">Error</p>
+              <h1 className="mt-4 font-display text-3xl font-bold tracking-tight">
+                This page did not load
+              </h1>
+              <p className="mx-auto mt-4 max-w-md text-sm text-muted-foreground">
+                Something interrupted rendering. Reloading the page usually
+                fixes it.
+              </p>
+              <PrimaryButton
+                type="button"
+                size="lg"
+                className="mt-8"
+                data-ocid="app.error_boundary.reload_button"
+                onClick={() => window.location.reload()}
+              >
+                Reload
+              </PrimaryButton>
+            </Container>
+          </main>
+        </>
       );
     }
     return this.props.children;
@@ -87,6 +111,7 @@ class AppErrorBoundary extends Component<
 export default function App() {
   return (
     <BrowserRouter>
+      <ScrollToTop />
       <BackendActorProvider>
         <AppErrorBoundary>
           <Suspense fallback={<RouteFallback />}>

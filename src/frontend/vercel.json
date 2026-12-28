@@ -15,7 +15,7 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data:; connect-src 'self' https://icp-api.io https://ic0.app https://*.icp0.io https://identity.ic0.app https://id.ai https://ovanite-intake-gn5iks.freebuff.site; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
+          "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data:; connect-src 'self' https://icp-api.io https://icp0.io https://ic0.app https://*.icp0.io https://identity.ic0.app https://identity.internetcomputer.org https://id.ai https://ovanite-intake-gn5iks.freebuff.site; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
         },
         {
           "key": "Strict-Transport-Security",

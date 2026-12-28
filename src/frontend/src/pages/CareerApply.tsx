@@ -100,6 +100,17 @@ export default function CareerApply() {
   const [outcome, setOutcome] = useState<ApplicationOutcome | null>(null);
 
   useEffect(() => {
+    void slug;
+    setOutcome(null);
+    setFailure(null);
+    setErrors({});
+    setFileError(null);
+    setFiles([]);
+    setConsent(false);
+    setVacancy(null);
+  }, [slug]);
+
+  useEffect(() => {
     if (!open) return;
     void reloadKey;
     const controller = new AbortController();

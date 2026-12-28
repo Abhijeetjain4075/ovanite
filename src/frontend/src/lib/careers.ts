@@ -351,6 +351,7 @@ export async function submitApplication(
   }
 
   let response: Response;
+  let body: Record<string, unknown> | null = null;
   try {
     response = await fetcher(`${origin}/api/careers/applications`, {
       method: "POST",
@@ -361,6 +362,11 @@ export async function submitApplication(
       body: bodyPayload,
       signal: controller.signal,
     });
+    try {
+      body = (await response.json()) as Record<string, unknown>;
+    } catch {
+      body = null;
+    }
   } catch {
     if (options.signal?.aborted) {
       throw new IntakeError(
@@ -371,25 +377,18 @@ export async function submitApplication(
     if (controller.signal.aborted) {
       throw new IntakeError(
         "timeout",
-        "The application service took too long to answer, so nothing was submitted. Check your connection and try again; a smaller attachment sends faster.",
+        "The application service took too long to answer, so we could not confirm whether your application was saved. Retry safely (identical applications are deduplicated).",
       );
     }
     throw new IntakeError(
       "unavailable",
-      "We could not reach the application service. Nothing was submitted.",
+      "We could not reach the application service to confirm delivery. Check your connection and retry safely (identical applications are deduplicated).",
     );
   } finally {
     clearTimeout(timeout);
     if (options.signal) {
       options.signal.removeEventListener("abort", onCallerAbort);
     }
-  }
-
-  let body: Record<string, unknown> | null = null;
-  try {
-    body = (await response.json()) as Record<string, unknown>;
-  } catch {
-    body = null;
   }
   if (response.status === 201 && body?.status === "received") {
     const vacancyRaw =
