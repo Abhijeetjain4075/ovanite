@@ -4,8 +4,10 @@ import { SiteCopyForm } from "@/components/admin/SiteCopyForm";
 import { PageMeta } from "@/components/layout/PageMeta";
 import { SecondaryButton } from "@/components/shared/primitives";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAdmin } from "@/hooks/useAdmin";
 import { useBackendActor } from "@/hooks/useBackendActor";
 import { siteContentQueryKey, useSiteContent } from "@/hooks/useSiteContent";
+import { AdminRole } from "@/types/content";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 function errorText(error: unknown): string {
@@ -17,6 +19,8 @@ function errorText(error: unknown): string {
 }
 
 export default function AdminSiteCopy() {
+  const { data: admin } = useAdmin();
+  const canEdit = admin?.role !== AdminRole.viewer;
   const { data, isLoading, isError, refetch } = useSiteContent();
   const { actor } = useBackendActor();
   const queryClient = useQueryClient();
@@ -36,11 +40,19 @@ export default function AdminSiteCopy() {
       <PageMeta
         title="Site Copy"
         description="Edit the headlines, descriptions, and body copy shown across the Ovanite site."
+        noIndex
       />
       <AdminLayout
         title="Site Copy"
         description="Edit the headlines, descriptions, and body copy shown across the public site. Clearing a field resets it to the site default."
       >
+        {!canEdit ? (
+          <p className="mb-6 border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
+            Read-only viewer access. Editing site copy requires editor or owner
+            permissions.
+          </p>
+        ) : null}
+
         {isLoading ? (
           <div data-ocid="admin.site_copy.loading_state" className="space-y-4">
             <Skeleton className="h-64 rounded-sm" />
@@ -66,8 +78,13 @@ export default function AdminSiteCopy() {
         ) : (
           <SiteCopyForm
             content={data}
-            onSubmit={(patch) => mutation.mutate(patch)}
+            onSubmit={(patch) => {
+              if (!canEdit) return;
+              mutation.mutate(patch);
+            }}
             isPending={mutation.isPending}
+            isSuccess={mutation.isSuccess}
+            canEdit={canEdit}
             errorMessage={
               mutation.isError ? errorText(mutation.error) : undefined
             }

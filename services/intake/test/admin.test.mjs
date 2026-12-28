@@ -195,8 +195,8 @@ function createStore() {
     async insertReviewAudit(entry) {
       audit.push(entry);
     },
-    async createAdminSession(hash, email, createdAt, expiresAt) {
-      sessions.set(hash, { idHash: hash, email, createdAt, expiresAt });
+    async createAdminSession(hash, email, createdAt, expiresAt, role = "owner") {
+      sessions.set(hash, { idHash: hash, email, createdAt, expiresAt, role });
     },
     async findAdminSession(hash) {
       return sessions.get(hash) ?? null;
@@ -307,9 +307,10 @@ describe("TOTP", () => {
     await assert.rejects(() => resolveTotpSecret({ token: "short" }), TotpConfigError);
   });
 
-  it("derives a stable secret from the operator token", async () => {
-    const first = await resolveTotpSecret({ token: TOKEN });
-    const second = await resolveTotpSecret({ token: TOKEN });
+  it("requires explicit opt-in before deriving a TOTP secret from the operator token", async () => {
+    await assert.rejects(() => resolveTotpSecret({ token: TOKEN }), TotpConfigError);
+    const first = await resolveTotpSecret({ token: TOKEN, allowTokenDerived: true });
+    const second = await resolveTotpSecret({ token: TOKEN, allowTokenDerived: true });
     assert.equal(first.length, 20);
     assert.deepEqual(first, second);
   });

@@ -1,8 +1,8 @@
 import Map "mo:core/Map";
 import Principal "mo:core/Principal";
 import AccessControl "mo:caffeineai-authorization/access-control";
-import MixinAuthorization "mo:caffeineai-authorization/MixinAuthorization";
-import MixinObjectStorage "mo:caffeineai-object-storage/Mixin";
+import HardenedAuthorization "mixins/hardened-authorization";
+import DisabledStorage "mixins/disabled-storage";
 import Storage "mo:caffeineai-object-storage/Storage";
 import Expose "mo:caffeineai-oql/Expose";
 import OQL "mo:caffeineai-oql";
@@ -88,13 +88,16 @@ actor {
   let nextSubmissionId : { var value : Nat };
   let pageViews : Map.Map<Text, AnalyticsTypes.RouteViews>;
 
-  include MixinObjectStorage();
-  include MixinAuthorization(accessControlState, null);
+  transient let submissionDedupeIndex : Map.Map<Text, Nat> = Map.empty();
+  transient let submissionDedupeReady : { var value : Bool } = { var value = false };
+
+  include DisabledStorage();
+  include HardenedAuthorization(accessControlState);
   include AdminApi(accessControlState, admins);
-  // `isCallerAdmin` is provided by MixinAuthorization above; AdminApi must not
-  // redeclare it.
+  // `isCallerAdmin` is provided by HardenedAuthorization above; AdminApi must
+  // not redeclare it.
   include ContentApi(accessControlState, admins, products, faqs, siteContent, nextProductId, nextFaqId);
-  include SubmissionsApi(accessControlState, admins, submissions, nextSubmissionId);
+  include SubmissionsApi(accessControlState, admins, submissions, nextSubmissionId, submissionDedupeIndex, submissionDedupeReady);
   include AnalyticsApi(pageViews, admins);
   include ApiDocMixin();
 
@@ -196,7 +199,7 @@ actor {
         .build(),
       // `siteContent` is a singleton record, not a collection: expose it as a
       // one-row entity so the editable site copy is queryable. The iterator
-      // yields the current record (or nothing before the first save).
+      // always yields 1 row (the current record, with optional fields initially `null`).
       OQL.Entity.manual<ContentTypes.SiteContent>(
         "siteContent",
         func () = [siteContent.value].values(),

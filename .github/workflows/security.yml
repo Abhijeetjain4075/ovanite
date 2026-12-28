@@ -11,10 +11,15 @@ on:
       - "src/**"
       - "apps/**"
       - "services/**"
-      - "scripts/generate-backend-sbom.mjs"
-      - "scripts/scan-secrets.mjs"
+      - "scripts/**"
+      - "test/**"
+      - "docs/**"
+      - "icp.yaml"
+      - "caffeine.toml"
+      - "tsconfig.json"
+      - "project.json"
+      - ".github/**"
       - ".gitignore"
-      - ".github/workflows/security.yml"
   push:
     branches: [main, mavis]
   schedule:
@@ -62,12 +67,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - tree: root
+            path: .
+            skip-dirs: src,apps,services,scripts
           - tree: frontend
             path: src/frontend
           - tree: backend
             path: src/backend
           - tree: participant-portal
             path: apps/participant-portal
+          - tree: intake
+            path: services/intake
+          - tree: scripts
+            path: scripts
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,6 +99,7 @@ jobs:
         with:
           scan-type: fs
           scan-ref: ${{ matrix.path }}
+          skip-dirs: ${{ matrix.skip-dirs }}
           scanners: vuln,secret,misconfig
           severity: HIGH,CRITICAL
           ignore-unfixed: true
@@ -100,6 +113,7 @@ jobs:
         with:
           scan-type: fs
           scan-ref: ${{ matrix.path }}
+          skip-dirs: ${{ matrix.skip-dirs }}
           scanners: vuln
           format: cyclonedx
           output: sbom/${{ matrix.tree }}-trivy.cdx.json

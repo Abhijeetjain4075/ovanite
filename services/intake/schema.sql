@@ -56,8 +56,10 @@ CREATE INDEX IF NOT EXISTS intake_file_submission
   ON intake_file (submission_id);
 
 -- Review decisions. `review_status` is `pending`, `approved` or `rejected`;
--- existing rows read as `pending` through the default. The Worker also adds
--- these columns to an older database with `ALTER TABLE` after a PRAGMA check.
+-- existing rows read as `pending` through the default. The Worker's
+-- `ensureSchema` checks `PRAGMA table_info` first so cold-start application is
+-- idempotent; when applying this SQL file manually, run the ALTER statements
+-- only once against a pre-review database.
 ALTER TABLE intake ADD COLUMN review_status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE intake ADD COLUMN reviewed_at TEXT;
 ALTER TABLE intake_file ADD COLUMN review_status TEXT NOT NULL DEFAULT 'pending';
@@ -81,6 +83,7 @@ CREATE INDEX IF NOT EXISTS intake_review_audit_submission
 CREATE TABLE IF NOT EXISTS intake_admin_session (
   id_hash TEXT PRIMARY KEY,
   email TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'owner',
   created_at TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 );

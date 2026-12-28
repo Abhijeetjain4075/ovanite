@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 import { Breadcrumbs } from "@/components/layout/Breadcrumbs";
@@ -18,6 +18,7 @@ import {
   isCareersOpen,
 } from "@/lib/careers";
 import { IntakeError } from "@/lib/intake";
+import { formatBytes } from "@/lib/uploads";
 import { validateEmail } from "@/lib/validation";
 
 type LocationState = { reference?: string } | null;
@@ -27,12 +28,6 @@ function formatDate(value: string | null): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return `${date.toISOString().replace("T", " ").slice(0, 16)} UTC`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function ListBlock({ title, items }: { title: string; items: string[] }) {
@@ -64,6 +59,7 @@ export default function CareerStatus() {
   const location = useLocation();
   const state = location.state as LocationState;
   const open = isCareersOpen();
+  const submittingRef = useRef(false);
 
   const [reference, setReference] = useState(state?.reference ?? "");
   const [email, setEmail] = useState("");
@@ -74,8 +70,15 @@ export default function CareerStatus() {
   const [pending, setPending] = useState(false);
   const [record, setRecord] = useState<ApplicationStatusRecord | null>(null);
 
+  useEffect(() => {
+    if (state?.reference) {
+      setReference(state.reference);
+    }
+  }, [state?.reference]);
+
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setFailure(null);
     setRecord(null);
     const next: { reference?: string; email?: string } = {};
@@ -86,6 +89,7 @@ export default function CareerStatus() {
     setErrors(next);
     if (Object.values(next).some((value) => value !== undefined)) return;
 
+    submittingRef.current = true;
     setPending(true);
     try {
       const result = await fetchApplicationStatus({
@@ -100,15 +104,19 @@ export default function CareerStatus() {
           : "We could not check the status. Try again in a moment.",
       );
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }
+
+  const currentYear = new Date().getFullYear();
 
   return (
     <>
       <PageMeta
         title="Application status"
         description="Check the stage of an Ovanite careers application with its reference and the email used to apply."
+        noIndex
       />
       <Breadcrumbs
         items={[
@@ -171,9 +179,10 @@ export default function CareerStatus() {
                     </Label>
                     <Input
                       id="career-status-reference"
+                      name="reference"
                       autoComplete="off"
                       spellCheck={false}
-                      placeholder="OVA-2026-FSE-XXXXXXXX"
+                      placeholder={`OVA-${currentYear}-FSE-XXXXXXXX`}
                       value={reference}
                       onChange={(event) => setReference(event.target.value)}
                       aria-invalid={errors.reference ? true : undefined}
@@ -201,6 +210,7 @@ export default function CareerStatus() {
                     </Label>
                     <Input
                       id="career-status-email"
+                      name="email"
                       type="email"
                       autoComplete="email"
                       value={email}
@@ -359,7 +369,7 @@ export default function CareerStatus() {
                             <p className="text-sm font-medium">
                               {message.subject}
                             </p>
-                            <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                            <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">
                               {message.body}
                             </p>
                             <p className="mt-2 font-mono text-xs text-muted-foreground">

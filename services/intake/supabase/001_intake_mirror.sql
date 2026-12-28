@@ -21,9 +21,9 @@
 
 create table if not exists public.intake (
   id text primary key,
-  kind text not null,
-  name text not null,
-  email text not null,
+  kind text not null check (kind in ('contact', 'waitlist', 'participant')),
+  name text not null check (char_length(name) > 0),
+  email text not null check (char_length(email) > 0),
   message text,
   note text,
   project text,
@@ -43,18 +43,19 @@ create table if not exists public.intake (
 create index if not exists intake_created
   on public.intake (created_at desc);
 
-create index if not exists intake_dedupe
-  on public.intake (kind, dedupe_hash);
+create unique index if not exists intake_dedupe
+  on public.intake (kind, dedupe_hash)
+  where dedupe_hash is not null;
 
 create table if not exists public.intake_file (
   id text primary key,
   submission_id text not null
     references public.intake (id) on delete cascade,
   object_key text not null unique,
-  name text not null,
-  size bigint not null,
+  name text not null check (char_length(name) > 0),
+  size bigint not null check (size > 0 and size <= 20971520),
   content_type text not null,
-  digest text not null,
+  digest text not null check (char_length(digest) > 0),
   created_at timestamptz not null,
   mirrored_at timestamptz not null default now()
 );

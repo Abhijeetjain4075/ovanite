@@ -1,4 +1,5 @@
 import { useBackendActor } from "@/hooks/useBackendActor";
+import { useIdentity } from "@/hooks/useIdentity";
 import type {
   Submission,
   SubmissionFilter,
@@ -11,9 +12,13 @@ export const adminSubmissionsQueryKey = ["admin", "submissions"] as const;
 /** Submissions matching `filter`, newest first. Admin only. */
 export function useAdminSubmissions(filter: SubmissionFilter) {
   const { actor, isFetching } = useBackendActor();
+  const { identity, isAuthenticated } = useIdentity();
+  const principalText = identity?.getPrincipal().toText() ?? "anonymous";
+
   return useQuery<Submission[]>({
     queryKey: [
       ...adminSubmissionsQueryKey,
+      principalText,
       filter.kind ?? "all",
       filter.status ?? "all",
     ],
@@ -21,7 +26,7 @@ export function useAdminSubmissions(filter: SubmissionFilter) {
       if (!actor) return [];
       return actor.listSubmissions(filter);
     },
-    enabled: !!actor && !isFetching,
+    enabled: !!actor && !isFetching && isAuthenticated,
   });
 }
 

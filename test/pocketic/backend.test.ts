@@ -1,4 +1,5 @@
 import { type CanisterFixture, PocketIc } from "@dfinity/pic";
+import { Principal } from "@icp-sdk/core/principal";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { idlFactory } from "../../src/frontend/src/declarations/backend.did.js";
@@ -179,10 +180,13 @@ it("rejects public analytics writes while the backend release policy is closed",
     signedInCaller.recordPageView("/direct-signed-in-write"),
   ).rejects.toThrow(/public analytics writes are disabled by backend release policy/i);
 
-  // The failed update attempts have not inserted caller-controlled route keys.
-  await expect(actor.getPageViews("/products")).resolves.toEqual([]);
-  await expect(actor.getPageViews("/attacker-generated-route-1")).resolves.toEqual([]);
-  await expect(actor.listPageViews()).resolves.toEqual([]);
+  // Analytics reads are admin-only operational data and must reject anonymous
+  // and unregistered signed-in callers.
+  await expect(actor.getPageViews("/products")).rejects.toThrow(/Unauthorized/i);
+  await expect(actor.getPageViews("/attacker-generated-route-1")).rejects.toThrow(/Unauthorized/i);
+  await expect(actor.listPageViews()).rejects.toThrow(/Unauthorized/i);
+  await expect(signedInCaller.getPageViews("/products")).rejects.toThrow(/Unauthorized/i);
+  await expect(signedInCaller.listPageViews()).rejects.toThrow(/Unauthorized/i);
 });
 
 it("does not expose admin reads or writes to an anonymous caller", async () => {
@@ -192,11 +196,25 @@ it("does not expose admin reads or writes to an anonymous caller", async () => {
   await expect(actor.listAllFaqs()).rejects.toThrow();
   await expect(actor.listSubmissions({ kind: [], status: [] })).rejects.toThrow();
   await expect(actor.listAdmins()).rejects.toThrow();
+  await expect(actor.getPageViews("/")).rejects.toThrow(/Unauthorized/i);
+  await expect(actor.listPageViews()).rejects.toThrow(/Unauthorized/i);
+  await expect(actor.addAdmin(Principal.anonymous(), { viewer: null })).rejects.toThrow(/Unauthorized/i);
+  await expect(actor.addAdmin(Principal.managementCanister(), { viewer: null })).rejects.toThrow(/Unauthorized/i);
   await expect(actor.isCallerAdmin()).resolves.toBe(false);
   await expect(actor.isCallerOwner()).resolves.toBe(false);
   // An anonymous caller cannot even attempt the one-time claim: the backend
   // requires a signed-in caller before it checks the email.
   await expect(actor.claimOwner("not-the-owner@example.com")).rejects.toThrow();
+});
+
+it("prevents _initialize_access_control from granting generic admin on fresh deploy", async () => {
+  const callerPrincipal = await pic!.createCanister();
+  const caller = pic!.createActor<_SERVICE>(idlFactory, canisterId);
+  caller.setPrincipal(callerPrincipal);
+
+  await caller._initialize_access_control();
+  await expect(caller.isCallerAdmin()).resolves.toBe(false);
+  await expect(caller.listAdmins()).rejects.toThrow(/Unauthorized/i);
 });
 
 it("caps public FAQ query limits before numeric conversion", async () => {

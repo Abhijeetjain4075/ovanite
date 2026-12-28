@@ -32,7 +32,7 @@ export default function PortalHome() {
           {submissions.isLoading ? <div className="loading-panel" role="status"><span className="loading-line" />Loading your private records…</div> : submissions.error ? <div className="state-panel state-error" role="alert"><strong>We couldn’t load your submissions.</strong><p>Your records haven’t been changed. Try again in a moment.</p><button className="button button-secondary" onClick={() => void submissions.refetch()}>Retry</button></div> : submissions.data?.length ? (
             <div className="submission-list">
               {submissions.data.slice(0, 4).map(item => (
-                <Link href={`/submission/${item.id}`} key={item.id} className="submission-row">
+                <Link href={item.status === "draft" ? "/submit" : `/submission/${item.id}`} key={item.id} className="submission-row">
                   <span className="submission-row-mark" aria-hidden="true">↗</span>
                   <span className="submission-row-main"><strong>{item.projectName || "Untitled draft"}</strong><span className="submission-meta">{item.category || "Draft"} <span>·</span> Updated {dateLabel(item.updatedAt)}</span></span>
                   <span className={`status-pill status-${item.status}`}>{labelStatus(item.status)}</span>

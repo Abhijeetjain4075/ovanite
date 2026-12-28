@@ -1,4 +1,5 @@
 import { useBackendActor } from "@/hooks/useBackendActor";
+import { useIdentity } from "@/hooks/useIdentity";
 import type {
   Product,
   ProductInput,
@@ -12,13 +13,16 @@ export const adminProductsQueryKey = ["admin", "products"] as const;
 /** Every product, published or not. Admin only. */
 export function useAdminProducts() {
   const { actor, isFetching } = useBackendActor();
+  const { identity, isAuthenticated } = useIdentity();
+  const principalText = identity?.getPrincipal().toText() ?? "anonymous";
+
   return useQuery<Product[]>({
-    queryKey: adminProductsQueryKey,
+    queryKey: [...adminProductsQueryKey, principalText],
     queryFn: async () => {
       if (!actor) return [];
       return actor.listAllProducts();
     },
-    enabled: !!actor && !isFetching,
+    enabled: !!actor && !isFetching && isAuthenticated,
   });
 }
 

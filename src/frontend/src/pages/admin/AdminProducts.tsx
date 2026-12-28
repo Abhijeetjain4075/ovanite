@@ -12,6 +12,7 @@ import {
   StatusDot,
 } from "@/components/shared/primitives";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAdmin } from "@/hooks/useAdmin";
 import {
   useAdminProducts,
   useCreateProduct,
@@ -22,7 +23,7 @@ import {
 import { formatDate } from "@/lib/format";
 import { productImageUrlError } from "@/lib/productImageUrl";
 import { safeProductLink } from "@/lib/productLink";
-import type { Product, ProductInput } from "@/types/content";
+import { AdminRole, type Product, type ProductInput } from "@/types/content";
 
 const SKELETON_IDS = Array.from(
   { length: 4 },
@@ -38,6 +39,9 @@ function errorText(error: unknown): string {
 }
 
 export default function AdminProducts() {
+  const { data: admin } = useAdmin();
+  const canEdit = admin?.role !== AdminRole.viewer;
+
   const { data, isLoading, isError, refetch } = useAdminProducts();
   const createProduct = useCreateProduct();
   const updateProduct = useUpdateProduct();
@@ -52,11 +56,12 @@ export default function AdminProducts() {
 
   const products = data ?? [];
   const sorted = [...products].sort((a, b) => {
-    if (a.sortOrder === b.sortOrder) return Number(a.id - b.id);
+    if (a.sortOrder === b.sortOrder)
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     return a.sortOrder < b.sortOrder ? -1 : 1;
   });
 
-  const formOpen = creating || editing !== null;
+  const formOpen = canEdit && (creating || editing !== null);
   const activeMutation = editing ? updateProduct : createProduct;
 
   function closeForm() {
@@ -67,6 +72,7 @@ export default function AdminProducts() {
   }
 
   function handleSubmit(input: ProductInput) {
+    if (!canEdit) return;
     if (editing) {
       updateProduct.mutate(
         { id: editing.id, patch: input },
@@ -82,24 +88,36 @@ export default function AdminProducts() {
       <PageMeta
         title="Products"
         description="Create, edit, order, and publish the products shown on the Ovanite site."
+        noIndex
       />
       <AdminLayout
         title="Products"
         description="Create, edit, order, and publish the products shown on the public site."
         action={
-          <PrimaryButton
-            type="button"
-            onClick={() => {
-              setEditing(null);
-              setCreating(true);
-            }}
-            data-ocid="admin.products.create_button"
-          >
-            <Plus aria-hidden="true" className="h-4 w-4" />
-            New product
-          </PrimaryButton>
+          canEdit ? (
+            <PrimaryButton
+              type="button"
+              onClick={() => {
+                createProduct.reset();
+                updateProduct.reset();
+                setEditing(null);
+                setCreating(true);
+              }}
+              data-ocid="admin.products.create_button"
+            >
+              <Plus aria-hidden="true" className="h-4 w-4" />
+              New product
+            </PrimaryButton>
+          ) : undefined
         }
       >
+        {!canEdit ? (
+          <p className="mb-6 border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
+            Read-only viewer access. Creating, editing, publishing, and deleting
+            products require editor or owner permissions.
+          </p>
+        ) : null}
+
         {formOpen ? (
           <div className="mb-8">
             <h2 className="mb-4 font-display text-lg font-bold tracking-tight">
@@ -156,15 +174,21 @@ export default function AdminProducts() {
               Products you create here appear on the public products page once
               published.
             </p>
-            <PrimaryButton
-              type="button"
-              className="mt-6"
-              onClick={() => setCreating(true)}
-              data-ocid="admin.products.empty_create_button"
-            >
-              <Plus aria-hidden="true" className="h-4 w-4" />
-              New product
-            </PrimaryButton>
+            {canEdit ? (
+              <PrimaryButton
+                type="button"
+                className="mt-6"
+                onClick={() => {
+                  createProduct.reset();
+                  updateProduct.reset();
+                  setCreating(true);
+                }}
+                data-ocid="admin.products.empty_create_button"
+              >
+                <Plus aria-hidden="true" className="h-4 w-4" />
+                New product
+              </PrimaryButton>
+            ) : null}
           </div>
         ) : (
           <ul data-ocid="admin.products.list" className="space-y-3">
@@ -220,7 +244,7 @@ export default function AdminProducts() {
                             <a
                               href={link}
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                               data-ocid={`admin.products.link.${i + 1}`}
                               className="inline-flex items-center gap-1 rounded-sm text-primary transition-colors hover:text-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                             >
@@ -235,76 +259,81 @@ export default function AdminProducts() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <SecondaryButton
-                        type="button"
-                        onClick={() => {
-                          setStateErrorId(null);
-                          setProductState.mutate(
-                            {
-                              id: product.id,
-                              state: isPublished
-                                ? PublishState.draft
-                                : PublishState.published,
-                            },
-                            {
-                              onError: () => setStateErrorId(product.id),
-                            },
-                          );
-                        }}
-                        disabled={setProductState.isPending}
-                        data-ocid={`admin.products.publish_toggle.${i + 1}`}
-                      >
-                        {isPublished ? "Unpublish" : "Publish"}
-                      </SecondaryButton>
-                      <SecondaryButton
-                        type="button"
-                        onClick={() => {
-                          setCreating(false);
-                          setEditing(product);
-                        }}
-                        data-ocid={`admin.products.edit_button.${i + 1}`}
-                      >
-                        <Pencil aria-hidden="true" className="h-4 w-4" />
-                        Edit
-                      </SecondaryButton>
-                      {confirmingId === product.id ? (
-                        <>
-                          <SecondaryButton
-                            type="button"
-                            onClick={() => {
-                              setDeleteErrorId(null);
-                              deleteProduct.mutate(product.id, {
-                                onError: () => setDeleteErrorId(product.id),
-                              });
-                              setConfirmingId(null);
-                            }}
-                            disabled={deleteProduct.isPending}
-                            data-ocid={`admin.products.confirm_delete_button.${i + 1}`}
-                            className="border-destructive/50 text-destructive hover:bg-destructive/10"
-                          >
-                            Confirm delete
-                          </SecondaryButton>
-                          <SecondaryButton
-                            type="button"
-                            onClick={() => setConfirmingId(null)}
-                            data-ocid={`admin.products.cancel_delete_button.${i + 1}`}
-                          >
-                            Cancel
-                          </SecondaryButton>
-                        </>
-                      ) : (
+                    {canEdit ? (
+                      <div className="flex flex-wrap items-center gap-2">
                         <SecondaryButton
                           type="button"
-                          onClick={() => setConfirmingId(product.id)}
-                          data-ocid={`admin.products.delete_button.${i + 1}`}
-                          className="text-destructive hover:bg-destructive/10"
+                          onClick={() => {
+                            setStateErrorId(null);
+                            setProductState.mutate(
+                              {
+                                id: product.id,
+                                state: isPublished
+                                  ? PublishState.draft
+                                  : PublishState.published,
+                              },
+                              {
+                                onError: () => setStateErrorId(product.id),
+                              },
+                            );
+                          }}
+                          disabled={setProductState.isPending}
+                          data-ocid={`admin.products.publish_toggle.${i + 1}`}
                         >
-                          <Trash2 aria-hidden="true" className="h-4 w-4" />
-                          Delete
+                          {isPublished ? "Unpublish" : "Publish"}
                         </SecondaryButton>
-                      )}
-                    </div>
+                        <SecondaryButton
+                          type="button"
+                          onClick={() => {
+                            createProduct.reset();
+                            updateProduct.reset();
+                            setCreating(false);
+                            setEditing(product);
+                          }}
+                          data-ocid={`admin.products.edit_button.${i + 1}`}
+                        >
+                          <Pencil aria-hidden="true" className="h-4 w-4" />
+                          Edit
+                        </SecondaryButton>
+                        {confirmingId === product.id ? (
+                          <>
+                            <SecondaryButton
+                              type="button"
+                              onClick={() => {
+                                setDeleteErrorId(null);
+                                deleteProduct.mutate(product.id, {
+                                  onError: () => setDeleteErrorId(product.id),
+                                  onSettled: () => setConfirmingId(null),
+                                });
+                              }}
+                              disabled={deleteProduct.isPending}
+                              data-ocid={`admin.products.confirm_delete_button.${i + 1}`}
+                              className="border-destructive/50 text-destructive hover:bg-destructive/10"
+                            >
+                              Confirm delete
+                            </SecondaryButton>
+                            <SecondaryButton
+                              type="button"
+                              onClick={() => setConfirmingId(null)}
+                              disabled={deleteProduct.isPending}
+                              data-ocid={`admin.products.cancel_delete_button.${i + 1}`}
+                            >
+                              Cancel
+                            </SecondaryButton>
+                          </>
+                        ) : (
+                          <SecondaryButton
+                            type="button"
+                            onClick={() => setConfirmingId(product.id)}
+                            data-ocid={`admin.products.delete_button.${i + 1}`}
+                            className="text-destructive hover:bg-destructive/10"
+                          >
+                            <Trash2 aria-hidden="true" className="h-4 w-4" />
+                            Delete
+                          </SecondaryButton>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
 
                   {setProductState.isError && stateErrorId === product.id ? (

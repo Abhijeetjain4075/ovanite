@@ -1,15 +1,17 @@
 import { Fingerprint, Loader2, LogIn, ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Container } from "@/components/layout/Container";
 import { PageMeta } from "@/components/layout/PageMeta";
 import { Button } from "@/components/ui/button";
 import { useIdentity } from "@/hooks/useIdentity";
 
-export const CANONICAL_OVANITE_ORIGIN = "https://ovanite.vercel.app";
+import { currentPublicOrigin } from "@/lib/seo";
+
+export const CANONICAL_OVANITE_ORIGIN = currentPublicOrigin();
 
 export function isCanonicalOvaniteOrigin(origin: string): boolean {
-  return origin === CANONICAL_OVANITE_ORIGIN;
+  return origin === currentPublicOrigin();
 }
 
 type IdentityCheckProps = {
@@ -42,6 +44,11 @@ export default function IdentityCheck({
   const isAnonymousIdentity = principalObject?.isAnonymous() ?? false;
   // Never present the anonymous principal as a valid owner candidate.
   const principal = isAnonymousIdentity ? undefined : principalObject?.toText();
+
+  useEffect(() => {
+    void principal;
+    setCopyState("idle");
+  }, [principal]);
 
   async function copyPrincipal() {
     if (!principal || !navigator.clipboard?.writeText) {

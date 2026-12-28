@@ -96,6 +96,60 @@ function refusalHeaders(origin) {
   };
 }
 
+const PUBLIC_POST_PATHS = new Set([
+  "/api/intake",
+  "/api/intake/status",
+  "/api/careers/applications",
+  "/api/careers/status",
+]);
+
+const SECURITY_HEADERS = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "cross-origin-resource-policy": "same-origin",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+};
+
+let warnedMissingRateSalt = false;
+
+function resolveRateSalt(env) {
+  const configured = typeof env.RATE_SALT === "string" ? env.RATE_SALT.trim() : "";
+  if (configured) return configured;
+  const isTest =
+    typeof globalThis.process !== "undefined" &&
+    globalThis.process?.env?.NODE_ENV === "test";
+  if (isTest || env.ALLOW_DEFAULT_RATE_SALT === "1") {
+    if (!isTest && !warnedMissingRateSalt) {
+      warnedMissingRateSalt = true;
+      console.warn(JSON.stringify({ level: "warn", event: "intake_rate_salt_unset" }));
+    }
+    return "ovanite-intake";
+  }
+  const error = new Error("RATE_SALT is required in production.");
+  error.code = "rate_salt_missing";
+  throw error;
+}
+
+function applyCors(response, cors, refusal, allowlisted) {
+  const headers = allowlisted
+    ? cors
+    : response.status === 403
+      ? refusal
+      : {};
+  for (const [header, value] of Object.entries(headers)) {
+    response.headers.set(header, value);
+  }
+  return response;
+}
+
+function methodNotAllowedPlain(allow) {
+  return new Response("Method Not Allowed", {
+    status: 405,
+    headers: { allow, ...SECURITY_HEADERS },
+  });
+}
+
 /** Narrow R2 surface the contract needs: put, get, delete. */
 function createR2Attachments(bucket) {
   return {
@@ -127,41 +181,27 @@ export { allowedOrigins, corsHeaders, refusalHeaders };
 function adminPageResponse(url, request) {
   if (url.pathname === "/admin" || url.pathname === "/admin/") {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { allow: "GET", "cache-control": "no-store" },
-      });
+      return methodNotAllowedPlain("GET");
     }
     return new Response(ADMIN_PAGE_HTML, {
       status: 200,
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
         "x-frame-options": "DENY",
         "content-security-policy": ADMIN_PAGE_CSP,
-        "cross-origin-resource-policy": "same-origin",
-        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        ...SECURITY_HEADERS,
       },
     });
   }
   if (url.pathname === "/admin/assets/admin.js") {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { allow: "GET", "cache-control": "no-store" },
-      });
+      return methodNotAllowedPlain("GET");
     }
     return new Response(ADMIN_PAGE_JS, {
       status: 200,
       headers: {
         "content-type": "text/javascript; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
-        "cross-origin-resource-policy": "same-origin",
-        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        ...SECURITY_HEADERS,
       },
     });
   }
@@ -170,79 +210,51 @@ function adminPageResponse(url, request) {
     url.pathname === "/admin/recruitment/"
   ) {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { allow: "GET", "cache-control": "no-store" },
-      });
+      return methodNotAllowedPlain("GET");
     }
     return new Response(RECRUITMENT_PAGE_HTML, {
       status: 200,
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
         "x-frame-options": "DENY",
         "content-security-policy": RECRUITMENT_PAGE_CSP,
-        "cross-origin-resource-policy": "same-origin",
-        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        ...SECURITY_HEADERS,
       },
     });
   }
   if (url.pathname === "/admin/assets/recruitment.js") {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { allow: "GET", "cache-control": "no-store" },
-      });
+      return methodNotAllowedPlain("GET");
     }
     return new Response(RECRUITMENT_PAGE_JS, {
       status: 200,
       headers: {
         "content-type": "text/javascript; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
-        "cross-origin-resource-policy": "same-origin",
-        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        ...SECURITY_HEADERS,
       },
     });
   }
   if (url.pathname === "/admin/assets/recruitment.css") {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { allow: "GET", "cache-control": "no-store" },
-      });
+      return methodNotAllowedPlain("GET");
     }
     return new Response(RECRUITMENT_PAGE_CSS, {
       status: 200,
       headers: {
         "content-type": "text/css; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
-        "cross-origin-resource-policy": "same-origin",
-        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        ...SECURITY_HEADERS,
       },
     });
   }
   if (url.pathname === "/admin/assets/admin.css") {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { allow: "GET", "cache-control": "no-store" },
-      });
+      return methodNotAllowedPlain("GET");
     }
     return new Response(ADMIN_PAGE_CSS, {
       status: 200,
       headers: {
         "content-type": "text/css; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
-        "cross-origin-resource-policy": "same-origin",
-        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        ...SECURITY_HEADERS,
       },
     });
   }
@@ -256,22 +268,25 @@ export default {
     const origin = request.headers.get("origin");
     const allowlisted = !origin || allowlist.includes(origin);
     const cors = corsHeaders(origin, allowlist);
-    // The preflight completes and the refusal is then readable, which is why the
-    // handler checks the origin before reading a body.
+    // Refusal CORS headers apply only to public POST endpoints and their
+    // preflight OPTIONS requests, never to GET, 404, 503 or /api/admin/*.
     const refusal = allowlisted ? {} : refusalHeaders(origin);
     const requestId = crypto.randomUUID();
 
     if (request.method === "OPTIONS") {
+      const headers = allowlisted
+        ? cors
+        : PUBLIC_POST_PATHS.has(url.pathname)
+          ? refusal
+          : {};
       return new Response(null, {
         status: 204,
-        headers: allowlisted ? cors : refusal,
+        headers: { ...SECURITY_HEADERS, ...headers },
       });
     }
 
     const staticAdmin = adminPageResponse(url, request);
-    if (staticAdmin) {
-      if (request.method !== "OPTIONS") return staticAdmin;
-    }
+    if (staticAdmin) return staticAdmin;
 
     if (!env.DB) {
       return Response.json(
@@ -279,8 +294,8 @@ export default {
         {
           status: 503,
           headers: {
-            ...(allowlisted ? cors : refusal),
-            "cache-control": "no-store",
+            ...(allowlisted ? cors : {}),
+            ...SECURITY_HEADERS,
           },
         },
       );
@@ -328,13 +343,21 @@ export default {
       adminAuth = null;
     }
 
+    const rateSalt = resolveRateSalt(env);
+    const trustForwardedFor = String(env.TRUST_X_FORWARDED_FOR ?? "").trim() === "1";
+    const trimmedToken =
+      typeof env.INTAKE_ADMIN_TOKEN === "string"
+        ? env.INTAKE_ADMIN_TOKEN.trim()
+        : undefined;
+
     const operatorDeps = {
       store,
       attachments,
       mirror,
       storeName: "d1",
-      token: env.INTAKE_ADMIN_TOKEN,
-      rateSalt: env.RATE_SALT ?? "ovanite-intake",
+      token: trimmedToken,
+      rateSalt,
+      trustForwardedFor,
       now: Date.now(),
       requestId,
       // Only present when the runtime can keep the isolate alive after the
@@ -355,7 +378,8 @@ export default {
       store: recruitmentStore,
       attachments,
       now: Date.now(),
-      rateSalt: env.RATE_SALT ?? "ovanite-intake",
+      rateSalt,
+      trustForwardedFor,
       allowedOrigins: allowlist,
       requestId,
     };
@@ -380,7 +404,7 @@ export default {
         }
         return Response.json(
           { ok: true, store: "d1", mirror: mirrorState },
-          { headers: { ...cors, "cache-control": "no-store" } },
+          { headers: { ...cors, ...SECURITY_HEADERS } },
         );
       }
 
@@ -416,7 +440,7 @@ export default {
       if (url.pathname.startsWith("/api/admin/")) {
         return Response.json(
           { ok: false, error: "not_found" },
-          { status: 404, headers: { "cache-control": "no-store" } },
+          { status: 404, headers: { ...SECURITY_HEADERS } },
         );
       }
 
@@ -434,58 +458,34 @@ export default {
 
       if (url.pathname === "/api/careers/vacancies") {
         const response = await handlePublicVacancies(request, publicCareersDeps);
-        for (const [header, value] of Object.entries(
-          allowlisted ? cors : refusal,
-        )) {
-          response.headers.set(header, value);
-        }
-        return response;
+        return applyCors(response, cors, {}, allowlisted);
       }
 
       if (url.pathname.startsWith("/api/careers/vacancies/")) {
         const response = await handlePublicVacancyDetail(request, publicCareersDeps);
-        for (const [header, value] of Object.entries(
-          allowlisted ? cors : refusal,
-        )) {
-          response.headers.set(header, value);
-        }
-        return response;
+        return applyCors(response, cors, {}, allowlisted);
       }
 
       if (url.pathname === "/api/careers/applications") {
         const response = await handleApplicationSubmit(request, publicCareersDeps);
-        for (const [header, value] of Object.entries(
-          allowlisted ? cors : refusal,
-        )) {
-          response.headers.set(header, value);
-        }
-        return response;
+        return applyCors(response, cors, refusal, allowlisted);
       }
 
       if (url.pathname === "/api/careers/status") {
         const response = await handleApplicationStatus(request, publicCareersDeps);
-        for (const [header, value] of Object.entries(
-          allowlisted ? cors : refusal,
-        )) {
-          response.headers.set(header, value);
-        }
-        return response;
+        return applyCors(response, cors, refusal, allowlisted);
       }
 
       if (url.pathname === "/api/intake/status") {
         const response = await handleSubmissionStatus(request, {
           store,
           now: Date.now(),
-          rateSalt: env.RATE_SALT ?? "ovanite-intake",
+          rateSalt,
+          trustForwardedFor,
           allowedOrigins: allowlist,
           requestId,
         });
-        for (const [header, value] of Object.entries(
-          allowlisted ? cors : refusal,
-        )) {
-          response.headers.set(header, value);
-        }
-        return response;
+        return applyCors(response, cors, refusal, allowlisted);
       }
 
       if (url.pathname.startsWith("/api/intake/")) {
@@ -494,7 +494,7 @@ export default {
             { ok: false, error: "method_not_allowed" },
             {
               status: 405,
-              headers: { allow: "DELETE", "cache-control": "no-store" },
+              headers: { allow: "DELETE", ...SECURITY_HEADERS },
             },
           );
         }
@@ -510,17 +510,13 @@ export default {
                 attachments,
                 mirror,
                 now: Date.now(),
-                rateSalt: env.RATE_SALT ?? "ovanite-intake",
+                rateSalt,
+                trustForwardedFor,
                 allowedOrigins: allowlist,
                 requestId,
                 waitUntil: operatorDeps.waitUntil,
               });
-        for (const [header, value] of Object.entries(
-          allowlisted ? cors : refusal,
-        )) {
-          response.headers.set(header, value);
-        }
-        return response;
+        return applyCors(response, cors, request.method === "GET" ? {} : refusal, allowlisted);
       }
     } catch (error) {
       console.error(
@@ -537,8 +533,8 @@ export default {
         {
           status: 503,
           headers: {
-            ...(allowlisted ? cors : refusal),
-            "cache-control": "no-store",
+            ...(allowlisted ? cors : {}),
+            ...SECURITY_HEADERS,
           },
         },
       );
@@ -549,8 +545,8 @@ export default {
       {
         status: 404,
         headers: {
-          ...(allowlisted ? cors : refusal),
-          "cache-control": "no-store",
+          ...(allowlisted ? cors : {}),
+          ...SECURITY_HEADERS,
         },
       },
     );

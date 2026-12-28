@@ -1,13 +1,12 @@
 {
-  "overview": "The public website for Ovanite, a software company building thoughtful digital products, with a CMS-driven product showcase and contact and waitlist forms.",
+  "overview": "Ovanite's repository houses the public company website (React/Vite static frontend with optional Motoko ICP backend canister), the Cloudflare Worker intake and careers/recruitment service (D1/R2 with optional Supabase mirror), and the separately deployed participant evaluation portal (Express/tRPC/Drizzle/MySQL).",
   "features": [
-    "Home page with hero, philosophy, products in development, approach, about, FAQs and closing CTA",
-    "Products page that automatically shows products published from the admin CMS",
-    "About, Contact, Waitlist, Thank You, Privacy, Terms and a custom 404 page",
-    "Contact and waitlist forms with validation, loading, success and error states",
-    "Duplicate submission protection with an already received message",
-    "Responsive navigation, breadcrumbs and a consistent footer on every page",
-    "Admin CMS for products, FAQs, site copy, submissions and team"
+    "Public website with home, philosophy, products, about, contact, waitlist, thank-you, privacy, terms, and custom 404 routes",
+    "Careers and recruitment pages (/careers, /careers/:slug, /careers/:slug/apply, /careers/status) backed by the intake Worker",
+    "Cloudflare Worker intake service (services/intake) using D1 and R2, owner TOTP recruitment dashboard (/admin/recruitment), and optional Supabase mirror",
+    "Separately deployed participant portal (apps/participant-portal) with Express/tRPC, Drizzle/MySQL migrations, audit hash chain, and automated static assessment workflow",
+    "Motoko ICP backend canister (src/backend) with principal-bound owner bootstrap, fail-closed public submission/analytics gates, and admin CMS for products, FAQs, and site copy",
+    "Automated CI gates for frontend, backend, participant portal, intake service, secret/history scanning, SBOM generation, backups, alerting, and load testing"
   ],
   "category": "company-website",
   "tags": [
@@ -15,7 +14,13 @@
     "marketing-site",
     "cms",
     "products",
-    "waitlist"
+    "waitlist",
+    "careers",
+    "recruitment",
+    "participant-portal",
+    "intake-service",
+    "icp",
+    "motoko"
   ],
-  "last_updated": "2026-09-18T09:07:15.286Z"
+  "last_updated": "2026-12-28T04:00:00.000Z"
 }

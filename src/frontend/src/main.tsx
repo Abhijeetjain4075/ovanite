@@ -26,7 +26,17 @@ declare global {
   }
 }
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: (failureCount, error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/unauthor|forbidden/i.test(message)) return false;
+        return failureCount < 2;
+      },
+    },
+  },
+});
 
 function renderApplication(root: HTMLElement) {
   ReactDOM.createRoot(root).render(
@@ -56,20 +66,49 @@ async function start(): Promise<void> {
 
   let config: RuntimeConfig = {};
   let problems: string[];
+  let loadFailed = false;
   try {
     config = await loadRuntimeConfig();
     problems = findRuntimeConfigProblems(config);
   } catch (error) {
+    loadFailed = true;
     problems = [
       error instanceof Error
         ? error.message
         : `${RUNTIME_CONFIG_PATH} could not be loaded.`,
     ];
   }
-  setRuntimeConfig(config);
-
   if (problems.length > 0) {
-    markRuntimeConfigDegraded(problems, { local });
+    const backendHasProblem =
+      loadFailed ||
+      problems.some(
+        (problem) =>
+          problem.startsWith("backend_host") ||
+          problem.startsWith("backend_canister_id"),
+      );
+    const badKeys = new Set<string>();
+    if (backendHasProblem) {
+      badKeys.add("backend_host");
+      badKeys.add("backend_canister_id");
+    }
+    for (const key of [
+      "ii_derivation_origin",
+      "storage_gateway_url",
+      "intake_api_origin",
+    ]) {
+      if (loadFailed || problems.some((problem) => problem.startsWith(key))) {
+        badKeys.add(key);
+      }
+    }
+    const sanitized: RuntimeConfig = Object.create(null) as RuntimeConfig;
+    for (const [key, value] of Object.entries(config)) {
+      if (badKeys.has(key)) continue;
+      sanitized[key] = value;
+    }
+    setRuntimeConfig(badKeys.size > 0 ? sanitized : config);
+    markRuntimeConfigDegraded(problems, { local, fatal: loadFailed });
+  } else {
+    setRuntimeConfig(config);
   }
 
   renderApplication(root);

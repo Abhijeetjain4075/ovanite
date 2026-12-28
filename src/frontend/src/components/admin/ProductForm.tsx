@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { productImageUrlError } from "@/lib/productImageUrl";
+import { safeProductLink } from "@/lib/productLink";
 import type { Product, ProductInput } from "@/types/content";
 
 type ProductFormProps = {
@@ -17,16 +18,19 @@ type ProductFormProps = {
   errorMessage?: string;
 };
 
+const MAX_NAME_LENGTH = 120;
+const MAX_DESCRIPTION_LENGTH = 1000;
+const MAX_URL_LENGTH = 2048;
+
 function parseSortOrder(value: string): bigint {
-  const parsed = Number.parseInt(value, 10);
-  if (Number.isNaN(parsed) || parsed < 0) return 0n;
-  return BigInt(parsed);
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return 0n;
+  return BigInt(trimmed);
 }
 
 /**
  * Create/edit form for a product. Independent deployments use public HTTPS
- * image URLs. File uploads remain disabled until a native storage gateway has
- * been deployed and its access, size, and lifecycle controls have been tested.
+ * image URLs.
  */
 export function ProductForm({
   product,
@@ -43,10 +47,28 @@ export function ProductForm({
   const [sortOrder, setSortOrder] = useState(
     product ? String(product.sortOrder) : "0",
   );
-  const nameError = name.trim() === "" ? "A product name is required." : null;
-  const descriptionError =
-    description.trim() === "" ? "A description is required." : null;
+  const [submitted, setSubmitted] = useState(false);
 
+  const rawNameError =
+    name.trim() === ""
+      ? "A product name is required."
+      : name.trim().length > MAX_NAME_LENGTH
+        ? `Name must be ${MAX_NAME_LENGTH} characters or fewer.`
+        : null;
+  const rawDescriptionError =
+    description.trim() === ""
+      ? "A description is required."
+      : description.trim().length > MAX_DESCRIPTION_LENGTH
+        ? `Description must be ${MAX_DESCRIPTION_LENGTH} characters or fewer.`
+        : null;
+  const rawLinkError =
+    link.trim() !== "" && safeProductLink(link) === null
+      ? "Enter a valid HTTPS product link without embedded credentials."
+      : null;
+
+  const nameError = submitted ? rawNameError : null;
+  const descriptionError = submitted ? rawDescriptionError : null;
+  const linkError = submitted || link.trim() !== "" ? rawLinkError : null;
   const imageUrlError = productImageUrlError(imageUrl);
   const normalizedImageUrl = imageUrl.trim();
   const safeImageUrl =
@@ -56,11 +78,15 @@ export function ProductForm({
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (nameError || descriptionError || imageUrlError) return;
+    setSubmitted(true);
+    if (rawNameError || rawDescriptionError || rawLinkError || imageUrlError) {
+      return;
+    }
+    const normalizedLink = link.trim() ? (safeProductLink(link) ?? "") : "";
     onSubmit({
       name: name.trim(),
       description: description.trim(),
-      link: link.trim(),
+      link: normalizedLink,
       imageUrl: normalizedImageUrl,
       sortOrder: parseSortOrder(sortOrder),
     });
@@ -79,6 +105,7 @@ export function ProductForm({
         </Label>
         <Input
           id="product-name"
+          maxLength={MAX_NAME_LENGTH}
           value={name}
           onChange={(event) => setName(event.target.value)}
           aria-invalid={nameError ? true : undefined}
@@ -105,6 +132,7 @@ export function ProductForm({
         <Textarea
           id="product-description"
           rows={4}
+          maxLength={MAX_DESCRIPTION_LENGTH}
           value={description}
           onChange={(event) => setDescription(event.target.value)}
           aria-invalid={descriptionError ? true : undefined}
@@ -135,12 +163,25 @@ export function ProductForm({
             id="product-link"
             type="url"
             inputMode="url"
+            maxLength={MAX_URL_LENGTH}
             placeholder="https://"
             value={link}
             onChange={(event) => setLink(event.target.value)}
+            aria-invalid={linkError ? true : undefined}
+            aria-describedby={linkError ? "product-link-error" : undefined}
             data-ocid="admin.product.link_input"
             className="h-11 rounded-sm"
           />
+          {linkError ? (
+            <p
+              id="product-link-error"
+              role="alert"
+              data-ocid="admin.product.link_error"
+              className="mt-2 text-sm text-destructive"
+            >
+              {linkError}
+            </p>
+          ) : null}
         </div>
         <div>
           <Label htmlFor="product-sort-order" className="mb-2">
@@ -150,6 +191,7 @@ export function ProductForm({
             id="product-sort-order"
             type="number"
             min={0}
+            step={1}
             inputMode="numeric"
             value={sortOrder}
             onChange={(event) => setSortOrder(event.target.value)}
@@ -187,6 +229,7 @@ export function ProductForm({
               id="product-image-url"
               type="url"
               inputMode="url"
+              maxLength={MAX_URL_LENGTH}
               placeholder="https://cdn.example.com/product-logo.webp"
               value={imageUrl}
               onChange={(event) => {

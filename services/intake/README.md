@@ -84,15 +84,15 @@ value arrives from `/api/admin/*` after a session check.
 | Property | How it works |
 | --- | --- |
 | Who | Exactly one email: `ADMIN_EMAIL` (default `therealabhijeetjain@gmail.com`). Any other email is refused with the same `401` as a wrong code |
-| Sign-in | Owner email + a 6-digit RFC 6238 code on a 30-second time step. The current step and the two adjacent steps are accepted for clock skew (about 90 seconds of validity in total). The code is derived from `ADMIN_TOTP_SECRET` when set, otherwise from `INTAKE_ADMIN_TOKEN`; the secret never reaches the browser |
+| Sign-in | Owner email + a 6-digit RFC 6238 code on a 30-second time step. The current step and the two adjacent steps are accepted for clock skew (about 90 seconds of validity in total). A dedicated `ADMIN_TOTP_SECRET` (base32, ≥ 16 bytes decoded) is required by default; derivation from `INTAKE_ADMIN_TOKEN` is disabled unless `ALLOW_TOKEN_DERIVED_TOTP=1` is explicitly set. The secret never reaches the browser |
 | Local code | `node services/intake/scripts/admin-code.mjs --token-file ~/.config/ovanite/intake-admin-token` prints the current code. The token is never sent to the service |
-| Session | 256-bit random token in an `HttpOnly; Secure; SameSite=Strict; Max-Age=28800` `__Host-ovanite_admin` cookie, 8-hour absolute expiry. Only its SHA-256 digest is stored in D1. Staff/reviewer sessions use the same cookie with a 12-hour expiry; only an `owner`-role session can use `/admin` and the owner `/api/admin/*` routes |
+| Session | 256-bit random token in an `HttpOnly; Secure; SameSite=Strict; Max-Age=28800` `__Host-ovanite_admin` cookie, 8-hour absolute expiry. Only its SHA-256 digest is stored in D1. Staff/reviewer sessions use the same cookie with a 12-hour expiry; only an explicit `owner`-role session can use `/admin` and the owner `/api/admin/*` routes |
 | Replay | Each TOTP time step is accepted once; the last accepted step is kept in D1, so a code from a used or older step fails even while its 30-second window is open |
 | Sign-out | `POST /api/admin/logout` requires a valid session plus the origin and custom header; it revokes that session and clears the cookie |
 | Guessing | 10 failed sign-ins per client per 5 minutes, then `429` with `retry-after` |
 | CSRF | Every mutating call must be same-origin and carry `x-ovanite-admin: 1`; the cookie is `SameSite=Strict` and never accepted cross-origin |
 | Separation | Admin routes never accept the operator bearer token; operator routes never accept the session cookie |
-| Page hardening | Strict CSP (`script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'`), no inline script, `X-Frame-Options: DENY`, no `innerHTML` with data |
+| Page hardening | Strict CSP (`script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'`), no inline script or style, `X-Frame-Options: DENY`, no `innerHTML` with data |
 
 The console lists submissions newest first with name, email, project, stack,
 link, message, stage and each file. The owner can open a file (text/JSON preview
@@ -103,9 +103,9 @@ owner email, time) and is mirrored to Supabase best-effort. The submitter sees
 the decision on `/participants/status` in the public site after a matching
 reference and email check.
 
-Without `ADMIN_TOTP_SECRET` or a 32+ character `INTAKE_ADMIN_TOKEN`, `/admin`
-renders but every API route answers `404`: a misconfigured deployment exposes
-nothing.
+Without `ADMIN_TOTP_SECRET` (or `INTAKE_ADMIN_TOKEN` with
+`ALLOW_TOKEN_DERIVED_TOTP=1`), `/admin` renders without pre-filling an email
+and every API route answers `404`: a misconfigured deployment exposes nothing.
 
 ## Where a submission goes, and how to get it
 
@@ -421,15 +421,22 @@ Submissions contain personal data: retention and deletion follow
 | `DB` | yes | D1 binding; `schema.sql` is applied idempotently on first request |
 | `FILES` | for attachments | R2 binding; without it a submission carrying files is refused with `503` |
 | `ALLOWED_ORIGINS` | recommended | Comma-separated browser origins; defaults to `https://ovanite.vercel.app` |
-| `RATE_SALT` | recommended | Salt for the IP digest |
+| `RATE_SALT` | required in production | High-entropy secret salt for the IP digest; avoid weak/predictable values and keep it out of source control |
+| `TRUST_X_FORWARDED_FOR` | optional | Only enable (`1`) when running behind a trusted reverse proxy that strips client-supplied `X-Forwarded-For` headers; otherwise only `CF-Connecting-IP` is used for rate-limit keys |
 | `INTAKE_ADMIN_TOKEN` | required to retrieve | ≥ 32 characters; enables the operator read path, attachments and `/api/status`. Without it those routes answer `404` on purpose, so a misconfigured deployment exposes nothing |
 | `SUPABASE_URL` | optional | Project origin, e.g. `https://abcdefghijklmnop.supabase.co`; enables the off-host copy |
 | `SUPABASE_SERVICE_ROLE_KEY` | with `SUPABASE_URL` | Service-role key, server-side only; it bypasses RLS |
 | `SUPABASE_BUCKET` | optional | Object bucket for the copy; default `intake-attachments` |
 | `SUPABASE_MIRROR_QUOTA_BYTES` | optional | Stop copying objects above this many bytes; default `838860800` (800 MiB) |
 | `SUPABASE_MIRROR` | optional | `off` disables the copy while keeping the configuration |
-| `ADMIN_EMAIL` | optional | The one email allowed into `/admin`; default `therealabhijeetjain@gmail.com`. An invalid value disables the console |
-| `ADMIN_TOTP_SECRET` | optional | Base32 secret for an authenticator app (≥ 16 bytes decoded). When unset, the console code is derived from `INTAKE_ADMIN_TOKEN` |
+| `ADMIN_EMAIL` | optional | The one email allowed into `/admin`; default `therealabhijeetjain@gmail.com`. An invalid value disables the console. The login UI never pre-fills the email |
+| `ADMIN_TOTP_SECRET` | recommended (required unless opted out) | Base32 secret for an authenticator app (≥ 16 bytes decoded) |
+| `ALLOW_TOKEN_DERIVED_TOTP` | optional (default off) | Set to `1` only for legacy compatibility to derive the TOTP secret from `INTAKE_ADMIN_TOKEN` when `ADMIN_TOTP_SECRET` is unset. Keep unset in production so bearer-token compromise cannot compromise owner MFA |
+
+Audit and pagination notes:
+- `GET /api/admin/careers/audit` accepts `limit` (1–500, default 100), `offset` (0–1,000,000), and `verify=1` (checks sequential `seq`, JSON payload validity, and hash-chain continuity).
+- `POST /api/admin/careers/export` paginates across all records in chunks of 200 (up to 20,000 records, reporting `truncated: true` if hit).
+- Plan audit-row retention in `rec_audit_event` alongside [`docs/operations/backup-and-retention.md`](../../docs/operations/backup-and-retention.md); never truncate or delete mid-chain rows without re-anchoring an off-host export, because `verifyAudit()` flags sequence gaps.
 
 Set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` together. A half-configured
 pair is logged as `intake_mirror_config_incomplete` and the service runs without

@@ -67,6 +67,9 @@ export function buildRuntimeConfig(env = process.env) {
       if (parsed.toText() !== backendCanisterId) {
         throw new Error("Canister ID must use its canonical lowercase textual form.");
       }
+      if (backendCanisterId === "aaaaa-aa" || backendCanisterId === "2vxsx-fae") {
+        throw new Error("Management and anonymous principals cannot be used as the backend canister ID.");
+      }
     } catch (error) {
       throw new Error(
         "The backend canister ID must be a valid canonical Internet Computer principal.",
@@ -95,15 +98,22 @@ export function buildRuntimeConfig(env = process.env) {
       })
     : PLACEHOLDER;
 
+  const isProductionVercel = env.VERCEL_ENV === "production";
+  const publicFormsExplicitlyDisabled =
+    typeof env.OVANITE_PUBLIC_FORMS_ENABLED === "string" &&
+    env.OVANITE_PUBLIC_FORMS_ENABLED.trim().toLowerCase() === "false";
+
   const intakeOriginRaw = clean(env.OVANITE_INTAKE_API_ORIGIN);
-  const intakeApiOrigin = intakeOriginRaw
-    ? validateHttpsUrl(intakeOriginRaw, "OVANITE_INTAKE_API_ORIGIN", {
-        originOnly: true,
-        allowLocalHttp: !isDeployedBuild,
-      })
-    : isDeployedBuild
-      ? DEFAULT_INTAKE_ORIGIN
-      : PLACEHOLDER;
+  const intakeApiOrigin = publicFormsExplicitlyDisabled
+    ? PLACEHOLDER
+    : intakeOriginRaw
+      ? validateHttpsUrl(intakeOriginRaw, "OVANITE_INTAKE_API_ORIGIN", {
+          originOnly: true,
+          allowLocalHttp: !isDeployedBuild,
+        })
+      : isProductionVercel
+        ? DEFAULT_INTAKE_ORIGIN
+        : PLACEHOLDER;
 
   return {
     backend_host: backendHost,
@@ -150,9 +160,30 @@ export function findDeployabilityProblems(config) {
     try {
       if (Principal.fromText(config.backend_canister_id).toText() !== config.backend_canister_id) {
         problems.push("backend_canister_id must use its canonical lowercase textual form.");
+      } else if (config.backend_canister_id === "aaaaa-aa" || config.backend_canister_id === "2vxsx-fae") {
+        problems.push("backend_canister_id must not be the management or anonymous principal.");
       }
     } catch {
       problems.push("backend_canister_id must be a valid Internet Computer principal.");
+    }
+  }
+
+  for (const [key, originOnly] of [
+    ["ii_derivation_origin", true],
+    ["storage_gateway_url", false],
+    ["intake_api_origin", true],
+  ]) {
+    const value = config[key];
+    if (!value || value === PLACEHOLDER) continue;
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+        problems.push(`${key} must use HTTPS without embedded credentials.`);
+      } else if (originOnly && (parsed.origin !== value || parsed.pathname !== "/" || parsed.search || parsed.hash)) {
+        problems.push(`${key} must be an HTTPS origin only.`);
+      }
+    } catch {
+      problems.push(`${key} must be a valid absolute URL.`);
     }
   }
 

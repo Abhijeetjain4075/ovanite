@@ -21,7 +21,12 @@ import { resolveTotpSecret, stepFor, totp } from "../src/totp.js";
 
 function argument(argv, name) {
   const index = argv.indexOf(name);
-  return index === -1 ? undefined : argv[index + 1];
+  if (index === -1) return undefined;
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`Option ${name} requires a value.`);
+  }
+  return value;
 }
 
 const argv = process.argv.slice(2);
@@ -34,6 +39,7 @@ try {
   const secret = await resolveTotpSecret({
     totpSecret: process.env.ADMIN_TOTP_SECRET,
     token,
+    allowTokenDerived: process.env.ALLOW_TOKEN_DERIVED_TOTP === "1",
   });
   const now = Date.now();
   const code = await totp(secret, now);
@@ -46,13 +52,19 @@ try {
   );
   if (argv.includes("--watch")) {
     let lastStep = stepFor(now, step);
-    setInterval(async () => {
-      const current = Date.now();
-      const currentStep = stepFor(current, step);
-      if (currentStep === lastStep) return;
-      lastStep = currentStep;
-      const next = await totp(secret, current);
-      console.log(next);
+    setInterval(() => {
+      void (async () => {
+        const current = Date.now();
+        const currentStep = stepFor(current, step);
+        if (currentStep === lastStep) return;
+        lastStep = currentStep;
+        const next = await totp(secret, current);
+        console.log(next);
+      })().catch((error) => {
+        console.error(
+          error instanceof Error ? error.message : "Could not derive next code.",
+        );
+      });
     }, 1000).unref();
   }
 } catch (error) {

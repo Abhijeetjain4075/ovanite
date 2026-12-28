@@ -51,9 +51,10 @@ export function ConsentBanner() {
           <div className="max-w-2xl">
             <p className="eyebrow text-muted-foreground">Privacy</p>
             <p className="mt-2 text-sm leading-relaxed text-foreground">
-              Page-view analytics is currently disabled. No page views are being
-              recorded by Ovanite. This notice will be updated before any
-              analytics collection is enabled.
+              Ovanite offers optional, anonymous page-view counting to
+              understand which pages are read. No advertising cookies or
+              cross-site trackers are used. Accept to allow aggregate route
+              counts, or decline to disable them.
             </p>
           </div>
 

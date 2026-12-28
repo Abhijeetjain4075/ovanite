@@ -13,25 +13,123 @@ rules:
     languages: [javascript, typescript]
     severity: ERROR
     message: The Function constructor compiles strings as executable code.
-    pattern: new Function(...)
+    pattern-either:
+      - pattern: new Function(...)
+      - pattern: Function(...)
+
+  - id: ovanite-js-indirect-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Indirect eval executes strings as code in the global scope.
+    pattern: (0, eval)(...)
+
+  - id: ovanite-js-timer-string
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Passing a string to setTimeout or setInterval evaluates code dynamically.
+    pattern-either:
+      - pattern: setTimeout("...", ...)
+      - pattern: setInterval("...", ...)
+      - pattern: setTimeout(`...`, ...)
+      - pattern: setInterval(`...`, ...)
 
   - id: ovanite-js-innerhtml
     languages: [javascript, typescript]
     severity: WARNING
     message: Assigning innerHTML can introduce cross-site scripting when input is not trusted.
-    pattern: $ELEMENT.innerHTML = $VALUE
+    pattern-either:
+      - pattern: $ELEMENT.innerHTML = $VALUE
+      - pattern: $ELEMENT.innerHTML += $VALUE
 
   - id: ovanite-js-outerhtml
     languages: [javascript, typescript]
     severity: WARNING
     message: Assigning outerHTML can introduce cross-site scripting when input is not trusted.
-    pattern: $ELEMENT.outerHTML = $VALUE
+    pattern-either:
+      - pattern: $ELEMENT.outerHTML = $VALUE
+      - pattern: $ELEMENT.outerHTML += $VALUE
+
+  - id: ovanite-js-insert-adjacent-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: insertAdjacentHTML can introduce cross-site scripting when input is not trusted.
+    pattern: $ELEMENT.insertAdjacentHTML($POS, $HTML)
+
+  - id: ovanite-react-dangerously-set-inner-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: dangerouslySetInnerHTML bypasses React escaping and can introduce cross-site scripting.
+    pattern-either:
+      - pattern: 'dangerouslySetInnerHTML={{...}}'
+      - pattern: 'dangerouslySetInnerHTML={$VALUE}'
 
   - id: ovanite-js-document-write
     languages: [javascript, typescript]
     severity: WARNING
-    message: document.write can inject untrusted markup into the page.
-    pattern: document.write(...)
+    message: document.write/writeln can inject untrusted markup into the page.
+    pattern-either:
+      - pattern: document.write(...)
+      - pattern: document.writeln(...)
+
+  - id: ovanite-js-postmessage-wildcard
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: postMessage with targetOrigin "*" can leak sensitive messages to untrusted origins.
+    pattern: $TARGET.postMessage($MSG, "*")
+
+  - id: ovanite-js-child-process-exec
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Shell command execution via exec/execSync/execFile or spawn risks command injection.
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: child_process.execSync(...)
+      - pattern: child_process.execFile(...)
+      - pattern: child_process.execFileSync(...)
+      - pattern: exec(...)
+      - pattern: execSync(...)
+      - pattern: 'execFile(..., {..., shell: true, ...})'
+      - pattern: 'execFileSync(..., {..., shell: true, ...})'
+      - pattern: 'spawn(..., {..., shell: true, ...})'
+      - pattern: 'spawnSync(..., {..., shell: true, ...})'
+      - pattern: spawn(...)
+      - pattern: spawnSync(...)
+
+  - id: ovanite-js-sql-concat
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Constructing SQL queries with template interpolation or concatenation can enable SQL injection; use parameterized queries.
+    pattern-either:
+      - pattern: '$DB.query(`SELECT ... ${...} ...`, ...)'
+      - pattern: '$DB.query(`INSERT ... ${...} ...`, ...)'
+      - pattern: '$DB.query(`UPDATE ... ${...} ...`, ...)'
+      - pattern: '$DB.query(`DELETE ... ${...} ...`, ...)'
+      - pattern: '$DB.execute(`SELECT ... ${...} ...`, ...)'
+      - pattern: '$DB.query("SELECT " + $VALUE, ...)'
+      - pattern: '$DB.query("INSERT " + $VALUE, ...)'
+      - pattern: '$DB.query("UPDATE " + $VALUE, ...)'
+      - pattern: '$DB.query("DELETE " + $VALUE, ...)'
+      - pattern: '$DB.execute("SELECT " + $VALUE, ...)'
+
+  - id: ovanite-js-ssrf-fetch
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Review dynamic URLs passed to fetch/http.request for SSRF and missing allowlist/IP checks.
+    pattern-either:
+      - pattern: fetch($REQ.query.$FIELD, ...)
+      - pattern: fetch($REQ.body.$FIELD, ...)
+      - pattern: 'fetch(`http://${...}...`, ...)'
+      - pattern: 'fetch(`https://${...}...`, ...)'
+
+  - id: ovanite-js-path-traversal
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Passing request-derived values directly to filesystem APIs can allow path traversal.
+    pattern-either:
+      - pattern: fs.readFile($REQ.query.$FIELD, ...)
+      - pattern: fs.readFile($REQ.params.$FIELD, ...)
+      - pattern: fs.readFileSync($REQ.query.$FIELD, ...)
+      - pattern: fs.readFileSync($REQ.params.$FIELD, ...)
 
   - id: ovanite-python-eval
     languages: [python]
@@ -53,6 +151,23 @@ rules:
       - pattern: pickle.loads(...)
       - pattern: pickle.load(...)
 
+  - id: ovanite-python-marshal
+    languages: [python]
+    severity: ERROR
+    message: Deserializing untrusted marshal data is unsafe.
+    pattern-either:
+      - pattern: marshal.loads(...)
+      - pattern: marshal.load(...)
+
+  - id: ovanite-python-yaml-load
+    languages: [python]
+    severity: ERROR
+    message: yaml.load/unsafe_load without SafeLoader can execute arbitrary code; use yaml.safe_load.
+    pattern-either:
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.load(...)
+    pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+
   - id: ovanite-python-subprocess-shell
     languages: [python]
     severity: ERROR
@@ -65,6 +180,20 @@ rules:
     message: os.system runs a command through the shell and can execute injected commands.
     pattern: os.system(...)
 
+  - id: ovanite-python-os-popen
+    languages: [python]
+    severity: ERROR
+    message: os.popen runs a command through the shell and can execute injected commands.
+    pattern: os.popen(...)
+
+  - id: ovanite-python-sql-format
+    languages: [python]
+    severity: WARNING
+    message: Formatting SQL strings can introduce SQL injection; use bound parameters.
+    pattern-either:
+      - pattern: $CUR.execute(f"SELECT ...")
+      - pattern: $CUR.execute("SELECT ...".format(...))
+
   - id: ovanite-go-exec-command
     languages: [go]
     severity: WARNING
@@ -76,3 +205,4 @@ rules:
     severity: WARNING
     message: Review process execution for untrusted input.
     pattern: Runtime.getRuntime().exec(...)
+

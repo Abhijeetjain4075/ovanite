@@ -8,12 +8,21 @@ import {
   renderWithProviders,
 } from "@/test/utils";
 
-const { useActorMock } = vi.hoisted(() => ({ useActorMock: vi.fn() }));
+const { useActorMock, identityState } = vi.hoisted(() => ({
+  useActorMock: vi.fn(),
+  identityState: { isAuthenticated: false },
+}));
 
 vi.mock("@caffeineai/core-infrastructure", () => ({
+  InternetIdentityProvider: ({ children }: { children: unknown }) => children,
   useActor: useActorMock,
   useInternetIdentity: () => ({
-    isAuthenticated: false,
+    isAuthenticated: identityState.isAuthenticated,
+    identity: identityState.isAuthenticated
+      ? {
+          getPrincipal: () => ({ toText: () => "ryjl3-tyaaa-aaaaa-aaaba-cai" }),
+        }
+      : undefined,
     login: vi.fn(),
     isLoggingIn: false,
   }),
@@ -29,6 +38,7 @@ import { Navbar } from "@/components/layout/Navbar";
 describe("Navbar", () => {
   beforeEach(() => {
     useActorMock.mockReset();
+    identityState.isAuthenticated = false;
   });
 
   it("links to Products, About, Contact, and Waitlist and shows the Explore products CTA", () => {
@@ -103,9 +113,10 @@ describe("Navbar", () => {
   });
 
   it("shows the Admin link only for an admin caller", async () => {
+    identityState.isAuthenticated = true;
     const actor = createMockActor();
     actor.getCallerAdmin.mockResolvedValue({
-      principal: { toText: () => "aaaaa-aa" },
+      principal: { toText: () => "ryjl3-tyaaa-aaaaa-aaaba-cai" },
       role: "owner",
       isOwner: true,
       addedAt: 0n,

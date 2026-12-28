@@ -1,6 +1,7 @@
 import type { CookieOptions, Request } from "express";
 
 export function getSessionCookieOptions(_req: Request): CookieOptions {
-  // Preview is public HTTPS in a cross-site frame even when the upstream request is HTTP.
-  return { httpOnly: true, path: "/", sameSite: "none", secure: true };
+  // Default to Lax for CSRF defense; allow cross-site preview frames only when opted in.
+  const sameSite = process.env.OVANITE_ALLOW_IFRAME_COOKIES === "true" ? "none" : "lax";
+  return { httpOnly: true, path: "/", sameSite, secure: true };
 }

@@ -1,8 +1,19 @@
 import {
   type InternetIdentityContext,
+  InternetIdentityProvider,
   useInternetIdentity,
 } from "@caffeineai/core-infrastructure";
-import { Component, type ReactNode, createContext, useContext } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  Component,
+  type ReactNode,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+} from "react";
 
 import { isBackendConfigured } from "@/lib/runtimeConfigStore";
 
@@ -14,9 +25,6 @@ import { isBackendConfigured } from "@/lib/runtimeConfigStore";
  * has no canister. Sign-in is pointless without a backend to authorise against,
  * so the provider is only mounted when the runtime contract names one. Pages read
  * identity through `useIdentity`, which then yields a stable anonymous value.
- *
- * Rendering — not calling — a hook conditionally keeps the hook order inside each
- * component stable, and a real deployment takes exactly the previous code path.
  */
 const ANONYMOUS: InternetIdentityContext = {
   identity: undefined,
@@ -34,7 +42,51 @@ const ANONYMOUS: InternetIdentityContext = {
 const IdentityContext = createContext<InternetIdentityContext>(ANONYMOUS);
 
 function ConnectedIdentityProvider({ children }: { children: ReactNode }) {
-  const value = useInternetIdentity();
+  const raw = useInternetIdentity();
+  const queryClient = useQueryClient();
+  const principalText = raw.identity?.getPrincipal().toText() ?? "anonymous";
+  const previousPrincipal = useRef(principalText);
+
+  useEffect(() => {
+    if (previousPrincipal.current !== principalText) {
+      previousPrincipal.current = principalText;
+      queryClient.removeQueries({ queryKey: ["admin"] });
+    }
+  }, [principalText, queryClient]);
+
+  const rawClear = raw.clear;
+  const clear = useCallback(() => {
+    queryClient.removeQueries({ queryKey: ["admin"] });
+    rawClear?.();
+  }, [queryClient, rawClear]);
+
+  const value = useMemo<InternetIdentityContext>(
+    () => ({
+      identity: raw.identity,
+      login: raw.login,
+      clear,
+      loginStatus: raw.loginStatus,
+      isInitializing: raw.isInitializing,
+      isLoginIdle: raw.isLoginIdle,
+      isLoggingIn: raw.isLoggingIn,
+      isLoginSuccess: raw.isLoginSuccess,
+      isLoginError: raw.isLoginError,
+      isAuthenticated: raw.isAuthenticated,
+    }),
+    [
+      raw.identity,
+      raw.login,
+      clear,
+      raw.loginStatus,
+      raw.isInitializing,
+      raw.isLoginIdle,
+      raw.isLoggingIn,
+      raw.isLoginSuccess,
+      raw.isLoginError,
+      raw.isAuthenticated,
+    ],
+  );
+
   return (
     <IdentityContext.Provider value={value}>
       {children}
@@ -53,9 +105,10 @@ class IdentityFailureBoundary extends Component<
     return { failed: true };
   }
 
-  componentDidCatch(): void {
-    console.debug(
+  componentDidCatch(error: unknown): void {
+    console.warn(
       "[identity] sign-in unavailable; continuing without authentication.",
+      error,
     );
   }
 
@@ -81,7 +134,9 @@ export function IdentityProvider({ children }: { children: ReactNode }) {
   }
   return (
     <IdentityFailureBoundary>
-      <ConnectedIdentityProvider>{children}</ConnectedIdentityProvider>
+      <InternetIdentityProvider>
+        <ConnectedIdentityProvider>{children}</ConnectedIdentityProvider>
+      </InternetIdentityProvider>
     </IdentityFailureBoundary>
   );
 }

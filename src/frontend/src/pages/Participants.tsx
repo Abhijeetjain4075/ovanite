@@ -42,7 +42,11 @@ export default function Participants() {
     <>
       <PageMeta
         title="Participant Platform Overview"
-        description="Learn about Ovanite’s planned software-submission review process. Submission intake is not open yet."
+        description={
+          intakeOpen
+            ? "Learn about Ovanite’s software-submission review process and submit a project for review."
+            : "Learn about Ovanite’s planned software-submission review process. Submission intake is not open yet."
+        }
       />
       <Breadcrumbs
         items={[{ label: "Home", to: "/" }, { label: "Participants" }]}
@@ -61,9 +65,9 @@ export default function Participants() {
               Put the work in front of a serious review.
             </h1>
             <p className="mt-7 max-w-2xl text-pretty text-lg leading-relaxed text-muted-foreground">
-              Ovanite is preparing a structured process for reviewing real
-              software. Submission intake is not open yet; this page explains
-              the intended review stages, not a live submission system.
+              {intakeOpen
+                ? "Ovanite runs a structured process for reviewing real software. Submit a working project with supporting evidence or check an existing submission below."
+                : "Ovanite is preparing a structured process for reviewing real software. Submission intake is not open yet; this page explains the intended review stages, not a live submission system."}
             </p>
             <div className="mt-9 flex flex-wrap gap-3">
               {intakeOpen ? (

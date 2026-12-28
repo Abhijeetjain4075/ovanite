@@ -1,6 +1,7 @@
 {
   "name": "@caffeine/template-app",
   "type": "module",
+  "packageManager": "pnpm@10.18.0",
   "engines": {
     "node": ">=22.0.0 <26",
     "pnpm": ">=10.18.0"
@@ -13,6 +14,8 @@
     "bindgen": "caffeine-bindgen --did-file ./src/backend/dist/backend.did --out-dir ./src/frontend/src --actor-interface-file --force && node scripts/normalize-generated-candid-options.mjs",
     "test": "pnpm --dir src/frontend test && pnpm run test:backend",
     "test:backend": "node test/pocketic/run-backend-lane.mjs",
+    "test:scripts": "node --test scripts/*.test.mjs",
+    "test:all": "pnpm --dir src/frontend test && pnpm --dir apps/participant-portal test && pnpm run test:intake && pnpm run test:scripts && pnpm run test:backend",
     "preflight:production": "node scripts/preflight-production.mjs",
     "preflight:selftest": "node scripts/preflight-production.mjs --self-test",
     "sbom:backend": "node scripts/generate-backend-sbom.mjs",

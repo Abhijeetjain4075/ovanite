@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { Breadcrumbs } from "@/components/layout/Breadcrumbs";
@@ -24,6 +24,8 @@ import { IntakeError, type IntakeFieldErrors } from "@/lib/intake";
 import {
   ACCEPT_ATTRIBUTE,
   MAX_FILES,
+  MAX_FILE_BYTES,
+  MAX_TOTAL_BYTES,
   formatBytes,
   validateAttachmentSet,
 } from "@/lib/uploads";
@@ -39,6 +41,7 @@ type Field =
   | "projectDescription"
   | "contribution"
   | "collaborationContext"
+  | "assessmentRoute"
   | "technicalExplanation"
   | "availability"
   | "compensationExpectation"
@@ -67,11 +70,13 @@ function optionalHttps(value: string): string | undefined {
 export default function CareerApply() {
   const { slug = "" } = useParams();
   const open = isCareersOpen();
+  const submittingRef = useRef(false);
 
   const [vacancy, setVacancy] = useState<PublicVacancy | null>(null);
   const [vacancyState, setVacancyState] = useState<
     "loading" | "ready" | "closed" | "error"
   >(open ? "loading" : "closed");
+  const [reloadKey, setReloadKey] = useState(0);
 
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
@@ -95,17 +100,29 @@ export default function CareerApply() {
   const [outcome, setOutcome] = useState<ApplicationOutcome | null>(null);
 
   useEffect(() => {
+    void slug;
+    setOutcome(null);
+    setFailure(null);
+    setErrors({});
+    setFileError(null);
+    setFiles([]);
+    setConsent(false);
+    setVacancy(null);
+  }, [slug]);
+
+  useEffect(() => {
     if (!open) return;
-    let cancelled = false;
+    void reloadKey;
+    const controller = new AbortController();
     setVacancyState("loading");
-    fetchVacancy({ slug })
+    fetchVacancy({ slug, signal: controller.signal })
       .then((result) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setVacancy(result);
         setVacancyState("ready");
       })
       .catch((error: unknown) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         const reason =
           error instanceof Error && "reason" in error
             ? (error as { reason?: string }).reason
@@ -113,9 +130,9 @@ export default function CareerApply() {
         setVacancyState(reason === "not_found" ? "closed" : "error");
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [open, slug]);
+  }, [open, slug, reloadKey]);
 
   function validate(): boolean {
     const next: Partial<Record<Field, string>> = {
@@ -146,9 +163,9 @@ export default function CareerApply() {
   function applyServerErrors(fields: IntakeFieldErrors): void {
     if (typeof fields.files === "string") setFileError(fields.files);
     const mapped: Partial<Record<Field, string>> = {};
-    for (const key of Object.keys(fields)) {
-      if (key !== "files" && key !== "assessmentRoute") {
-        mapped[key as Field] = String(fields[key]);
+    for (const [key, value] of Object.entries(fields)) {
+      if (key !== "files" && typeof value === "string") {
+        mapped[key as Field] = value;
       }
     }
     if (Object.keys(mapped).length > 0) setErrors(mapped);
@@ -181,6 +198,7 @@ export default function CareerApply() {
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setFailure(null);
     if (!vacancy) return;
     if (!validate()) return;
@@ -189,6 +207,8 @@ export default function CareerApply() {
       setFileError(attachmentProblem);
       return;
     }
+    setFileError(null);
+    submittingRef.current = true;
     setPending(true);
     try {
       const result = await submitApplication(
@@ -236,6 +256,7 @@ export default function CareerApply() {
         );
       }
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }
@@ -246,6 +267,7 @@ export default function CareerApply() {
         <PageMeta
           title="Apply"
           description="This vacancy is not open for applications."
+          noIndex
         />
         <Breadcrumbs
           items={[
@@ -265,7 +287,16 @@ export default function CareerApply() {
                 ? "The vacancy may have been closed or not yet published. Nothing was submitted."
                 : "We could not confirm the vacancy. Nothing was submitted. Try again in a moment."}
             </p>
-            <div className="mt-8">
+            <div className="mt-8 flex flex-wrap gap-3">
+              {vacancyState === "error" ? (
+                <PrimaryButton
+                  type="button"
+                  onClick={() => setReloadKey((value) => value + 1)}
+                  data-ocid="careers_apply.retry_button"
+                >
+                  Retry
+                </PrimaryButton>
+              ) : null}
               <SecondaryButton asChild>
                 <Link to="/careers">Back to careers</Link>
               </SecondaryButton>
@@ -282,6 +313,7 @@ export default function CareerApply() {
         <PageMeta
           title="Apply"
           description="Apply for an open role at Ovanite."
+          noIndex
         />
         <Container className="py-16 md:py-24">
           <output className="block text-sm text-muted-foreground">
@@ -297,6 +329,7 @@ export default function CareerApply() {
       <PageMeta
         title={vacancy ? `Apply — ${vacancy.title}` : "Apply"}
         description="Apply for an open role at Ovanite with your evidence links and an optional file."
+        noIndex
       />
       <Breadcrumbs
         items={[
@@ -350,6 +383,7 @@ export default function CareerApply() {
                 <output
                   aria-live="polite"
                   data-ocid="careers_apply.received_state"
+                  className="block"
                 >
                   <h2 className="font-display text-2xl font-semibold">
                     {outcome.status === "duplicate"
@@ -404,6 +438,12 @@ export default function CareerApply() {
                     <MicroBadge>Open</MicroBadge>
                   </div>
 
+                  {errors.vacancy ? (
+                    <p role="alert" className="text-sm text-destructive">
+                      {errors.vacancy}
+                    </p>
+                  ) : null}
+
                   <div className="grid gap-5 sm:grid-cols-2">
                     <div>
                       <Label htmlFor="apply-fullName" className="mb-2">
@@ -411,6 +451,7 @@ export default function CareerApply() {
                       </Label>
                       <Input
                         id="apply-fullName"
+                        name="fullName"
                         autoComplete="name"
                         value={fullName}
                         onChange={(event) => setFullName(event.target.value)}
@@ -437,6 +478,7 @@ export default function CareerApply() {
                       </Label>
                       <Input
                         id="apply-email"
+                        name="email"
                         type="email"
                         autoComplete="email"
                         value={email}
@@ -467,13 +509,27 @@ export default function CareerApply() {
                       </Label>
                       <Input
                         id="apply-phone"
+                        name="phone"
                         type="tel"
                         autoComplete="tel"
                         value={phone}
                         onChange={(event) => setPhone(event.target.value)}
+                        aria-invalid={errors.phone ? true : undefined}
+                        aria-describedby={
+                          errors.phone ? "apply-phone-error" : undefined
+                        }
                         className="h-11 rounded-sm"
                         data-ocid="careers_apply.phone_input"
                       />
+                      {errors.phone ? (
+                        <p
+                          id="apply-phone-error"
+                          role="alert"
+                          className="mt-2 text-sm text-destructive"
+                        >
+                          {errors.phone}
+                        </p>
+                      ) : null}
                     </div>
                     <div>
                       <Label htmlFor="apply-availability" className="mb-2">
@@ -481,14 +537,30 @@ export default function CareerApply() {
                       </Label>
                       <Input
                         id="apply-availability"
+                        name="availability"
                         value={availability}
                         onChange={(event) =>
                           setAvailability(event.target.value)
+                        }
+                        aria-invalid={errors.availability ? true : undefined}
+                        aria-describedby={
+                          errors.availability
+                            ? "apply-availability-error"
+                            : undefined
                         }
                         placeholder="e.g. 30 days notice"
                         className="h-11 rounded-sm"
                         data-ocid="careers_apply.availability_input"
                       />
+                      {errors.availability ? (
+                        <p
+                          id="apply-availability-error"
+                          role="alert"
+                          className="mt-2 text-sm text-destructive"
+                        >
+                          {errors.availability}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
@@ -501,6 +573,7 @@ export default function CareerApply() {
                         </Label>
                         <Input
                           id="apply-portfolio"
+                          name="portfolioUrl"
                           inputMode="url"
                           placeholder="https://"
                           value={portfolioUrl}
@@ -508,10 +581,16 @@ export default function CareerApply() {
                             setPortfolioUrl(event.target.value)
                           }
                           aria-invalid={errors.portfolioUrl ? true : undefined}
+                          aria-describedby={
+                            errors.portfolioUrl
+                              ? "apply-portfolio-error"
+                              : undefined
+                          }
                           className="h-11 rounded-sm"
                         />
                         {errors.portfolioUrl ? (
                           <p
+                            id="apply-portfolio-error"
                             role="alert"
                             className="mt-2 text-sm text-destructive"
                           >
@@ -526,6 +605,7 @@ export default function CareerApply() {
                           </Label>
                           <Input
                             id="apply-repository"
+                            name="repositoryUrl"
                             inputMode="url"
                             placeholder="https://"
                             value={repositoryUrl}
@@ -535,11 +615,17 @@ export default function CareerApply() {
                             aria-invalid={
                               errors.repositoryUrl ? true : undefined
                             }
+                            aria-describedby={
+                              errors.repositoryUrl
+                                ? "apply-repository-error"
+                                : undefined
+                            }
                             className="h-11 rounded-sm"
                             data-ocid="careers_apply.repository_input"
                           />
                           {errors.repositoryUrl ? (
                             <p
+                              id="apply-repository-error"
                               role="alert"
                               className="mt-2 text-sm text-destructive"
                             >
@@ -553,16 +639,21 @@ export default function CareerApply() {
                           </Label>
                           <Input
                             id="apply-demo"
+                            name="demoUrl"
                             inputMode="url"
                             placeholder="https://"
                             value={demoUrl}
                             onChange={(event) => setDemoUrl(event.target.value)}
                             aria-invalid={errors.demoUrl ? true : undefined}
+                            aria-describedby={
+                              errors.demoUrl ? "apply-demo-error" : undefined
+                            }
                             className="h-11 rounded-sm"
                             data-ocid="careers_apply.demo_input"
                           />
                           {errors.demoUrl ? (
                             <p
+                              id="apply-demo-error"
                               role="alert"
                               className="mt-2 text-sm text-destructive"
                             >
@@ -577,6 +668,7 @@ export default function CareerApply() {
                         </Label>
                         <Textarea
                           id="apply-description"
+                          name="projectDescription"
                           rows={5}
                           value={projectDescription}
                           onChange={(event) =>
@@ -585,11 +677,17 @@ export default function CareerApply() {
                           aria-invalid={
                             errors.projectDescription ? true : undefined
                           }
+                          aria-describedby={
+                            errors.projectDescription
+                              ? "apply-description-error"
+                              : undefined
+                          }
                           className="min-h-28 rounded-sm"
                           data-ocid="careers_apply.description_textarea"
                         />
                         {errors.projectDescription ? (
                           <p
+                            id="apply-description-error"
                             role="alert"
                             className="mt-2 text-sm text-destructive"
                           >
@@ -603,17 +701,24 @@ export default function CareerApply() {
                         </Label>
                         <Textarea
                           id="apply-contribution"
+                          name="contribution"
                           rows={3}
                           value={contribution}
                           onChange={(event) =>
                             setContribution(event.target.value)
                           }
                           aria-invalid={errors.contribution ? true : undefined}
+                          aria-describedby={
+                            errors.contribution
+                              ? "apply-contribution-error"
+                              : undefined
+                          }
                           className="min-h-20 rounded-sm"
                           data-ocid="careers_apply.contribution_textarea"
                         />
                         {errors.contribution ? (
                           <p
+                            id="apply-contribution-error"
                             role="alert"
                             className="mt-2 text-sm text-destructive"
                           >
@@ -627,13 +732,31 @@ export default function CareerApply() {
                         </Label>
                         <Textarea
                           id="apply-collaboration"
+                          name="collaborationContext"
                           rows={2}
                           value={collaborationContext}
                           onChange={(event) =>
                             setCollaborationContext(event.target.value)
                           }
+                          aria-invalid={
+                            errors.collaborationContext ? true : undefined
+                          }
+                          aria-describedby={
+                            errors.collaborationContext
+                              ? "apply-collaboration-error"
+                              : undefined
+                          }
                           className="min-h-16 rounded-sm"
                         />
+                        {errors.collaborationContext ? (
+                          <p
+                            id="apply-collaboration-error"
+                            role="alert"
+                            className="mt-2 text-sm text-destructive"
+                          >
+                            {errors.collaborationContext}
+                          </p>
+                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -645,9 +768,14 @@ export default function CareerApply() {
                     </Label>
                     <select
                       id="apply-route"
+                      name="assessmentRoute"
                       value={assessmentRoute}
                       onChange={(event) =>
                         setAssessmentRoute(event.target.value)
+                      }
+                      aria-invalid={errors.assessmentRoute ? true : undefined}
+                      aria-describedby={
+                        errors.assessmentRoute ? "apply-route-error" : undefined
                       }
                       className="h-11 w-full rounded-sm border border-input bg-background px-3 text-sm"
                       data-ocid="careers_apply.route_select"
@@ -660,11 +788,21 @@ export default function CareerApply() {
                         Route B — controlled build brief
                       </option>
                     </select>
+                    {errors.assessmentRoute ? (
+                      <p
+                        id="apply-route-error"
+                        role="alert"
+                        className="mt-2 text-sm text-destructive"
+                      >
+                        {errors.assessmentRoute}
+                      </p>
+                    ) : null}
                     <Label htmlFor="apply-explanation" className="mb-2 mt-4">
                       Technical explanation
                     </Label>
                     <Textarea
                       id="apply-explanation"
+                      name="technicalExplanation"
                       rows={4}
                       value={technicalExplanation}
                       onChange={(event) =>
@@ -673,11 +811,20 @@ export default function CareerApply() {
                       aria-invalid={
                         errors.technicalExplanation ? true : undefined
                       }
+                      aria-describedby={
+                        errors.technicalExplanation
+                          ? "apply-explanation-error"
+                          : undefined
+                      }
                       className="min-h-24 rounded-sm"
                       data-ocid="careers_apply.explanation_textarea"
                     />
                     {errors.technicalExplanation ? (
-                      <p role="alert" className="mt-2 text-sm text-destructive">
+                      <p
+                        id="apply-explanation-error"
+                        role="alert"
+                        className="mt-2 text-sm text-destructive"
+                      >
                         {errors.technicalExplanation}
                       </p>
                     ) : null}
@@ -686,12 +833,30 @@ export default function CareerApply() {
                     </Label>
                     <Input
                       id="apply-expectation"
+                      name="compensationExpectation"
                       value={compensationExpectation}
                       onChange={(event) =>
                         setCompensationExpectation(event.target.value)
                       }
+                      aria-invalid={
+                        errors.compensationExpectation ? true : undefined
+                      }
+                      aria-describedby={
+                        errors.compensationExpectation
+                          ? "apply-expectation-error"
+                          : undefined
+                      }
                       className="h-11 rounded-sm"
                     />
+                    {errors.compensationExpectation ? (
+                      <p
+                        id="apply-expectation-error"
+                        role="alert"
+                        className="mt-2 text-sm text-destructive"
+                      >
+                        {errors.compensationExpectation}
+                      </p>
+                    ) : null}
                   </div>
 
                   <div>
@@ -700,11 +865,16 @@ export default function CareerApply() {
                     </Label>
                     <input
                       id="apply-files"
+                      name="files"
                       type="file"
                       multiple
                       accept={ACCEPT_ATTRIBUTE}
                       onChange={handleFiles}
-                      aria-describedby="apply-files-hint"
+                      aria-describedby={
+                        fileError
+                          ? "apply-files-hint apply-files-error"
+                          : "apply-files-hint"
+                      }
                       aria-invalid={fileError ? true : undefined}
                       className="block w-full cursor-pointer rounded-sm border border-input bg-background px-3 py-2 text-sm file:mr-3 file:rounded-sm file:border-0 file:bg-secondary file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-secondary-foreground"
                       data-ocid="careers_apply.files_input"
@@ -713,12 +883,17 @@ export default function CareerApply() {
                       id="apply-files-hint"
                       className="mt-2 text-xs text-muted-foreground"
                     >
-                      Up to {MAX_FILES} files, 20 MB each and 25 MB in total. A
-                      PDF, resume, zip or source file. Files are reviewed
-                      privately and never published.
+                      Up to {MAX_FILES} files, {formatBytes(MAX_FILE_BYTES)}{" "}
+                      each and {formatBytes(MAX_TOTAL_BYTES)} in total. A PDF,
+                      resume, zip or source file. Files are reviewed privately
+                      and never published.
                     </p>
                     {fileError ? (
-                      <p role="alert" className="mt-2 text-sm text-destructive">
+                      <p
+                        id="apply-files-error"
+                        role="alert"
+                        className="mt-2 text-sm text-destructive"
+                      >
                         {fileError}
                       </p>
                     ) : null}
@@ -752,9 +927,13 @@ export default function CareerApply() {
                     <label className="flex items-start gap-3 text-sm text-muted-foreground">
                       <input
                         type="checkbox"
+                        name="consent"
                         checked={consent}
                         onChange={(event) => setConsent(event.target.checked)}
                         aria-invalid={errors.consent ? true : undefined}
+                        aria-describedby={
+                          errors.consent ? "apply-consent-error" : undefined
+                        }
                         className="mt-1 h-4 w-4 rounded-sm border border-input"
                         data-ocid="careers_apply.consent_checkbox"
                       />
@@ -771,7 +950,11 @@ export default function CareerApply() {
                       </span>
                     </label>
                     {errors.consent ? (
-                      <p role="alert" className="mt-2 text-sm text-destructive">
+                      <p
+                        id="apply-consent-error"
+                        role="alert"
+                        className="mt-2 text-sm text-destructive"
+                      >
                         {errors.consent}
                       </p>
                     ) : null}

@@ -214,7 +214,7 @@ describe("createSupabaseClient", () => {
 });
 
 describe("createSupabaseMirror", () => {
-  it("stores the record before its attachment rows and objects", async () => {
+  it("stores the record before uploading objects and recording uploaded file rows", async () => {
     const fake = createFakeSupabase();
     const mirror = createSupabaseMirror({ url: PROJECT_URL, serviceKey: KEY, fetcher: fake.fetcher });
     const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
@@ -228,8 +228,8 @@ describe("createSupabaseMirror", () => {
     assert.deepEqual(result.skipped, []);
     assert.equal(result.uploaded, 1);
     const paths = fake.calls.map((call) => call.url.pathname);
-    assert.ok(paths.indexOf("/rest/v1/intake") < paths.indexOf("/rest/v1/intake_file"));
-    assert.ok(paths.indexOf("/rest/v1/intake_file") < paths.indexOf(`/storage/v1/object/intake-attachments/${fileRow.objectKey}`));
+    assert.ok(paths.indexOf("/rest/v1/intake") < paths.indexOf(`/storage/v1/object/intake-attachments/${fileRow.objectKey}`));
+    assert.ok(paths.indexOf(`/storage/v1/object/intake-attachments/${fileRow.objectKey}`) < paths.indexOf("/rest/v1/intake_file"));
     assert.equal(fake.rows[0].id, record.id);
     assert.equal(fake.fileRows[0].submission_id, record.id);
   });

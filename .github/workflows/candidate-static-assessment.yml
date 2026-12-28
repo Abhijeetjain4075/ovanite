@@ -44,6 +44,7 @@ jobs:
   validate-inputs:
     name: Validate untrusted dispatch fields
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       candidate_repository: ${{ steps.validate.outputs.candidate_repository }}
       candidate_sha: ${{ steps.validate.outputs.candidate_sha }}
@@ -70,7 +71,7 @@ jobs:
               raise SystemExit("candidate_repository must be owner/name")
           if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", owner):
               raise SystemExit("candidate repository owner is invalid")
-          if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or name in (".", ".."):
+          if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", name) or name in (".", "..") or name.endswith(".") or name.lower().endswith(".git"):
               raise SystemExit("candidate repository name is invalid")
           if not re.fullmatch(r"[a-f0-9]{40}", sha):
               raise SystemExit("candidate_sha must be an immutable 40-character SHA")
@@ -92,6 +93,7 @@ jobs:
     name: Mark assessment running (no candidate source)
     needs: validate-inputs
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Send authenticated running callback
         if: inputs.callback_mode != 'verify'
@@ -118,10 +120,11 @@ jobs:
           except ValueError:
               raise SystemExit("Assessment callback URL has an invalid port")
           if (
-              not secret or not base or raw_base != raw_base.strip()
+              len(secret.encode("utf-8")) < 32 or not base or raw_base != raw_base.strip()
               or any(ord(char) < 32 or ord(char) == 127 for char in raw_base)
               or parsed.scheme != "https" or not parsed.hostname
-              or parsed.username or parsed.password or parsed.query or parsed.fragment
+              or parsed.username or parsed.password or parsed.path not in ("", "/")
+              or parsed.query or parsed.fragment
               or parsed.hostname.lower().rstrip(".") != allowed_host
               or (port is not None and port != 443)
           ):
@@ -182,7 +185,9 @@ jobs:
     timeout-minutes: 15
     env:
       GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
       OPENGREP_VERSION: "2.2.0"
+      OPENGREP_SHA256: "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"
     steps:
       - name: Checkout candidate source at the immutable commit
         id: candidate_checkout
@@ -208,6 +213,18 @@ jobs:
           submodules: false
           lfs: false
 
+      - name: Remove candidate scanner suppression files and symlinks
+        if: steps.candidate_checkout.outcome == 'success'
+        run: |
+          set -euo pipefail
+          find candidate-source -type l -delete
+          find candidate-source -type f \( \
+            -name '.gitleaks.toml' -o \
+            -name '.gitleaksignore' -o \
+            -name '.semgrepignore' -o \
+            -name '.opengrepignore' \
+          \) -delete
+
       - name: Create pattern-scan report directory
         if: always()
         run: mkdir -p reports
@@ -222,19 +239,21 @@ jobs:
           tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -fsSL -o "$RUNNER_TEMP/$tarball" "$base/$tarball"
           curl -fsSL -o "$RUNNER_TEMP/gitleaks_checksums.txt" "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
-          (cd "$RUNNER_TEMP" && grep -E "[[:space:]]${tarball}$" gitleaks_checksums.txt | sha256sum -c -)
+          grep -Fx -- "${GITLEAKS_SHA256}  ${tarball}" "$RUNNER_TEMP/gitleaks_checksums.txt" >/dev/null
+          (cd "$RUNNER_TEMP" && echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum -c -)
           tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" gitleaks
           install -m 0755 "$RUNNER_TEMP/gitleaks" "$RUNNER_TEMP/bin/gitleaks"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/gitleaks" version
 
-      - name: Install pinned Opengrep
+      - name: Install checksum-verified Opengrep
         id: install_opengrep
         if: steps.candidate_checkout.outcome == 'success'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL -o "$RUNNER_TEMP/bin/opengrep" "https://github.com/opengrep/opengrep/releases/download/v${OPENGREP_VERSION}/opengrep_linux_x86"
+          echo "${OPENGREP_SHA256}  $RUNNER_TEMP/bin/opengrep" | sha256sum -c -
           chmod 0755 "$RUNNER_TEMP/bin/opengrep"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/opengrep" --version | grep -F "${OPENGREP_VERSION}"
@@ -245,7 +264,10 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
+          printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/gitleaks-default.toml"
           gitleaks dir candidate-source \
+            --config "$RUNNER_TEMP/gitleaks-default.toml" \
+            --gitleaks-ignore-path /dev/null --ignore-gitleaks-allow \
             --no-banner --redact --log-level error \
             --exit-code 0 --max-target-megabytes 5 --timeout 600 \
             --report-format json --report-path reports/gitleaks-raw.json
@@ -258,6 +280,7 @@ jobs:
           set -euo pipefail
           opengrep scan \
             --config assessment-tools/.github/assessment/opengrep-rules.yml \
+            --no-git-ignore --x-ignore-semgrepignore-files --disable-nosem \
             --json-output reports/opengrep-raw.json \
             --quiet --jobs 2 --timeout 20 \
             candidate-source
@@ -275,6 +298,10 @@ jobs:
           python - <<'PY'
           import json, os
 
+          MAX_RAW_BYTES = 50_000_000
+          SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+          TYPE_RANK = {"secret": 0, "vulnerability": 1, "misconfiguration": 2, "license": 3}
+
           outcomes = [
               os.environ.get("CANDIDATE_CHECKOUT_OUTCOME", ""),
               os.environ.get("GITLEAKS_INSTALL_OUTCOME", ""),
@@ -289,6 +316,15 @@ jobs:
               "vulnerabilities": 0, "secrets": 0,
           }
 
+          def is_pos_int(value):
+              return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+          def strip_candidate_prefix(path):
+              text = str(path or "")
+              if text.startswith("candidate-source/"):
+                  return text[len("candidate-source/"):]
+              return text
+
           def add_finding(record):
               severity = record["severity"]
               counts[{"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium", "LOW": "low"}.get(severity, "unknown")] += 1
@@ -297,13 +333,13 @@ jobs:
 
           if os.environ.get("GITLEAKS_OUTCOME") == "success":
               try:
+                  if os.path.getsize("reports/gitleaks-raw.json") > MAX_RAW_BYTES:
+                      raise ValueError("gitleaks raw report too large")
                   with open("reports/gitleaks-raw.json", encoding="utf-8") as source:
                       raw_gitleaks = json.load(source)
-              except (OSError, json.JSONDecodeError):
+              except (OSError, ValueError, json.JSONDecodeError):
                   raw_gitleaks = None
                   status = "failed"
-              if raw_gitleaks is None:
-                  raw_gitleaks = []
               if not isinstance(raw_gitleaks, list):
                   status = "failed"
                   raw_gitleaks = []
@@ -317,23 +353,24 @@ jobs:
                       "ruleId": str(item.get("RuleID") or "gitleaks")[:100],
                       "title": str(item.get("Description") or item.get("RuleID") or "Potential secret")[:240],
                       "message": "Potential secret detected. Inspect privately in the isolated workflow/source.",
-                      "path": str(item.get("File") or "")[:300],
+                      "path": strip_candidate_prefix(item.get("File"))[:300],
                   }
                   line = item.get("StartLine")
-                  if isinstance(line, int) and line > 0:
+                  if is_pos_int(line):
                       record["line"] = min(line, 100000000)
                   add_finding(record)
 
           if os.environ.get("OPENGREP_OUTCOME") == "success":
               try:
+                  if os.path.getsize("reports/opengrep-raw.json") > MAX_RAW_BYTES:
+                      raise ValueError("opengrep raw report too large")
                   with open("reports/opengrep-raw.json", encoding="utf-8") as source:
                       raw_opengrep = json.load(source)
-              except (OSError, json.JSONDecodeError):
+              except (OSError, ValueError, json.JSONDecodeError):
                   raw_opengrep = None
                   status = "failed"
               if not isinstance(raw_opengrep, dict):
-                  if raw_opengrep is not None:
-                      status = "failed"
+                  status = "failed"
                   raw_opengrep = {}
               severity_map = {
                   "CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW",
@@ -344,9 +381,7 @@ jobs:
                       continue
                   extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
                   severity = severity_map.get(str(extra.get("severity") or "").upper(), "UNKNOWN")
-                  path = str(item.get("path") or "")
-                  if path.startswith("candidate-source/"):
-                      path = path[len("candidate-source/"):]
+                  path = strip_candidate_prefix(item.get("path"))
                   message = str(extra.get("message") or "Static code pattern finding.")
                   record = {
                       "tool": "Opengrep",
@@ -359,10 +394,22 @@ jobs:
                   }
                   start = item.get("start") if isinstance(item.get("start"), dict) else {}
                   line = start.get("line")
-                  if isinstance(line, int) and line > 0:
+                  if is_pos_int(line):
                       record["line"] = min(line, 100000000)
                   add_finding(record)
+              opengrep_errors = raw_opengrep.get("errors")
+              if isinstance(opengrep_errors, list) and len(opengrep_errors) > 0:
+                  status = "failed"
+                  print(f"Opengrep reported {len(opengrep_errors)} error(s); failing closed.")
 
+          findings.sort(
+              key=lambda item: (
+                  SEVERITY_RANK.get(item["severity"], 4),
+                  TYPE_RANK.get(item["type"], 9),
+                  item.get("path", ""),
+                  item.get("ruleId", ""),
+              )
+          )
           summary = {
               "totalFindings": counts["vulnerabilities"] + counts["secrets"],
               **counts,
@@ -422,6 +469,16 @@ jobs:
           name: candidate-pattern-scan-${{ needs.validate-inputs.outputs.assessment_run_id }}
           path: reports/deep-scan
 
+      - name: Remove candidate Trivy ignore files
+        if: steps.candidate_checkout.outcome == 'success'
+        run: |
+          set -euo pipefail
+          find candidate-source -type f \( \
+            -name '.trivyignore' -o \
+            -name '.trivyignore.yaml' -o \
+            -name '.trivyignore.yml' \
+          \) -delete
+
       - name: Run Trivy filesystem analysis
         id: trivy_scan
         if: steps.candidate_checkout.outcome == 'success'
@@ -461,12 +518,42 @@ jobs:
           python - <<'PY'
           import hashlib, json, os
           from datetime import datetime, timezone
+          from urllib.parse import urlparse
+
+          MAX_RAW_BYTES = 50_000_000
+          MAX_COUNT = 1_000_000_000
+          SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+          TYPE_RANK = {"secret": 0, "vulnerability": 1, "misconfiguration": 2, "license": 3}
+
+          def is_nonneg_int(value):
+              return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_COUNT
+
+          def is_pos_line(value):
+              return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100_000_000
+
+          def valid_https_url(value):
+              if not isinstance(value, str) or not value or len(value) > 2048:
+                  return False
+              if any(ord(ch) <= 32 or ord(ch) == 127 for ch in value):
+                  return False
+              parsed = urlparse(value)
+              try:
+                  _ = parsed.port
+              except ValueError:
+                  return False
+              return (
+                  parsed.scheme == "https"
+                  and bool(parsed.hostname)
+                  and parsed.username is None
+                  and parsed.password is None
+              )
 
           source_path = "reports/trivy-raw.json"
           raw = None
           try:
-              with open(source_path, encoding="utf-8") as source:
-                  raw = json.load(source)
+              if os.path.getsize(source_path) <= MAX_RAW_BYTES:
+                  with open(source_path, encoding="utf-8") as source:
+                      raw = json.load(source)
           except (OSError, json.JSONDecodeError):
               raw = None
 
@@ -484,21 +571,21 @@ jobs:
               totals[severity_keys.get(sev, "unknown")] += 1
               record = {
                   "tool": "Trivy", "type": kind, "severity": sev,
-                  "ruleId": str(rule_id or "")[:100],
-                  "title": str(title or rule_id or kind)[:240],
-                  "message": str(message or "")[:500],
-                  "path": str(target or "")[:300],
+                  "ruleId": str(rule_id or "")[:200],
+                  "title": str(title or rule_id or kind)[:500],
+                  "message": str(message or "")[:1500],
+                  "path": str(target or "")[:1024],
               }
-              if isinstance(line, int) and line > 0:
-                  record["line"] = min(line, 100000000)
-              if package: record["packageName"] = str(package)[:100]
-              if installed: record["installedVersion"] = str(installed)[:50]
-              if fixed: record["fixedVersion"] = str(fixed)[:50]
-              if isinstance(reference, str) and reference.startswith("https://"):
-                  record["referenceUrl"] = reference[:600]
+              if is_pos_line(line):
+                  record["line"] = line
+              if package: record["packageName"] = str(package)[:200]
+              if installed: record["installedVersion"] = str(installed)[:100]
+              if fixed: record["fixedVersion"] = str(fixed)[:100]
+              if valid_https_url(reference):
+                  record["referenceUrl"] = reference
               findings.append(record)
 
-          for result in (raw or {}).get("Results") or []:
+          for result in (raw if isinstance(raw, dict) else {}).get("Results") or []:
               if not isinstance(result, dict):
                   continue
               target = result.get("Target") or result.get("Type") or "source"
@@ -536,7 +623,7 @@ jobs:
           deep_path = "reports/deep-scan/deep-scan.json"
           deep = None
           try:
-              if os.environ.get("DEEP_SCAN_DOWNLOAD_OUTCOME") == "success" and os.path.getsize(deep_path) <= 2000000:
+              if os.environ.get("DEEP_SCAN_DOWNLOAD_OUTCOME") == "success" and os.path.getsize(deep_path) <= 2_000_000:
                   with open(deep_path, encoding="utf-8") as source:
                       deep = json.load(source)
           except (OSError, json.JSONDecodeError):
@@ -549,21 +636,23 @@ jobs:
           if deep_ok:
               for key in ("critical", "high", "medium", "low", "unknown", "vulnerabilities", "secrets", "misconfigurations", "licenses"):
                   value = deep["summary"].get(key, 0)
-                  if isinstance(value, int) and value >= 0:
+                  if is_nonneg_int(value):
                       totals[key] += value
                   else:
                       deep_ok = False
           deep_findings = []
           if deep_ok:
-              allowed_types = {"vulnerability", "secret", "misconfiguration", "license", "other"}
+              allowed_types = {"vulnerability", "secret", "misconfiguration", "license"}
               allowed_severities = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}
               for item in deep.get("findings") or []:
                   if not isinstance(item, dict):
                       continue
                   if item.get("type") not in allowed_types or item.get("severity") not in allowed_severities:
-                      continue
+                      deep_ok = False
+                      break
+                  tool_name = str(item.get("tool") or "").strip()[:40] or "Scanner"
                   record = {
-                      "tool": str(item.get("tool") or "Scanner")[:40],
+                      "tool": tool_name,
                       "type": item["type"],
                       "severity": item["severity"],
                       "ruleId": str(item.get("ruleId") or "")[:200],
@@ -571,14 +660,22 @@ jobs:
                       "message": str(item.get("message") or "")[:1500],
                       "path": str(item.get("path") or "")[:1024],
                   }
-                  if isinstance(item.get("line"), int) and 1 <= item["line"] <= 100000000:
+                  if is_pos_line(item.get("line")):
                       record["line"] = item["line"]
                   deep_findings.append(record)
 
           total = sum(totals[k] for k in ("vulnerabilities", "secrets", "misconfigurations", "licenses"))
           findings.extend(deep_findings)
-          truncated = len(findings) > 100 or (deep_ok and bool(deep.get("truncated")))
-          findings = findings[:100]
+          findings.sort(
+              key=lambda item: (
+                  SEVERITY_RANK.get(item["severity"], 4),
+                  TYPE_RANK.get(item["type"], 9),
+                  item.get("path", ""),
+                  item.get("ruleId", ""),
+              )
+          )
+          truncated = len(findings) > 200 or (deep_ok and bool(deep.get("truncated")))
+          findings = findings[:200]
           high_risk = totals["critical"] + totals["high"]
           medium_or_low = totals["medium"] + totals["low"]
           gate = "blocked" if high_risk > 0 or totals["secrets"] > 0 else (
@@ -589,7 +686,7 @@ jobs:
           sbom_path = "reports/candidate.sbom.cdx.json"
           sbom = None
           try:
-              if os.path.getsize(sbom_path) <= 4000000:
+              if os.path.getsize(sbom_path) <= 4_000_000:
                   with open(sbom_path, encoding="utf-8") as f:
                       sbom = json.load(f)
           except (OSError, json.JSONDecodeError):
@@ -602,10 +699,7 @@ jobs:
           )
           if checkout_outcome != "success":
               error_code = "source_checkout_failed"
-          elif (
-              scan_outcome != "success" or not isinstance(raw, dict) or sbom_outcome != "success"
-              or not isinstance(sbom, dict) or not deep_ok or deep_outcome != "success"
-          ):
+          elif failed:
               error_code = "scan_failed"
           else:
               error_code = None
@@ -632,20 +726,36 @@ jobs:
               },
               "findings": findings,
           }
+          MAX_REPORT_BYTES = 450_000
+          MAX_CALLBACK_BYTES = 500_000
+          while True:
+              report_bytes = len(json.dumps(report, ensure_ascii=False).encode("utf-8"))
+              payload = {
+                  "assessmentRunId": os.environ["ASSESSMENT_RUN_ID"],
+                  "sourceRepository": os.environ["CANDIDATE_REPOSITORY"],
+                  "sourceSha": os.environ["CANDIDATE_SHA"],
+                  "status": "failed" if failed else "completed",
+                  "workflowRunId": os.environ["GITHUB_RUN_ID"],
+                  "workflowUrl": f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}/actions/runs/{os.environ["GITHUB_RUN_ID"]}',
+                  "finishedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+              }
+              if failed:
+                  payload["errorCode"] = error_code
+              else:
+                  payload["report"] = report
+              payload_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+              if failed or (report_bytes <= MAX_REPORT_BYTES and payload_bytes <= MAX_CALLBACK_BYTES):
+                  break
+              if not findings:
+                  failed = True
+                  error_code = "worker_failed"
+                  report["summary"]["gateStatus"] = "not_assessed"
+                  continue
+              findings.pop()
+              truncated = True
+              report["summary"]["truncated"] = True
           with open("reports/sanitized-report.json", "w", encoding="utf-8") as f:
               json.dump(report, f, ensure_ascii=False)
-          payload = {
-              "assessmentRunId": os.environ["ASSESSMENT_RUN_ID"],
-              "sourceRepository": os.environ["CANDIDATE_REPOSITORY"],
-              "sourceSha": os.environ["CANDIDATE_SHA"],
-              "status": "failed" if failed else "completed",
-              "workflowRunId": os.environ["GITHUB_RUN_ID"],
-              "workflowUrl": f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}/actions/runs/{os.environ["GITHUB_RUN_ID"]}',
-              "finishedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-              "errorCode": error_code,
-          }
-          if not failed:
-              payload["report"] = report
           with open("reports/callback.json", "w", encoding="utf-8") as f:
               json.dump(payload, f, ensure_ascii=False)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
@@ -672,8 +782,9 @@ jobs:
   notify:
     name: Return sanitized result to the portal (separate runner)
     needs: [validate-inputs, mark-running, inspect]
-    if: always() && needs.validate-inputs.result == 'success'
+    if: always() && needs.validate-inputs.result == 'success' && needs.mark-running.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Download sanitized report artifact
         continue-on-error: true
@@ -699,10 +810,12 @@ jobs:
           from datetime import datetime, timezone
           path = "reports/callback.json"
           try:
-              if os.path.getsize(path) > 500000:
+              if os.path.getsize(path) > 500_000:
                   raise ValueError("callback artifact too large")
               with open(path, encoding="utf-8") as f:
                   payload = json.load(f)
+              if not isinstance(payload, dict):
+                  raise ValueError("callback artifact must be an object")
               if payload.get("assessmentRunId") != os.environ["ASSESSMENT_RUN_ID"] or payload.get("sourceRepository") != os.environ["CANDIDATE_REPOSITORY"] or payload.get("sourceSha") != os.environ["CANDIDATE_SHA"]:
                   raise ValueError("assessment identity mismatch")
           except (OSError, ValueError, json.JSONDecodeError):
@@ -733,10 +846,11 @@ jobs:
           except ValueError:
               sys.exit("Assessment callback URL has an invalid port")
           if (
-              not secret or not base or raw != raw.strip()
+              len(secret.encode("utf-8")) < 32 or not base or raw != raw.strip()
               or any(ord(char) < 32 or ord(char) == 127 for char in raw)
               or parsed.scheme != "https" or not parsed.hostname
-              or parsed.username or parsed.password or parsed.query or parsed.fragment
+              or parsed.username or parsed.password or parsed.path not in ("", "/")
+              or parsed.query or parsed.fragment
               or parsed.hostname.lower().rstrip(".") != allowed_host
               or (port is not None and port != 443)
           ):
@@ -783,16 +897,50 @@ jobs:
           CANDIDATE_SHA: ${{ needs.validate-inputs.outputs.candidate_sha }}
         run: |
           python - <<'PY'
-          import json, os, re, sys
+          import hashlib, json, os, re, sys
+          from datetime import datetime
+          from urllib.parse import urlparse
+
+          MAX_ENVELOPE_BYTES = 500_000
+          MAX_REPORT_BYTES = 450_000
+          MAX_COUNT = 1_000_000_000
+
+          def is_nonneg_int(value):
+              return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_COUNT
+
+          def valid_https_url(value):
+              if not isinstance(value, str) or not value or len(value) > 2048:
+                  return False
+              if any(ord(ch) <= 32 or ord(ch) == 127 for ch in value):
+                  return False
+              parsed = urlparse(value)
+              try:
+                  _ = parsed.port
+              except ValueError:
+                  return False
+              return (
+                  parsed.scheme == "https"
+                  and bool(parsed.hostname)
+                  and parsed.username is None
+                  and parsed.password is None
+              )
 
           path = "reports/callback.json"
+          report_path = "reports/sanitized-report.json"
+          sbom_path = "reports/candidate.sbom.cdx.json"
           try:
+              if os.path.getsize(path) > MAX_ENVELOPE_BYTES:
+                  sys.exit("Callback envelope exceeds 500,000 byte limit.")
+              if os.path.getsize(report_path) > MAX_REPORT_BYTES:
+                  sys.exit("Sanitized report exceeds 450,000 byte limit.")
               with open(path, encoding="utf-8") as source:
                   payload = json.load(source)
+              with open(report_path, encoding="utf-8") as source:
+                  disk_report = json.load(source)
           except (OSError, json.JSONDecodeError) as error:
               sys.exit("Callback artifact is missing or invalid: " + type(error).__name__)
-          if not isinstance(payload, dict):
-              sys.exit("Callback artifact must be a JSON object.")
+          if not isinstance(payload, dict) or not isinstance(disk_report, dict):
+              sys.exit("Callback and report artifacts must be JSON objects.")
           if payload.get("assessmentRunId") != os.environ["ASSESSMENT_RUN_ID"]:
               sys.exit("Callback run id mismatch.")
           if payload.get("sourceRepository") != os.environ["CANDIDATE_REPOSITORY"]:
@@ -801,9 +949,25 @@ jobs:
               sys.exit("Callback revision mismatch.")
           if payload.get("status") != "completed":
               sys.exit("Verification mode requires a completed assessment.")
+          if "errorCode" in payload:
+              sys.exit("Completed callback must not include errorCode.")
+          expected_run_id = os.environ["GITHUB_RUN_ID"]
+          expected_run_url = f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}/actions/runs/{expected_run_id}'
+          if payload.get("workflowRunId") != expected_run_id:
+              sys.exit("Callback workflowRunId mismatch.")
+          workflow_url = payload.get("workflowUrl")
+          if not valid_https_url(workflow_url) or workflow_url != expected_run_url:
+              sys.exit("Callback workflowUrl is invalid or mismatched.")
+          finished_at = payload.get("finishedAt")
+          if not isinstance(finished_at, str) or not finished_at.endswith("Z"):
+              sys.exit("Callback finishedAt must be an ISO-8601 UTC timestamp.")
+          try:
+              datetime.fromisoformat(finished_at.replace("Z", "+00:00"))
+          except ValueError:
+              sys.exit("Callback finishedAt is not a valid timestamp.")
           report = payload.get("report")
-          if not isinstance(report, dict):
-              sys.exit("Completed callback requires a report.")
+          if not isinstance(report, dict) or report != disk_report:
+              sys.exit("Completed callback report is missing or differs from sanitized-report.json.")
           sbom = report.get("sbom")
           summary = report.get("summary")
           findings = report.get("findings")
@@ -811,17 +975,23 @@ jobs:
               sys.exit("Report shape is incomplete.")
           if sbom.get("format") != "CycloneDX" or sbom.get("fileName") != "candidate.sbom.cdx.json":
               sys.exit("SBOM metadata is invalid.")
-          if not isinstance(sbom.get("componentCount"), int) or sbom["componentCount"] < 0:
+          if not is_nonneg_int(sbom.get("componentCount")):
               sys.exit("SBOM component count is invalid.")
           if not isinstance(sbom.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", sbom["sha256"]):
               sys.exit("SBOM digest is invalid.")
+          try:
+              with open(sbom_path, "rb") as source:
+                  disk_sbom_sha256 = hashlib.sha256(source.read()).hexdigest()
+          except OSError:
+              sys.exit("SBOM file is missing on disk.")
+          if disk_sbom_sha256 != sbom["sha256"]:
+              sys.exit("SBOM SHA-256 mismatch against disk artifact.")
           summary_keys = (
               "totalFindings", "critical", "high", "medium", "low", "unknown",
               "vulnerabilities", "secrets", "misconfigurations", "licenses",
           )
           for key in summary_keys:
-              value = summary.get(key)
-              if not isinstance(value, int) or value < 0:
+              if not is_nonneg_int(summary.get(key)):
                   sys.exit("Summary count is invalid: " + key)
           if summary.get("gateStatus") not in ("blocked", "review", "passed"):
               sys.exit("Gate status is invalid.")
@@ -839,7 +1009,7 @@ jobs:
               "review" if summary["medium"] + summary["low"] + summary["unknown"] > 0 or summary["misconfigurations"] > 0 else "passed")
           if summary["gateStatus"] != expected_gate:
               sys.exit("Gate status does not match findings.")
-          allowed_types = {"vulnerability", "secret", "misconfiguration", "license", "other"}
+          allowed_types = {"vulnerability", "secret", "misconfiguration", "license"}
           allowed_severities = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}
           allowed_fields = {"tool", "type", "severity", "ruleId", "title", "message", "path", "line", "packageName", "installedVersion", "fixedVersion", "referenceUrl"}
           for item in findings:
@@ -847,15 +1017,33 @@ jobs:
                   sys.exit("A finding contains unexpected fields.")
               if item.get("type") not in allowed_types or item.get("severity") not in allowed_severities:
                   sys.exit("A finding has an invalid type or severity.")
-              for key, limit in (("tool", 40), ("ruleId", 200), ("title", 500), ("message", 1500), ("path", 1024)):
+              tool_value = item.get("tool")
+              if not isinstance(tool_value, str) or not tool_value.strip() or len(tool_value) > 40:
+                  sys.exit("A finding tool field is missing, blank, or oversized.")
+              for key, limit in (("ruleId", 200), ("title", 500), ("message", 1500), ("path", 1024)):
                   value = item.get(key)
                   if not isinstance(value, str) or len(value) > limit:
                       sys.exit("A finding field is missing or oversized: " + key)
-              if "referenceUrl" in item:
-                  value = item["referenceUrl"]
-                  if not isinstance(value, str) or not value.startswith("https://") or len(value) > 2048:
-                      sys.exit("A finding reference is invalid.")
-              if "line" in item and (not isinstance(item["line"], int) or not 1 <= item["line"] <= 100000000):
+              for key, limit in (("packageName", 200), ("installedVersion", 100), ("fixedVersion", 100)):
+                  if key in item:
+                      value = item[key]
+                      if not isinstance(value, str) or len(value) > limit:
+                          sys.exit("A finding field is invalid or oversized: " + key)
+              if "referenceUrl" in item and not valid_https_url(item["referenceUrl"]):
+                  sys.exit("A finding reference is invalid.")
+              if "line" in item and (not isinstance(item["line"], int) or isinstance(item["line"], bool) or not 1 <= item["line"] <= 100_000_000):
                   sys.exit("A finding line is invalid.")
+          sev_key_map = {"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium", "LOW": "low", "UNKNOWN": "unknown"}
+          cat_key_map = {"vulnerability": "vulnerabilities", "secret": "secrets", "misconfiguration": "misconfigurations", "license": "licenses"}
+          observed = {k: 0 for k in ("critical", "high", "medium", "low", "unknown", "vulnerabilities", "secrets", "misconfigurations", "licenses")}
+          for item in findings:
+              observed[sev_key_map[item["severity"]]] += 1
+              observed[cat_key_map[item["type"]]] += 1
+          for key, count in observed.items():
+              if summary["truncated"]:
+                  if count > summary[key]:
+                      sys.exit(f"Observed {key} count exceeds summary total: {count} > {summary[key]}")
+              elif count != summary[key]:
+                  sys.exit(f"Observed {key} count does not match untruncated summary: {count} != {summary[key]}")
           print("Verification mode callback report valid:", json.dumps(summary))
           PY

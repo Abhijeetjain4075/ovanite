@@ -1,7 +1,9 @@
 import {
   RUNTIME_CONFIG_PLACEHOLDER,
   type RuntimeConfig,
+  findRuntimeConfigProblems,
   isCanonicalPrincipal,
+  isHttpsOriginOnly,
   readRuntimeConfigValue,
 } from "./runtimeConfig";
 
@@ -29,27 +31,27 @@ export function getRuntimeConfig(): RuntimeConfig {
 export function intakeApiOrigin(): string | null {
   const value = readRuntimeConfigValue(current, "intake_api_origin");
   if (!value) return null;
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "https:") return null;
-    if (parsed.origin !== value) return null;
-    return parsed.origin;
-  } catch {
-    return null;
-  }
+  if (!isHttpsOriginOnly(value)) return null;
+  return value;
 }
 
 export const INTAKE_UNCONFIGURED = RUNTIME_CONFIG_PLACEHOLDER;
 
 /**
- * True only when this deployment names a canonical canister principal.
- *
- * Nothing backend-dependent (site copy reads, forms via the canister, admin,
- * sign-in) may construct an actor otherwise: the Caffeine SDK logs a missing
- * `CANISTER_ID_BACKEND` on every attempt, and a static-mode deployment must keep
- * a clean console.
+ * True only when this deployment names both a canonical canister principal and
+ * a valid origin-only HTTPS backend host, with no fatal backend config errors.
  */
 export function isBackendConfigured(): boolean {
   const canisterId = readRuntimeConfigValue(current, "backend_canister_id");
-  return canisterId !== null && isCanonicalPrincipal(canisterId);
+  const backendHost = readRuntimeConfigValue(current, "backend_host");
+  if (!canisterId || !backendHost) return false;
+  if (!isCanonicalPrincipal(canisterId) || !isHttpsOriginOnly(backendHost)) {
+    return false;
+  }
+  const problems = findRuntimeConfigProblems(current);
+  return !problems.some(
+    (problem) =>
+      problem.startsWith("backend_host") ||
+      problem.startsWith("backend_canister_id"),
+  );
 }

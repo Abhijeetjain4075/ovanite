@@ -39,24 +39,27 @@ export class SupabaseError extends Error {
 }
 
 function assertConfig(url, serviceKey) {
-  let origin;
+  let parsed;
   try {
-    origin = new URL(String(url)).origin;
+    parsed = new URL(String(url));
   } catch {
     throw new SupabaseError("SUPABASE_URL is not a URL");
   }
-  if (!origin.startsWith("https://")) {
+  if (parsed.protocol !== "https:") {
     throw new SupabaseError("SUPABASE_URL must be an https origin");
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new SupabaseError("SUPABASE_URL must not include credentials, query, or hash");
   }
   if (typeof serviceKey !== "string" || serviceKey.trim().length < 20) {
     throw new SupabaseError("SUPABASE_SERVICE_ROLE_KEY is missing");
   }
-  return origin;
+  return parsed.origin;
 }
 
 /** Rows are snake_case because that is what PostgREST and SQL expect. */
 export function toRecordRow(record) {
-  return {
+  const row = {
     id: record.id,
     kind: record.kind,
     name: record.name,
@@ -67,15 +70,22 @@ export function toRecordRow(record) {
     stack: record.stack ?? null,
     repository: record.repository ?? null,
     status: record.status ?? null,
-    dedupe_hash: record.dedupeHash ?? null,
     created_at: record.createdAt,
     source_origin: record.sourceOrigin ?? null,
-    request_id: record.requestId ?? null,
     review_status: record.reviewStatus ?? "pending",
     reviewed_at: record.reviewedAt ?? null,
     // `ip_hash` is intentionally absent: the mirror does not need the address
     // digest, so the second copy holds strictly less data than the first.
   };
+  // Omit null values so `--sync` never overwrites an existing non-null
+  // `dedupe_hash` or `request_id` on upsert conflict.
+  if (record.dedupeHash !== null && record.dedupeHash !== undefined) {
+    row.dedupe_hash = record.dedupeHash;
+  }
+  if (record.requestId !== null && record.requestId !== undefined) {
+    row.request_id = record.requestId;
+  }
+  return row;
 }
 
 export function toFileRow(row) {
@@ -140,6 +150,7 @@ export function createSupabaseClient({
         headers: requestHeaders,
         body,
         cache: "no-store",
+        redirect: "error",
         signal: timeoutSignal(),
       });
     } catch (error) {
@@ -325,22 +336,22 @@ export function createSupabaseMirror({
      */
     async store({ record, files = [], objects = [] }) {
       await client.upsertRecords([toRecordRow(record)]);
-      if (files.length > 0) {
-        await client.upsertFiles(files.map(toFileRow));
-      }
 
-      const skipped = [];
-      let uploaded = 0;
-      let bytes = 0;
+      // Read usage before inserting `intake_file` rows so the current
+      // submission's bytes are not counted twice against the quota.
+      let used = null;
       if (objects.length > 0) {
-        // Usage is advisory: a failed read must not stop the copy, because the
-        // bucket itself still refuses what does not fit.
-        let used = null;
         try {
           used = (await client.usage()).bytes;
         } catch {
           used = null;
         }
+      }
+      const skipped = [];
+      const uploadedKeys = new Set();
+      let uploaded = 0;
+      let bytes = 0;
+      if (objects.length > 0) {
         for (const object of objects) {
           if (used !== null && used + object.bytes.length > limit) {
             skipped.push(object.key);
@@ -353,6 +364,7 @@ export function createSupabaseMirror({
           );
           uploaded += 1;
           bytes += object.bytes.length;
+          uploadedKeys.add(object.key);
           if (used !== null) used += object.bytes.length;
           log({
             event: "intake_mirror_object_stored",
@@ -360,6 +372,13 @@ export function createSupabaseMirror({
             bytes: object.bytes.length,
           });
         }
+      }
+      const filesToRecord =
+        objects.length > 0
+          ? files.filter((file) => uploadedKeys.has(file.objectKey ?? file.object_key ?? file.key))
+          : files;
+      if (filesToRecord.length > 0) {
+        await client.upsertFiles(filesToRecord.map(toFileRow));
       }
       return { uploaded, bytes, skipped };
     },

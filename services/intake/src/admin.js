@@ -19,9 +19,10 @@
  *   - every decision writes an audit row (reference, file, decision, actor,
  *     time) and is mirrored best-effort; D1 remains authoritative.
  */
-import { readBoundedJson } from "./body.js";
+import { actualContentLength, mediaTypeOf, readBoundedJson } from "./body.js";
 import { constantTimeEqual } from "./core.js";
 import {
+  clientAddressFrom,
   recordRateFailure,
   releaseRateSlot,
   reserveRateSlot,
@@ -109,6 +110,9 @@ function sessionCookie(token, maxAgeSeconds) {
  * Resolves the console's owner and code secret from the environment. Returns
  * `null` when the console is not configured; throws `TotpConfigError` on a
  * present-but-invalid value so the caller can log it and fail closed.
+ *
+ * A dedicated `ADMIN_TOTP_SECRET` is required unless
+ * `ALLOW_TOKEN_DERIVED_TOTP === "1"` is explicitly set.
  */
 export async function resolveAdminAuth(env = {}) {
   const rawEmail = cleanString(env.ADMIN_EMAIL) || OWNER_EMAIL_DEFAULT;
@@ -118,22 +122,25 @@ export async function resolveAdminAuth(env = {}) {
   }
   const rawSecret = cleanString(env.ADMIN_TOTP_SECRET);
   const token = cleanString(env.INTAKE_ADMIN_TOKEN);
-  if (!rawSecret && token.length < 32) return null;
-  const totpSecret = await resolveTotpSecret({ totpSecret: rawSecret, token });
+  const allowTokenDerived = cleanString(env.ALLOW_TOKEN_DERIVED_TOTP) === "1";
+  if (!rawSecret && (!allowTokenDerived || token.length < 32)) return null;
+  const totpSecret = await resolveTotpSecret({
+    totpSecret: rawSecret,
+    token,
+    allowTokenDerived,
+  });
   return { ownerEmail, totpSecret };
 }
 
-function requestAddress(request) {
-  return (
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown"
-  );
+function requestAddress(request, deps) {
+  return clientAddressFrom(request, {
+    trustForwardedFor: deps?.trustForwardedFor === true,
+  });
 }
 
 async function clientKey(request, deps, scope) {
   const fingerprint = await sha256Hex(
-    `${deps.rateSalt ?? "ovanite-intake"}:${scope}:${requestAddress(request)}`,
+    `${deps.rateSalt ?? "ovanite-intake"}:${scope}:${requestAddress(request, deps)}`,
   );
   return fingerprint;
 }
@@ -151,8 +158,7 @@ function requireAdminOrigin(request) {
 }
 
 async function readJsonBody(request) {
-  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  if (!contentType.includes("application/json")) {
+  if (mediaTypeOf(request.headers.get("content-type")) !== "application/json") {
     return { error: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
   const bounded = await readBoundedJson(request, MAX_JSON_BYTES);
@@ -191,7 +197,7 @@ async function authorizeAdmin(request, deps) {
     !session ||
     Number(session.expiresAt) <= now ||
     session.email !== deps.adminAuth.ownerEmail ||
-    (session.role ?? "owner") !== "owner"
+    session.role !== "owner"
   ) {
     return json(401, { ok: false, error: "unauthorized" });
   }
@@ -248,6 +254,13 @@ export async function handleAdminLogin(request, deps) {
 
   const failed = async () => {
     await recordRateFailure(deps.store, bucket, windowStart, reservation);
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "intake_admin_login_failed",
+        requestId: deps.requestId ?? null,
+      }),
+    );
     return json(401, { ok: false, error: "invalid_credentials" });
   };
 
@@ -285,7 +298,13 @@ export async function handleAdminLogin(request, deps) {
   if (typeof deps.store.createAdminSession !== "function") {
     return json(503, { ok: false, error: "unavailable" });
   }
-  await deps.store.createAdminSession(hash, deps.adminAuth.ownerEmail, createdAt, expiresAt);
+  await deps.store.createAdminSession(
+    hash,
+    deps.adminAuth.ownerEmail,
+    createdAt,
+    expiresAt,
+    "owner",
+  );
   if (typeof deps.store.deleteExpiredAdminSessions === "function") {
     await deps.store.deleteExpiredAdminSessions(now);
   }
@@ -371,11 +390,11 @@ export async function handleAdminSubmissions(request, deps) {
   const url = new URL(request.url);
   const limit = Math.min(
     200,
-    Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50),
+    Math.max(1, Math.trunc(Number(url.searchParams.get("limit") ?? 50) || 50)),
   );
   const offset = Math.min(
     100_000,
-    Math.max(0, Number(url.searchParams.get("offset") ?? 0) || 0),
+    Math.max(0, Math.trunc(Number(url.searchParams.get("offset") ?? 0) || 0)),
   );
 
   const rows = await deps.store.list(limit, offset);
@@ -418,21 +437,21 @@ export async function handleAdminSubmissions(request, deps) {
 function cookieSafeFileName(name) {
   const cleaned = String(name ?? "attachment")
     // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
-    .replace(/[\u0000-\u001f\u007f"\\]/g, "")
+    .replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"\\;]/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return cleaned || "attachment";
 }
 
-async function readFileBytes(file, deps) {
+async function readFileObject(file, deps) {
   if (deps.attachments) {
     const object = await deps.attachments.get(file.objectKey);
-    if (object) return object.body;
+    if (object) return { body: object.body, object };
   }
   if (deps.mirror) {
     try {
       const mirrored = await deps.mirror.getObject(file.objectKey);
-      if (mirrored) return mirrored.body;
+      if (mirrored) return { body: mirrored.body, object: mirrored };
     } catch {
       return null;
     }
@@ -456,7 +475,7 @@ export async function handleAdminFile(request, deps) {
   if (!UUID_PATTERN.test(fileId)) {
     return json(400, { ok: false, error: "invalid" });
   }
-  if (!deps.attachments || typeof deps.store.findFile !== "function") {
+  if ((!deps.attachments && !deps.mirror) || typeof deps.store.findFile !== "function") {
     return json(503, { ok: false, error: "unavailable" });
   }
   const file = await deps.store.findFile(fileId);
@@ -466,20 +485,20 @@ export async function handleAdminFile(request, deps) {
   if (inline && !PREVIEWABLE_TYPES.has(file.contentType)) {
     return json(400, { ok: false, error: "not_previewable" });
   }
-  const body = await readFileBytes(file, deps);
-  if (!body) return json(404, { ok: false, error: "not_found" });
+  const found = await readFileObject(file, deps);
+  if (!found || !found.body) return json(404, { ok: false, error: "not_found" });
 
   const safeName = cookieSafeFileName(file.name);
   const disposition = inline ? "inline" : "attachment";
-  return new Response(body, {
-    headers: {
-      "content-type": file.contentType,
-      "content-length": String(file.size),
-      "content-disposition": `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
-      ...BASE_HEADERS,
-      "content-security-policy": "default-src 'none'; sandbox",
-    },
-  });
+  const contentLength = actualContentLength(found.body, found.object);
+  const headers = {
+    "content-type": file.contentType,
+    "content-disposition": `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    ...BASE_HEADERS,
+    "content-security-policy": "default-src 'none'; sandbox",
+  };
+  if (contentLength !== null) headers["content-length"] = contentLength;
+  return new Response(found.body, { headers });
 }
 
 async function mirrorReview(deps, payload) {
@@ -529,7 +548,10 @@ export async function handleAdminReviewSubmission(request, deps) {
   if (!UUID_PATTERN.test(submissionId)) {
     return json(400, { ok: false, error: "invalid" });
   }
-  if (typeof deps.store.updateSubmissionReview !== "function") {
+  if (
+    typeof deps.store.reviewSubmission !== "function" &&
+    typeof deps.store.updateSubmissionReview !== "function"
+  ) {
     return json(503, { ok: false, error: "unavailable" });
   }
   const read = await readJsonBody(request);
@@ -546,14 +568,31 @@ export async function handleAdminReviewSubmission(request, deps) {
   if (!existing) return json(404, { ok: false, error: "not_found" });
 
   const reviewedAt = new Date(deps.now).toISOString();
-  const updated = await deps.store.updateSubmissionReview(
+  const auditEntry = {
+    id: crypto.randomUUID(),
     submissionId,
+    fileId: null,
     decision,
-    reviewedAt,
-  );
-  if (!updated) return json(404, { ok: false, error: "not_found" });
-
-  await recordAudit(deps, { submissionId, decision });
+    actorEmail: deps.adminAuth.ownerEmail,
+    createdAt: reviewedAt,
+  };
+  if (typeof deps.store.reviewSubmission === "function") {
+    const updated = await deps.store.reviewSubmission(
+      submissionId,
+      decision,
+      reviewedAt,
+      auditEntry,
+    );
+    if (!updated) return json(404, { ok: false, error: "not_found" });
+  } else {
+    const updated = await deps.store.updateSubmissionReview(
+      submissionId,
+      decision,
+      reviewedAt,
+    );
+    if (!updated) return json(404, { ok: false, error: "not_found" });
+    await recordAudit(deps, { submissionId, decision });
+  }
   await mirrorReview(deps, {
     submissionId,
     fileId: null,
@@ -593,7 +632,8 @@ export async function handleAdminReviewFile(request, deps) {
   }
   if (
     typeof deps.store.findFile !== "function" ||
-    typeof deps.store.updateFileReview !== "function"
+    (typeof deps.store.reviewFile !== "function" &&
+      typeof deps.store.updateFileReview !== "function")
   ) {
     return json(503, { ok: false, error: "unavailable" });
   }
@@ -608,14 +648,31 @@ export async function handleAdminReviewFile(request, deps) {
   if (!existing) return json(404, { ok: false, error: "not_found" });
 
   const reviewedAt = new Date(deps.now).toISOString();
-  const updated = await deps.store.updateFileReview(fileId, decision, reviewedAt);
-  if (!updated) return json(404, { ok: false, error: "not_found" });
-
-  await recordAudit(deps, {
+  const auditEntry = {
+    id: crypto.randomUUID(),
     submissionId: existing.submissionId,
     fileId,
     decision,
-  });
+    actorEmail: deps.adminAuth.ownerEmail,
+    createdAt: reviewedAt,
+  };
+  let updated;
+  if (typeof deps.store.reviewFile === "function") {
+    updated = await deps.store.reviewFile(fileId, decision, reviewedAt, auditEntry);
+    if (!updated) return json(404, { ok: false, error: "not_found" });
+  } else {
+    const result = await deps.store.updateFileReview(fileId, decision, reviewedAt);
+    if (!result) return json(404, { ok: false, error: "not_found" });
+    updated =
+      typeof result === "object"
+        ? result
+        : { ...existing, reviewStatus: decision, reviewedAt };
+    await recordAudit(deps, {
+      submissionId: existing.submissionId,
+      fileId,
+      decision,
+    });
+  }
   await mirrorReview(deps, {
     submissionId: existing.submissionId,
     fileId,

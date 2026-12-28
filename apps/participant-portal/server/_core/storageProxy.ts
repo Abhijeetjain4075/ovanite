@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import type { Express } from "express";
 import { ENV } from "./env";
 import { describeOperationalFailure } from "./redact";
@@ -8,7 +9,23 @@ const MAX_UPSTREAM_JSON_BYTES = 8 * 1024;
 const UPSTREAM_TIMEOUT_MS = 5_000;
 const PUBLIC_STORAGE_PREFIX = "generated/";
 
-export function resolveSignedRedirect(raw: unknown): string | null {
+function matchesAllowedHosts(hostname: string, rawAllowlist: string): boolean {
+  const entries = rawAllowlist
+    .split(",")
+    .map(item => item.trim().toLowerCase().replace(/\.$/, ""))
+    .filter(Boolean);
+  if (entries.length === 0) return !ENV.isProduction;
+  return entries.some(entry =>
+    entry.startsWith(".")
+      ? hostname.endsWith(entry) && hostname.length > entry.length
+      : hostname === entry,
+  );
+}
+
+export function resolveSignedRedirect(
+  raw: unknown,
+  allowedHosts: string = ENV.storageAllowedHosts,
+): string | null {
   if (typeof raw !== "string") return null;
   const value = raw.trim();
   if (value.length === 0 || value.length > MAX_SIGNED_URL_LENGTH) return null;
@@ -21,10 +38,27 @@ export function resolveSignedRedirect(raw: unknown): string | null {
     return null;
   }
 
-  if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    (parsed.port !== "" && parsed.port !== "443")
+  ) {
     return null;
   }
-  if (!parsed.hostname || parsed.hostname.endsWith(".")) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host.endsWith(".")) return null;
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    isIP(bare) !== 0
+  ) {
+    return null;
+  }
+  if (!matchesAllowedHosts(host, allowedHosts)) return null;
   return parsed.toString();
 }
 
@@ -81,6 +115,10 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 }
 
 export function registerStorageProxy(app: Express) {
+  app.get("/manus-storage", (_req, res) => {
+    res.status(404).send("Not found");
+  });
+
   app.get("/manus-storage/*", async (req, res) => {
     const rawKey = (req.params as Record<string, string>)[0];
     if (!rawKey) {

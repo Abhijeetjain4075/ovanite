@@ -19,8 +19,10 @@ export default function TermsPage() {
   const [content, setContent] = useState(placeholderText);
   const [editing, setEditing] = useState(false);
   const [existingDraft, setExistingDraft] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const containsPlaceholder = content.includes("CONFIGURABLE PROGRAM TERMS — PLACEHOLDER");
 
   useEffect(() => {
     if (!query.data || existingDraft || editing) return;
@@ -30,6 +32,7 @@ export default function TermsPage() {
       setTitle(draft.title);
       setContent(draft.content);
       setExistingDraft(true);
+      setDirty(false);
     }
   }, [query.data, existingDraft, editing]);
 
@@ -39,6 +42,7 @@ export default function TermsPage() {
     setTitle("Ovanite Program Terms");
     setContent(placeholderText);
     setExistingDraft(false);
+    setDirty(true);
     setEditing(true);
     setNotice("");
     setError("");
@@ -50,7 +54,10 @@ export default function TermsPage() {
     setTitle(draft.title);
     setContent(draft.content);
     setExistingDraft(true);
+    setDirty(false);
     setEditing(true);
+    setNotice("");
+    setError("");
   }
   async function saveDraft() {
     setError("");
@@ -59,6 +66,7 @@ export default function TermsPage() {
       if (existingDraft) await updateDraft.mutateAsync({ version, title, content });
       else await createDraft.mutateAsync({ version, title, content });
       setExistingDraft(true);
+      setDirty(false);
       setNotice(`Draft ${version} saved.`);
       await utils.portal.admin.termsVersions.invalidate();
     } catch (problem) {
@@ -66,7 +74,8 @@ export default function TermsPage() {
     }
   }
   async function publishDraft() {
-    if (!existingDraft) { setError("Save the draft before publishing."); return; }
+    if (!existingDraft || dirty) { setError("Save your changes before publishing."); return; }
+    if (containsPlaceholder) { setError("Replace placeholder terms copy with approved legal text before publishing."); return; }
     if (!window.confirm(`Publish terms ${version}? New participants will accept this exact text. Prior accepted versions remain unchanged.`)) return;
     setError("");
     setNotice("");
@@ -74,6 +83,7 @@ export default function TermsPage() {
       await publish.mutateAsync({ version });
       setNotice(`Terms ${version} published. Previous acceptances remain attached to their original version.`);
       setEditing(false);
+      setDirty(false);
       await Promise.all([utils.portal.admin.termsVersions.invalidate(), utils.portal.currentTerms.get.invalidate()]);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "The terms version could not be published.");
@@ -110,14 +120,14 @@ export default function TermsPage() {
               {!editing && versions.some(item => item.status === "draft") && isOwner && <button className="text-link" type="button" onClick={openDraft}>Edit draft</button>}
             </div>
             {editing ? (
-              <div className="terms-editor">
-                <label className="field-label" htmlFor="terms-version">Version identifier</label><input id="terms-version" value={version} onChange={event => setVersion(event.target.value)} disabled={existingDraft} placeholder="terms-1.0" />
-                <label className="field-label" htmlFor="terms-title">Display title</label><input id="terms-title" value={title} onChange={event => setTitle(event.target.value)} maxLength={200} />
+              <form className="terms-editor" onSubmit={event => { event.preventDefault(); void saveDraft(); }}>
+                <label className="field-label" htmlFor="terms-version">Version identifier</label><input id="terms-version" value={version} onChange={event => { setVersion(event.target.value); setDirty(true); }} disabled={existingDraft} maxLength={64} placeholder="terms-1.0" required />
+                <label className="field-label" htmlFor="terms-title">Display title</label><input id="terms-title" value={title} onChange={event => { setTitle(event.target.value); setDirty(true); }} maxLength={200} required />
                 <label className="field-label" htmlFor="terms-content">Program terms text</label><p className="field-hint">This exact text becomes immutable after publication and remains visible in each accepted-version record.</p>
-                <textarea id="terms-content" value={content} onChange={event => setContent(event.target.value)} rows={17} maxLength={50000} />
-                <div className="terms-editor-note"><ShieldAlert size={15} /><span>Placeholder text must be replaced with approved legal language before publication.</span></div>
-                <div className="wizard-actions"><button className="button button-secondary" type="button" onClick={() => setEditing(false)}>Cancel</button><button className="button button-secondary" type="button" disabled={!isOwner || createDraft.isPending || updateDraft.isPending} onClick={() => void saveDraft()}><Save size={14} /> Save draft</button><button className="button button-primary" type="button" disabled={!isOwner || publish.isPending || !existingDraft} onClick={() => void publishDraft()}>Publish version</button></div>
-              </div>
+                <textarea id="terms-content" value={content} onChange={event => { setContent(event.target.value); setDirty(true); }} rows={17} maxLength={50000} required />
+                <div className="terms-editor-note"><ShieldAlert size={15} /><span>{containsPlaceholder ? "Placeholder text must be replaced with approved legal language before publication." : dirty ? "Save draft changes before publishing this version." : "Draft is saved and ready to publish when approved."}</span></div>
+                <div className="wizard-actions"><button className="button button-secondary" type="button" onClick={() => { setEditing(false); setDirty(false); }}>Cancel</button><button className="button button-secondary" type="submit" disabled={!isOwner || createDraft.isPending || updateDraft.isPending}><Save size={14} /> Save draft</button><button className="button button-primary" type="button" disabled={!isOwner || publish.isPending || !existingDraft || dirty || containsPlaceholder} onClick={() => void publishDraft()}>Publish version</button></div>
+              </form>
             ) : current ? (
               <div className="published-terms"><div className="terms-document-head"><span className="mono">VERSION / {current.version}</span><span className="version-state published">PUBLISHED</span></div><pre>{current.content}</pre></div>
             ) : (

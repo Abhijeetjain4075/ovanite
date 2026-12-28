@@ -25,6 +25,15 @@ export const REQUIRED_DEPLOYED_KEYS = [
   "backend_canister_id",
 ] as const;
 
+export const KNOWN_RUNTIME_CONFIG_KEYS = [
+  "backend_host",
+  "backend_canister_id",
+  "project_id",
+  "ii_derivation_origin",
+  "storage_gateway_url",
+  "intake_api_origin",
+] as const;
+
 export type RuntimeConfig = Record<string, string>;
 
 function isPlaceholder(value: string): boolean {
@@ -39,6 +48,7 @@ export function readRuntimeConfigValue(
   config: Record<string, unknown>,
   key: string,
 ): string | null {
+  if (!Object.hasOwn(config, key)) return null;
   const value = config[key];
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -53,11 +63,16 @@ const readString = readRuntimeConfigValue;
  * contract the same way.
  */
 export function isCanonicalPrincipal(value: string): boolean {
+  if (value === "aaaaa-aa" || value === "2vxsx-fae") return false;
   try {
     return Principal.fromText(value).toText() === value;
   } catch {
     return false;
   }
+}
+
+export function isHttpsOriginOnly(value: string): boolean {
+  return describeHttpsUrl(value, "origin", { originOnly: true }) === null;
 }
 
 function describeHttpsUrl(
@@ -101,7 +116,16 @@ export function findRuntimeConfigProblems(config: unknown): string[] {
   const record = config as Record<string, unknown>;
   const problems: string[] = [];
 
+  for (const key of KNOWN_RUNTIME_CONFIG_KEYS) {
+    if (Object.hasOwn(record, key) && typeof record[key] !== "string") {
+      problems.push(`${key} must be a string.`);
+    }
+  }
+
   for (const key of REQUIRED_DEPLOYED_KEYS) {
+    if (Object.hasOwn(record, key) && typeof record[key] !== "string") {
+      continue;
+    }
     if (readString(record, key) === null) {
       problems.push(
         `${key} is unset or still the build placeholder "${RUNTIME_CONFIG_PLACEHOLDER}"; the deployed bundle cannot reach the backend.`,
@@ -161,11 +185,19 @@ export function findRuntimeConfigProblems(config: unknown): string[] {
 export async function loadRuntimeConfig(
   fetcher: typeof fetch = fetch,
 ): Promise<RuntimeConfig> {
-  const response = await fetcher(RUNTIME_CONFIG_PATH, {
-    cache: "no-store",
-    credentials: "same-origin",
-    headers: { accept: "application/json" },
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5_000);
+  let response: Response;
+  try {
+    response = await fetcher(RUNTIME_CONFIG_PATH, {
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
   if (!response.ok) {
     throw new Error(
       `${RUNTIME_CONFIG_PATH} returned HTTP ${response.status} ${response.statusText}.`.trim(),
@@ -182,10 +214,17 @@ export async function loadRuntimeConfig(
     throw new Error(`${RUNTIME_CONFIG_PATH} must contain a JSON object.`);
   }
 
-  const config: RuntimeConfig = {};
-  for (const [key, value] of Object.entries(
-    parsed as Record<string, unknown>,
-  )) {
+  const record = parsed as Record<string, unknown>;
+  for (const key of KNOWN_RUNTIME_CONFIG_KEYS) {
+    if (Object.hasOwn(record, key) && typeof record[key] !== "string") {
+      throw new Error(
+        `${RUNTIME_CONFIG_PATH} field "${key}" must be a string.`,
+      );
+    }
+  }
+
+  const config: RuntimeConfig = Object.create(null) as RuntimeConfig;
+  for (const [key, value] of Object.entries(record)) {
     if (typeof value === "string") config[key] = value;
   }
   return config;

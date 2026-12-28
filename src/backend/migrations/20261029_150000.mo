@@ -96,7 +96,8 @@ module {
     lastSeenAt : Nat;
   };
 
-  // Exact actor state after migration 20260918_140000; this folds the pending // product-image field and authorization-hardening changes into one migration.
+  // Exact actor state after migration 20260918_140000; this folds the pending
+  // product-image field and authorization-hardening changes into one migration.
   type OldActor = {
     accessControlState : AccessControl.AccessControlState;
     admins : Map.Map<Principal, Admin>;

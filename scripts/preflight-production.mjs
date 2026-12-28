@@ -18,14 +18,28 @@
  * preflight would allow a deployment.
  */
 import { readFile } from "node:fs/promises";
+import net from "node:net";
 import { Principal } from "@icp-sdk/core/principal";
+import { isDisallowedIp } from "./load-test.mjs";
 import {
   buildRuntimeConfig,
   describeDeployabilityWarnings,
   findDeployabilityProblems,
 } from "../src/frontend/scripts/generate-runtime-config.mjs";
 
-const args = new Set(process.argv.slice(2));
+const ALLOWED_FLAGS = new Set(["--strict", "--self-test", "--no-portal", "--help", "-h"]);
+const rawArgs = process.argv.slice(2);
+for (const flag of rawArgs) {
+  if (!ALLOWED_FLAGS.has(flag)) {
+    console.error(`Unknown argument: ${flag}\nUsage: node scripts/preflight-production.mjs [--strict] [--self-test] [--no-portal]`);
+    process.exit(1);
+  }
+}
+const args = new Set(rawArgs);
+if (args.has("--help") || args.has("-h")) {
+  console.info("Usage: node scripts/preflight-production.mjs [--strict] [--self-test] [--no-portal]");
+  process.exit(0);
+}
 const strict = args.has("--strict");
 const selfTest = args.has("--self-test");
 const includePortal = !args.has("--no-portal");
@@ -54,6 +68,101 @@ function fail(id, detail) {
 
 function describe(error) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Strips Motoko line (`//`) and nested/non-nested block (`slash-star ... star-slash`)
+ * comments while preserving double-quoted string literals so commented-out
+ * constants cannot fool static source checks.
+ */
+function stripMotokoComments(source) {
+  let out = "";
+  let inString = false;
+  let blockDepth = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (blockDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockDepth += 1;
+        i += 1;
+      } else if (ch === "*" && next === "/") {
+        blockDepth -= 1;
+        i += 1;
+      } else if (ch === "\n") {
+        out += "\n";
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      if (i < source.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      blockDepth = 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function isPlaceholderHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (["localhost", "host", "db"].includes(host)) return true;
+  if (net.isIP(host) && isDisallowedIp(host, { allowLoopback: false })) return true;
+  if (/\.(invalid|test|example|local|localhost)$/.test(host)) return true;
+  if (["example.com", "example.org", "example.net"].includes(host)) return true;
+  return false;
+}
+
+function hasSufficientSecretEntropy(secret) {
+  if (secret.length < 32) return false;
+  const unique = new Set(secret).size;
+  if (unique < 12) return false;
+  if (/^(.{1,8})\1+$/.test(secret)) return false;
+  return true;
+}
+
+function hasTlsDatabaseParam(databaseUrl) {
+  const params = databaseUrl.searchParams;
+  const sslAccept = (params.get("sslaccept") ?? "").toLowerCase();
+  if (sslAccept && sslAccept !== "strict") return false;
+  const sslMode = (params.get("ssl-mode") ?? params.get("sslmode") ?? "").toLowerCase();
+  if (sslMode === "disabled" || sslMode === "disable" || sslMode === "preferred") return false;
+  if (["required", "require", "verify_ca", "verify_identity", "verify-full"].includes(sslMode)) return true;
+  const ssl = (params.get("ssl") ?? "").trim();
+  const sslLower = ssl.toLowerCase();
+  if (sslLower === "false" || sslLower === "0" || sslLower === "disabled") return false;
+  if (ssl.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(ssl);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+      for (const [key, val] of Object.entries(parsed)) {
+        if (key.toLowerCase() === "rejectunauthorized" && val === false) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (sslLower === "true" || sslLower === "1" || sslLower === "required") return true;
+  return sslAccept === "strict";
 }
 
 function isCanonicalPrincipal(value) {
@@ -96,7 +205,7 @@ async function checkOwnerPrincipal() {
   const id = "backend.owner-principal";
   let source;
   try {
-    source = await readSource(OWNER_SOURCE);
+    source = stripMotokoComments(await readSource(OWNER_SOURCE));
   } catch (error) {
     fail(id, describe(error));
     return;
@@ -151,7 +260,7 @@ async function checkLegalCopy() {
   const id = "content.legal-copy";
   let source;
   try {
-    source = await readSource(CONTENT_SEED_SOURCE);
+    source = stripMotokoComments(await readSource(CONTENT_SEED_SOURCE));
   } catch (error) {
     fail(id, describe(error));
     return;
@@ -177,17 +286,28 @@ function checkPortalRuntimeConfig() {
   const missing = [];
   if (!clean(env.MANUS_PROJECT_ID)) missing.push("MANUS_PROJECT_ID");
   if (!clean(env.OWNER_OPEN_ID)) missing.push("OWNER_OPEN_ID");
-  if (clean(env.MANUS_JWT_SECRET).length < 32) {
+
+  const jwtSecret = clean(env.MANUS_JWT_SECRET);
+  if (jwtSecret.length < 32) {
     missing.push("MANUS_JWT_SECRET (at least 32 characters)");
+  } else if (!hasSufficientSecretEntropy(jwtSecret)) {
+    missing.push("MANUS_JWT_SECRET (low entropy or repeated pattern)");
   }
+
   try {
     const oauth = new URL(clean(env.MANUS_OAUTH_API_URL));
-    if (oauth.protocol !== "https:" || oauth.username || oauth.password) {
-      missing.push("MANUS_OAUTH_API_URL (absolute HTTPS URL without credentials)");
+    if (
+      oauth.protocol !== "https:" ||
+      oauth.username ||
+      oauth.password ||
+      isPlaceholderHost(oauth.hostname)
+    ) {
+      missing.push("MANUS_OAUTH_API_URL (non-local HTTPS URL without credentials)");
     }
   } catch {
     missing.push("MANUS_OAUTH_API_URL (absolute HTTPS URL)");
   }
+
   try {
     const database = new URL(clean(env.DATABASE_URL));
     if (
@@ -196,16 +316,67 @@ function checkPortalRuntimeConfig() {
       !database.pathname.replace(/^\//, "")
     ) {
       missing.push("DATABASE_URL (mysql:// URL with host and database name)");
+    } else if (isPlaceholderHost(database.hostname)) {
+      missing.push("DATABASE_URL (must not point to localhost or a placeholder host)");
+    } else if (!hasTlsDatabaseParam(database)) {
+      missing.push("DATABASE_URL (must enforce TLS, e.g. ?ssl-mode=REQUIRED or ?ssl=true)");
     }
   } catch {
     missing.push("DATABASE_URL (mysql:// URL)");
   }
 
   if (missing.length > 0) {
-    fail(id, `portal is not deployable; missing: ${missing.join(", ")}`);
-    return;
+    fail(id, `portal is not deployable; missing/invalid: ${missing.join(", ")}`);
+  } else {
+    pass(id, "portal runtime configuration is complete");
   }
-  pass(id, "portal runtime configuration is complete");
+
+  // Optional/feature-gated portal vars: warn when unset, validate basic safety when set.
+  const metricsToken = clean(env.METRICS_TOKEN);
+  if (!metricsToken) {
+    warn(`${id}.metrics`, "METRICS_TOKEN is unset; /api/metrics stays disabled (404).");
+  } else if (!hasSufficientSecretEntropy(metricsToken)) {
+    warn(`${id}.metrics`, "METRICS_TOKEN is short or low-entropy; generate at least 32 random characters.");
+  }
+
+  const assessmentVars = [
+    "OVANITE_GITHUB_ACTIONS_TOKEN",
+    "OVANITE_ASSESSMENT_CALLBACK_SECRET",
+    "OVANITE_ASSESSMENT_PORTAL_BASE_URL",
+    "OVANITE_ASSESSMENT_PORTAL_ALLOWED_HOST",
+  ];
+  const presentAssessment = assessmentVars.filter((name) => Boolean(clean(env[name])));
+  if (presentAssessment.length === 0) {
+    warn(`${id}.assessment`, "static-assessment integration variables are unset; automated dispatch stays disabled.");
+  } else if (presentAssessment.length < assessmentVars.length) {
+    const missingAssessment = assessmentVars.filter((name) => !clean(env[name]));
+    fail(`${id}.assessment`, `partial static-assessment configuration; missing: ${missingAssessment.join(", ")}`);
+  } else if (!hasSufficientSecretEntropy(clean(env.OVANITE_ASSESSMENT_CALLBACK_SECRET))) {
+    fail(`${id}.assessment`, "OVANITE_ASSESSMENT_CALLBACK_SECRET is short or low-entropy.");
+  } else {
+    try {
+      const base = new URL(clean(env.OVANITE_ASSESSMENT_PORTAL_BASE_URL));
+      const allowedHost = clean(env.OVANITE_ASSESSMENT_PORTAL_ALLOWED_HOST).toLowerCase().replace(/\.$/, "");
+      if (
+        base.protocol !== "https:" ||
+        base.username ||
+        base.password ||
+        (base.pathname !== "/" && base.pathname !== "") ||
+        base.search ||
+        base.hash ||
+        base.hostname.toLowerCase().replace(/\.$/, "") !== allowedHost ||
+        isPlaceholderHost(base.hostname)
+      ) {
+        fail(`${id}.assessment`, "OVANITE_ASSESSMENT_PORTAL_BASE_URL must be a non-local HTTPS origin (no path, query, fragment, or credentials) matching OVANITE_ASSESSMENT_PORTAL_ALLOWED_HOST.");
+      }
+    } catch {
+      fail(`${id}.assessment`, "OVANITE_ASSESSMENT_PORTAL_BASE_URL must be an absolute HTTPS URL.");
+    }
+  }
+
+  if (!clean(env.RELEASE) && !clean(env.GIT_SHA)) {
+    warn(`${id}.observability`, "RELEASE / GIT_SHA is unset; logs and metrics report release=unknown.");
+  }
 }
 
 async function run() {

@@ -12,9 +12,16 @@
  * alert codes and sanitized messages leave the process, so it is safe to run
  * from CI logs.
  */
+import dns from "node:dns";
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { createSafeLookup, isDisallowedIp } from "./load-test.mjs";
 
 export const DEFAULT_THRESHOLDS = {
   errorRatio: 0.02,
@@ -24,6 +31,7 @@ export const DEFAULT_THRESHOLDS = {
 };
 
 const MIN_TOKEN_LENGTH = 32;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export function parsePrometheusText(text) {
   const samples = [];
@@ -33,16 +41,14 @@ export function parsePrometheusText(text) {
     const match = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+([^\s]+)(?:\s+-?\d+)?$/);
     if (!match) continue;
     const [, name, labelText = "", rawValue] = match;
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(rawValue)) continue;
     const value = Number(rawValue);
-    if (!Number.isFinite(value)) continue;
+    if (!Number.isFinite(value) || value < 0) continue;
     const labels = {};
     const labelPattern = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"/g;
     let labelMatch;
     while ((labelMatch = labelPattern.exec(labelText)) !== null) {
-      labels[labelMatch[1]] = labelMatch[2]
-        .replace(/\\n/g, "\n")
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, "\\");
+      labels[labelMatch[1]] = labelMatch[2].replace(/\\([\\n"])/g, (_m, ch) => (ch === "n" ? "\n" : ch));
     }
     samples.push({ name, labels, value });
   }
@@ -72,6 +78,11 @@ function percentileFromBuckets(bucketSamples, totalCount, quantile) {
  */
 export function evaluatePortalAlerts(input) {
   const thresholds = { ...DEFAULT_THRESHOLDS, ...(input.thresholds ?? {}) };
+  for (const [key, value] of Object.entries(thresholds)) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new Error(`Invalid alert threshold: ${key}`);
+    }
+  }
   const alerts = [];
   const add = (code, severity, message) => alerts.push({ code, severity, message });
 
@@ -88,6 +99,14 @@ export function evaluatePortalAlerts(input) {
   }
 
   const samples = parsePrometheusText(input.metricsText ?? "");
+  const hasExpectedMetric = samples.some(
+    sample => sample.name === "portal_build_info" || sample.name === "portal_readiness_checks_total",
+  );
+  if (!hasExpectedMetric) {
+    add("metrics_unavailable", "critical", "The metrics endpoint returned no expected portal metric samples (portal_build_info or portal_readiness_checks_total).");
+    return { ok: false, alerts, info: { thresholds } };
+  }
+
   const info = { thresholds, requests: { total: 0, serverErrors: 0 }, p95Seconds: null, release: null };
 
   let notReadyChecks = 0;
@@ -140,24 +159,125 @@ export function evaluatePortalAlerts(input) {
       add("operational_errors", "critical", `portal_errors_total{operation="${operation}"} is ${Math.round(count)}. Review structured error reports.`);
     }
   }
+  // This counter is cumulative for the current process lifetime; use Prometheus
+  // `increase(...[15m])` for windowed alerting or restart after fixing drift.
   if (notReadyChecks > 0) {
-    add("readiness_history", "warning", "The portal reported not_ready during this process lifetime. Check configuration or schema drift.");
+    add("readiness_history", "warning", `The portal reported not_ready ${Math.round(notReadyChecks)} time(s) during this process lifetime (cumulative counter). Check configuration or schema drift.`);
   }
 
   return { ok: alerts.length === 0, alerts, info };
 }
 
 export function resolveWebhookUrl(value) {
-  const trimmed = String(value ?? "").trim();
-  if (!trimmed) return null;
-  const parsed = new URL(trimmed);
+  const raw = String(value ?? "");
+  if (!raw.trim()) return null;
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error("ALERT_WEBHOOK_URL must not contain control characters.");
+  }
+  const parsed = new URL(raw.trim());
   if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
     throw new Error("ALERT_WEBHOOK_URL must be an absolute https URL without embedded credentials.");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    (net.isIP(host) && isDisallowedIp(host, { allowLoopback: false }))
+  ) {
+    throw new Error("ALERT_WEBHOOK_URL must not target a loopback, private, or link-local host.");
   }
   return parsed.toString();
 }
 
-export async function postAlertWebhook(url, evaluation, { fetchImpl = fetch, timeoutMs = 5000 } = {}) {
+function isAllowedMetricsContentType(contentType) {
+  const normalized = String(contentType ?? "").trim().toLowerCase();
+  return (
+    normalized.startsWith("text/plain") ||
+    normalized.startsWith("application/openmetrics-text")
+  );
+}
+
+async function readStreamWithLimit(stream, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error("response_body_too_large");
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function requestWithSafeLookup(urlString, { method = "GET", headers = {}, body = null, timeoutMs = 10_000, allowInsecureLocal = false } = {}) {
+  const url = new URL(urlString);
+  const client = url.protocol === "https:" ? https : http;
+  const lookup = createSafeLookup({ allowInsecureLocal, resolveImpl: dns.lookup });
+  return new Promise((resolveReq, rejectReq) => {
+    const req = client.request(
+      url,
+      { method, headers, lookup, agent: false },
+      async (res) => {
+        try {
+          const text = await readStreamWithLimit(res, MAX_RESPONSE_BYTES);
+          const status = res.statusCode ?? 0;
+          resolveReq({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: { get: (name) => res.headers[String(name).toLowerCase()] ?? null },
+            text: async () => text,
+            json: async () => JSON.parse(text),
+          });
+        } catch (error) {
+          res.destroy();
+          rejectReq(error);
+        }
+      },
+    );
+    const timer = setTimeout(() => {
+      const error = new Error("TimeoutError");
+      error.name = "TimeoutError";
+      req.destroy(error);
+    }, timeoutMs);
+    timer.unref?.();
+    req.on("close", () => clearTimeout(timer));
+    req.on("error", rejectReq);
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+async function readFetchResponseBounded(response) {
+  if (!response.body) {
+    const text = typeof response.text === "function" ? await response.text() : "";
+    if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) throw new Error("response_body_too_large");
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("response_body_too_large");
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export async function postAlertWebhook(url, evaluation, { fetchImpl, timeoutMs = 5000 } = {}) {
   const payload = {
     source: "ovanite-portal-alert-check",
     checkedAt: new Date().toISOString(),
@@ -169,14 +289,18 @@ export async function postAlertWebhook(url, evaluation, { fetchImpl = fetch, tim
     alerts: evaluation.alerts,
     info: evaluation.info ?? {},
   };
+  const body = JSON.stringify(payload);
+  const headers = { "content-type": "application/json", "user-agent": "ovanite-portal-alert-check" };
   try {
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "user-agent": "ovanite-portal-alert-check" },
-      body: JSON.stringify(payload),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const response = fetchImpl
+      ? await fetchImpl(url, {
+          method: "POST",
+          headers,
+          body,
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+      : await requestWithSafeLookup(url, { method: "POST", headers, body, timeoutMs, allowInsecureLocal: false });
     return { delivered: response.ok, status: response.status };
   } catch (error) {
     return { delivered: false, error: error instanceof Error ? error.name : "Error" };
@@ -187,12 +311,20 @@ function parseArguments(argv) {
   const options = { json: false, timeoutMs: 10_000, allowInsecureLocal: false, help: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
+    const readValue = () => {
+      const next = argv[index + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error(`Missing value for ${argument}`);
+      }
+      index += 1;
+      return next;
+    };
     if (argument === "--json") options.json = true;
     else if (argument === "--allow-insecure-local") options.allowInsecureLocal = true;
     else if (argument === "--help" || argument === "-h") options.help = true;
-    else if (argument === "--base-url") options.baseUrl = argv[++index];
-    else if (argument === "--token-file") options.tokenFile = argv[++index];
-    else if (argument === "--timeout-ms") options.timeoutMs = Number(argv[++index]);
+    else if (argument === "--base-url") options.baseUrl = readValue();
+    else if (argument === "--token-file") options.tokenFile = readValue();
+    else if (argument === "--timeout-ms") options.timeoutMs = Number(readValue());
     else throw new Error(`Unknown argument: ${argument}`);
   }
   if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > 60_000) {
@@ -208,13 +340,16 @@ function resolveBaseUrl(raw, allowInsecureLocal) {
   if (parsed.username || parsed.password || parsed.search || parsed.hash || (parsed.pathname !== "/" && parsed.pathname !== "")) {
     throw new Error("The portal base URL must be an origin only: no credentials, path, query, or fragment.");
   }
-  const hostname = parsed.hostname.toLowerCase();
-  const isLoopback = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  const isLoopback = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
   if (parsed.protocol === "http:" && !(allowInsecureLocal && isLoopback)) {
     throw new Error("The portal base URL must use https. Use --allow-insecure-local only for loopback tests.");
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error("The portal base URL must use https.");
+  }
+  if (net.isIP(hostname) && isDisallowedIp(hostname, { allowLoopback: allowInsecureLocal })) {
+    throw new Error("The portal base URL must not target a non-public IP address.");
   }
   return parsed.origin;
 }
@@ -223,26 +358,33 @@ export async function runAlertCheck({
   baseUrl,
   token,
   timeoutMs = 10_000,
-  fetchImpl = fetch,
+  fetchImpl,
   allowInsecureLocal = false,
 } = {}) {
   const origin = resolveBaseUrl(baseUrl, allowInsecureLocal);
-  if (typeof token !== "string" || token.length < MIN_TOKEN_LENGTH) {
+  const trimmedToken = typeof token === "string" ? token.trim() : "";
+  if (trimmedToken.length < MIN_TOKEN_LENGTH) {
     throw new Error(`PORTAL_METRICS_TOKEN must contain at least ${MIN_TOKEN_LENGTH} characters.`);
   }
   const commonHeaders = { accept: "application/json", "user-agent": "ovanite-portal-alert-check" };
 
+  const doGet = (path, headers) =>
+    fetchImpl
+      ? fetchImpl(`${origin}${path}`, {
+          headers,
+          redirect: "error",
+          cache: "no-store",
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+      : requestWithSafeLookup(`${origin}${path}`, { headers, timeoutMs, allowInsecureLocal });
+
   const jsonProbe = async (path, headers = commonHeaders) => {
     try {
-      const response = await fetchImpl(`${origin}${path}`, {
-        headers,
-        redirect: "error",
-        cache: "no-store",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const response = await doGet(path, headers);
       let body = null;
       try {
-        body = await response.json();
+        const text = fetchImpl ? await readFetchResponseBounded(response) : await response.text();
+        body = JSON.parse(text);
       } catch {
         body = null;
       }
@@ -258,14 +400,17 @@ export async function runAlertCheck({
   let metricsText = "";
   let metricsError = false;
   try {
-    const response = await fetchImpl(`${origin}/api/metrics`, {
-      headers: { ...commonHeaders, authorization: `Bearer ${token}` },
-      redirect: "error",
-      cache: "no-store",
-      signal: AbortSignal.timeout(timeoutMs),
+    const response = await doGet("/api/metrics", {
+      accept: "text/plain, application/openmetrics-text;q=0.9",
+      "user-agent": "ovanite-portal-alert-check",
+      authorization: `Bearer ${trimmedToken}`,
     });
-    if (!response.ok) metricsError = true;
-    else metricsText = await response.text();
+    const contentType = response.headers?.get?.("content-type") ?? "";
+    if (!response.ok || !isAllowedMetricsContentType(contentType)) {
+      metricsError = true;
+    } else {
+      metricsText = fetchImpl ? await readFetchResponseBounded(response) : await response.text();
+    }
   } catch {
     metricsError = true;
   }
@@ -281,6 +426,7 @@ async function main() {
   }
   const rawBaseUrl = options.baseUrl ?? process.env.PORTAL_BASE_URL ?? "";
   const baseUrl = resolveBaseUrl(rawBaseUrl, options.allowInsecureLocal);
+  const webhook = process.env.ALERT_WEBHOOK_URL ? resolveWebhookUrl(process.env.ALERT_WEBHOOK_URL) : null;
   const token = options.tokenFile
     ? (await readFile(resolve(options.tokenFile), "utf8")).trim()
     : (process.env.PORTAL_METRICS_TOKEN ?? "").trim();
@@ -291,9 +437,8 @@ async function main() {
   const evaluation = await runAlertCheck({ baseUrl, token, timeoutMs: options.timeoutMs, allowInsecureLocal: options.allowInsecureLocal });
 
   let delivery = null;
-  if (!evaluation.ok && process.env.ALERT_WEBHOOK_URL) {
-    const webhook = resolveWebhookUrl(process.env.ALERT_WEBHOOK_URL);
-    if (webhook) delivery = await postAlertWebhook(webhook, evaluation);
+  if (!evaluation.ok && webhook) {
+    delivery = await postAlertWebhook(webhook, evaluation);
   }
 
   const result = { ...evaluation, ...(delivery ? { webhook: delivery } : {}) };
@@ -308,8 +453,16 @@ async function main() {
   return evaluation.ok ? 0 : 2;
 }
 
-const invokedPath = process.argv[1] ? resolve(process.argv[1]) : "";
-if (invokedPath === fileURLToPath(import.meta.url)) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   main()
     .then(code => { process.exitCode = code; })
     .catch(error => {
@@ -317,3 +470,4 @@ if (invokedPath === fileURLToPath(import.meta.url)) {
       process.exitCode = 1;
     });
 }
+

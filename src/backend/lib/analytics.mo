@@ -1,68 +1,110 @@
 import Map "mo:core/Map";
+import List "mo:core/List";
 import Char "mo:core/Char";
+import Text "mo:core/Text";
 import Types "../types/analytics";
 
 module {
-  /// Maximum accepted length of a normalized route path, in characters.
+  /// Maximum accepted byte length of raw route input before scanning.
+  public let maxRawPathBytes : Nat = 512;
+
+  /// Maximum accepted length of a normalized route path, in characters/bytes.
   public let maxPathLength : Nat = 128;
+
+  /// Maximum number of distinct tracked route paths stored in canister state.
+  public let maxTrackedRoutes : Nat = 1_000;
+
+  func isAllowedPathChar(c : Char) : Bool {
+    let code = c.toNat32();
+    (code >= 0x30 and code <= 0x39) or // 0-9
+    (code >= 0x41 and code <= 0x5a) or // A-Z
+    (code >= 0x61 and code <= 0x7a) or // a-z
+    c == '.' or c == '_' or c == '~' or c == '-';
+  };
+
+  func isDisallowedChar(c : Char) : Bool {
+    not isAllowedPathChar(c);
+  };
+
+  func asciiLower(value : Text) : Text {
+    let out = List.empty<Char>();
+    for (c in value.chars()) {
+      let code = c.toNat32();
+      if (code >= 0x41 and code <= 0x5a) {
+        out.add((code + 0x20).toChar());
+      } else {
+        out.add(c);
+      };
+    };
+    Text.fromIter(out.values());
+  };
 
   /// Normalizes and validates a raw route path.
   ///
   /// Returns the canonical path when it is a countable public route, or `null`
   /// when it must not be counted. The rules are deliberately conservative so
-  /// arbitrary caller input cannot create unbounded state:
+  /// arbitrary caller input cannot create unbounded state or bypass admin
+  /// exclusion:
   ///
+  /// - raw input exceeding `maxRawPathBytes` is rejected before scanning;
   /// - surrounding whitespace is trimmed;
   /// - the path must start with `/`;
   /// - a query string (`?`) or fragment (`#`) is stripped;
-  /// - duplicate slashes are collapsed;
-  /// - a trailing slash (other than the root `/`) is removed;
-  /// - the path must be non-empty and at most `maxPathLength` characters;
-  /// - admin routes (any path under `/admin`) are rejected.
+  /// - `%`, `\`, embedded whitespace, control chars, bidi overrides, and dot
+  ///   segments (`.` / `..`) are rejected;
+  /// - duplicate slashes are collapsed and trailing slashes (except `/`) removed;
+  /// - the path must be non-empty and at most `maxPathLength` chars/UTF-8 bytes;
+  /// - admin routes (any ASCII case-variant under `/admin`) are rejected.
   public func normalizePath(raw : Text) : ?Types.RoutePath {
-    // Trim surrounding whitespace.
-    let trimmed = raw.trim(#predicate(func c = c == ' ' or c == '\t' or c == '\n' or c == '\r'));
-
-    // Strip query string and fragment.
-    let withoutQuery = switch (trimmed.split(#char '?').next()) {
-      case (?head) { head };
-      case null { trimmed };
-    };
-    let withoutFragment = switch (withoutQuery.split(#char '#').next()) {
-      case (?head) { head };
-      case null { withoutQuery };
-    };
-
-    // Must be an absolute path.
-    if (not withoutFragment.startsWith(#char '/')) {
+    // Reject oversized raw input before trimming or iterating.
+    if (raw.encodeUtf8().size() > maxRawPathBytes) {
       return null;
     };
 
-    // Collapse duplicate slashes.
-    var collapsed = "";
-    var previousSlash = false;
-    for (c in withoutFragment.chars()) {
+    let trimmed = raw.trim(#predicate(Char.isWhitespace));
+    if (not trimmed.startsWith(#char '/')) {
+      return null;
+    };
+
+    let segments = List.empty<Text>();
+    let current = List.empty<Char>();
+    for (c in trimmed.chars()) {
+      if (c == '?' or c == '#') {
+        break;
+      };
       if (c == '/') {
-        if (not previousSlash) {
-          collapsed := collapsed # "/";
+        if (current.size() > 0) {
+          let seg = Text.fromIter(current.values());
+          if (seg == "." or seg == "..") {
+            return null;
+          };
+          segments.add(seg);
+          current.clear();
         };
-        previousSlash := true;
       } else {
-        collapsed := collapsed # c.toText();
-        previousSlash := false;
+        if (isDisallowedChar(c)) {
+          return null;
+        };
+        current.add(c);
       };
     };
-
-    // Remove a trailing slash other than the root path.
-    if (collapsed.size() > 1 and collapsed.endsWith(#char '/')) {
-      collapsed := collapsed.stripEnd(#char '/') ?? collapsed;
+    if (current.size() > 0) {
+      let seg = Text.fromIter(current.values());
+      if (seg == "." or seg == "..") {
+        return null;
+      };
+      segments.add(seg);
     };
 
-    // Reject empty, over-long, and admin paths.
-    if (collapsed.size() == 0 or collapsed.size() > maxPathLength) {
+    let collapsed = "/" # segments.values().join("/");
+    if (collapsed.size() == 0 or
+        collapsed.size() > maxPathLength or
+        collapsed.encodeUtf8().size() > maxPathLength) {
       return null;
     };
-    if (collapsed == "/admin" or collapsed.startsWith(#text "/admin/")) {
+
+    let folded = asciiLower(collapsed);
+    if (folded == "/admin" or folded.startsWith(#text "/admin/")) {
       return null;
     };
 
@@ -73,7 +115,7 @@ module {
   ///
   /// The counter is additive: a valid path increments its aggregate total by
   /// exactly one, so repeated calls are safe and never create per-visitor rows.
-  /// An invalid or admin path is ignored and stores nothing.
+  /// An invalid, admin, or over-cap new path is ignored and stores nothing.
   public func recordView(
     views : Map.Map<Types.RoutePath, Types.RouteViews>,
     raw : Text,
@@ -94,6 +136,9 @@ module {
         };
       };
       case null {
+        if (views.size() >= maxTrackedRoutes) {
+          return #ignored;
+        };
         {
           path;
           views = 1;
@@ -123,6 +168,8 @@ module {
   public func listViews(
     views : Map.Map<Types.RoutePath, Types.RouteViews>,
   ) : [Types.RouteViews] {
-    views.values().toArray();
+    views.values().toArray().sort(func(a, b) {
+      Text.compare(a.path, b.path);
+    });
   };
 };

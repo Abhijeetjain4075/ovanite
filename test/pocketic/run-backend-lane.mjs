@@ -57,8 +57,13 @@ const BACKEND_WASM_RELATIVE_PATH = path.join("src", "backend", "dist", "backend.
  * a draft, so a baseline landing here cannot reach the user's committed files.
  */
 const LEGACY_BASELINE_REF_RELATIVE_PATH = path.join(".platform", "em-legacy-baseline.json");
-const LEGACY_BASELINE_CACHE_DIRECTORY = "caffeine-backend-lane-baseline";
+const CACHE_UID_SUFFIX = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+const LEGACY_BASELINE_CACHE_DIRECTORY = `caffeine-backend-lane-baseline${CACHE_UID_SUFFIX}`;
 const LEGACY_BASELINE_FETCH_TIMEOUT_MS = 30_000;
+const MAX_LEGACY_BASELINE_BYTES = 20 * 1024 * 1024;
+const MAX_SIDECAR_JSON_BYTES = 1024 * 1024;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
+const MAX_CAPTURED_STDERR_BYTES = 8 * 1024;
 /** The orchestrator mirrors the previous revision's whole source tree here. */
 const PREVIOUS_TREE_RELATIVE_PATH = ".old";
 const PREVIOUS_DECLARATIONS_RELATIVE_PATH = path.join(
@@ -89,7 +94,7 @@ const PREVIOUS_DECLARATIONS_RELATIVE_PATH = path.join(
  * intent costs nothing and turns a silent trap into a working test.
  */
 const UPGRADE_TEST_GLOB = "**/*upgrade*";
-const UPGRADE_TEST_NAME = /upgrade/u;
+const UPGRADE_TEST_NAME = /upgrade/iu;
 /** The name the skill teaches. Anything else works, and is reported so it can be fixed. */
 const UPGRADE_TEST_CONVENTION = /\.upgrade\.test\./u;
 /**
@@ -100,7 +105,7 @@ const UPGRADE_TEST_CONVENTION = /\.upgrade\.test\./u;
  */
 const PREVIOUS_BUILD_TIMEOUT_MS = 90_000;
 const SIDECAR_TIMEOUT_MS = 10_000;
-const PREVIOUS_BUILD_CACHE_DIRECTORY = "caffeine-backend-lane-previous";
+const PREVIOUS_BUILD_CACHE_DIRECTORY = `caffeine-backend-lane-previous${CACHE_UID_SUFFIX}`;
 const DECLARATIONS_RELATIVE_PATH = path.join("src", "frontend", "src", "declarations", "backend.did.js");
 const BACKEND_SOURCE_RELATIVE_PATH = path.join("src", "backend");
 /** `dist` holds the artifact under test; `.old` mirrors the previous revision's sources. */
@@ -202,7 +207,48 @@ const DEFAULT_MIGRATIONS_CHAIN_DIR = path.join("src", "backend", "migrations");
 // a project imported under a non-default canister name can point elsewhere.
 async function migrationsChainDirectory(projectRoot) {
   const raw = await fs.readFile(path.join(projectRoot, "mops.toml"), "utf8").catch(() => undefined);
-  return /chain\s*=\s*"([^"]+)"/u.exec(raw ?? "")?.[1] ?? DEFAULT_MIGRATIONS_CHAIN_DIR;
+  if (raw === undefined) {
+    return DEFAULT_MIGRATIONS_CHAIN_DIR;
+  }
+  let inMigrationsSection = false;
+  for (const rawLine of raw.split(/\r?\n/u)) {
+    // Strip TOML comments outside double-quoted strings.
+    let inQuotes = false;
+    let escaped = false;
+    let line = rawLine;
+    for (let index = 0; index < rawLine.length; index += 1) {
+      const ch = rawLine[index];
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\" && inQuotes) {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (ch === "#" && !inQuotes) {
+        line = rawLine.slice(0, index);
+        break;
+      }
+    }
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    const sectionMatch = /^\[([^\]]+)\]$/u.exec(trimmed);
+    if (sectionMatch !== null) {
+      inMigrationsSection = /^canisters\.[^.\s]+\.migrations$/u.test(sectionMatch[1].trim());
+      continue;
+    }
+    if (inMigrationsSection) {
+      const chainMatch = /^chain\s*=\s*"([^"]+)"$/u.exec(trimmed);
+      if (chainMatch !== null) {
+        const candidate = path.resolve(projectRoot, chainMatch[1]);
+        const rel = path.relative(projectRoot, candidate);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) {
+          return DEFAULT_MIGRATIONS_CHAIN_DIR;
+        }
+        return rel || DEFAULT_MIGRATIONS_CHAIN_DIR;
+      }
+    }
+  }
+  return DEFAULT_MIGRATIONS_CHAIN_DIR;
 }
 
 // Weak temporary heuristic, not a Motoko parser: only `OldActor = {}` and a `public func run` taking an inline empty record count as empty.
@@ -243,6 +289,52 @@ function oldActorIsEmptyRecord(code) {
  * a truncated or substituted body would otherwise be installed as if it were the
  * project's own history.
  */
+async function ensurePrivateDirectory(directory) {
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const info = await fs.lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new Error(`Cache path is not a real directory: ${directory}`);
+  }
+  if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
+    throw new Error(`Cache directory is owned by another user: ${directory}`);
+  }
+  await fs.chmod(directory, 0o700);
+}
+
+async function readBoundedResponseBuffer(response, maxBytes) {
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (contentLengthHeader) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return null;
+    }
+  }
+  const bodyStream = response.body;
+  if (bodyStream && typeof bodyStream.getReader === "function") {
+    const reader = bodyStream.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks, totalBytes);
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const buffer = Buffer.from(await response.arrayBuffer());
+  return buffer.byteLength > maxBytes ? null : buffer;
+}
+
 export async function resolveLegacyBaseline(projectRoot, fetchImpl = globalThis.fetch) {
   const refPath = path.join(projectRoot, LEGACY_BASELINE_REF_RELATIVE_PATH);
   const raw = await fs.readFile(refPath, "utf8").catch(() => undefined);
@@ -255,37 +347,63 @@ export async function resolveLegacyBaseline(projectRoot, fetchImpl = globalThis.
   } catch {
     return { reason: "legacy_baseline_unreadable" };
   }
-  if (typeof ref?.url !== "string" || typeof ref?.sha256 !== "string" || ref.sha256.length === 0) {
+  if (typeof ref?.url !== "string" || typeof ref?.sha256 !== "string" || !SHA256_HEX_PATTERN.test(ref.sha256)) {
+    return { reason: "legacy_baseline_unreadable" };
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(ref.url);
+  } catch {
+    return { reason: "legacy_baseline_unreadable" };
+  }
+  if (parsedUrl.protocol !== "https:" || parsedUrl.username !== "" || parsedUrl.password !== "") {
     return { reason: "legacy_baseline_unreadable" };
   }
 
   const cacheDirectory = path.join(os.tmpdir(), LEGACY_BASELINE_CACHE_DIRECTORY);
+  await ensurePrivateDirectory(cacheDirectory);
   const cached = path.join(cacheDirectory, `${ref.sha256}.wasm`);
   if (await pathExists(cached)) {
-    return { wasm: cached, cached: true };
+    const cachedBytes = await fs.readFile(cached).catch(() => undefined);
+    if (cachedBytes !== undefined && cachedBytes.byteLength <= MAX_LEGACY_BASELINE_BYTES) {
+      const cachedDigest = createHash("sha256").update(cachedBytes).digest("hex");
+      if (cachedDigest === ref.sha256) {
+        return { wasm: cached, cached: true };
+      }
+    }
+    await fs.unlink(cached).catch(() => {});
   }
 
   let body;
   try {
-    const response = await fetchImpl(ref.url, { signal: AbortSignal.timeout(LEGACY_BASELINE_FETCH_TIMEOUT_MS) });
+    const response = await fetchImpl(parsedUrl.href, { redirect: "error", signal: AbortSignal.timeout(LEGACY_BASELINE_FETCH_TIMEOUT_MS) });
     if (!response.ok) {
       return { reason: "legacy_baseline_unreachable" };
     }
-    body = Buffer.from(await response.arrayBuffer());
+    body = await readBoundedResponseBuffer(response, MAX_LEGACY_BASELINE_BYTES);
+    if (body === null) {
+      return { reason: "legacy_baseline_too_large" };
+    }
   } catch {
     return { reason: "legacy_baseline_unreachable" };
   }
 
   const digest = createHash("sha256").update(body).digest("hex");
+  if (typeof ref.size === "number" && (!Number.isSafeInteger(ref.size) || ref.size < 0 || body.byteLength !== ref.size)) {
+    return { reason: "legacy_baseline_digest_mismatch" };
+  }
   if (digest !== ref.sha256) {
     return { reason: "legacy_baseline_digest_mismatch" };
   }
 
-  await fs.mkdir(cacheDirectory, { recursive: true });
-  const staging = `${cached}.${process.pid}.partial`;
-  await fs.writeFile(staging, body);
-  // Publish through a rename so a concurrent reader never sees a partial file.
-  await fs.rename(staging, cached);
+  const stagingDir = await fs.mkdtemp(path.join(cacheDirectory, "stage-"));
+  const staging = path.join(stagingDir, "baseline.wasm");
+  try {
+    await fs.writeFile(staging, body, { mode: 0o600, flag: "wx" });
+    await fs.rename(staging, cached);
+  } finally {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
   return { wasm: cached, cached: false };
 }
 
@@ -344,19 +462,27 @@ export async function backendLaneArtifactSkip(projectRoot, laneDirectory, baseli
 
 function runCommand(command, args, options, timeoutMs) {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { ...options, stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
+    let stderr = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
     child.stdout.on("data", (chunk) => {
-      stdout += String(chunk);
+      if (stdout.length < MAX_CAPTURED_STDERR_BYTES) {
+        stdout += String(chunk).slice(0, MAX_CAPTURED_STDERR_BYTES - stdout.length);
+      }
     });
-    child.once("error", () => {
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < MAX_CAPTURED_STDERR_BYTES) {
+        stderr += String(chunk).slice(0, MAX_CAPTURED_STDERR_BYTES - stderr.length);
+      }
+    });
+    child.once("error", (error) => {
       clearTimeout(timer);
-      resolve({ code: null, stdout: "" });
+      resolve({ code: null, stdout: "", stderr: describeError(error) });
     });
     child.once("close", (code) => {
       clearTimeout(timer);
-      resolve({ code, stdout });
+      resolve({ code, stdout, stderr });
     });
   });
 }
@@ -413,13 +539,28 @@ export function resolveLaneModules(laneRequirePath, projectRoot) {
     : { vitestBin: path.join(path.dirname(vitestManifest), "vitest.mjs") };
 }
 
-function skip(reason) {
+function skip(reason, requireReplica = false) {
+  if (requireReplica) {
+    console.error(`backend test lane failed (--require-replica): ${reason}`);
+    process.exitCode = 1;
+    return;
+  }
   console.log(`backend test lane skipped: ${reason}`);
   process.exitCode = 0;
 }
 
 function describeError(error) {
   return error instanceof Error ? error.message.split("\n")[0] : String(error);
+}
+
+function isValidGatewayHost(host) {
+  if (typeof host !== "string" || host.length === 0 || host.length > 255) {
+    return false;
+  }
+  if (host === "." || host === ".." || /[\s/?#@\\]/u.test(host)) {
+    return false;
+  }
+  return /^\[[0-9A-Fa-f:.]+\]$/u.test(host) || /^[A-Za-z0-9.-]+$/u.test(host);
 }
 
 /**
@@ -441,6 +582,16 @@ export async function resolveSidecarServerUrl(env, fetchJson = fetchJsonWithTime
     return { skip: "no_pocketic_sidecar" };
   }
   try {
+    const parsedConfigured = new URL(configured);
+    if (
+      (parsedConfigured.protocol !== "http:" && parsedConfigured.protocol !== "https:") ||
+      parsedConfigured.username !== "" ||
+      parsedConfigured.password !== "" ||
+      parsedConfigured.search !== "" ||
+      parsedConfigured.hash !== ""
+    ) {
+      return { skip: "pocketic_sidecar_unreachable" };
+    }
     const health = await fetchJson(`${configured}/healthz`);
     if (health?.ok !== true) {
       return { skip: "pocketic_sidecar_unreachable" };
@@ -450,7 +601,13 @@ export async function resolveSidecarServerUrl(env, fetchJson = fetchJsonWithTime
     const port = descriptor?.pocketicConfigPort;
     // The sidecar exposes an HTTP gateway for icp-cli and, separately, the
     // PocketIC server's own port. Only the latter can create instances.
-    if (typeof host !== "string" || host.length === 0 || typeof port !== "number" || !Number.isInteger(port)) {
+    if (
+      !isValidGatewayHost(host) ||
+      typeof port !== "number" ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
       return { skip: "pocketic_sidecar_unreachable" };
     }
     return { url: `http://${host}:${String(port)}` };
@@ -463,8 +620,11 @@ async function fetchJsonWithTimeout(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SIDECAR_TIMEOUT_MS);
   try {
-    const response = await fetch(url, { signal: controller.signal });
-    return response.ok ? await response.json() : undefined;
+    const response = await fetch(url, { redirect: "error", signal: controller.signal });
+    if (!response.ok) return undefined;
+    const buf = await readBoundedResponseBuffer(response, MAX_SIDECAR_JSON_BYTES);
+    if (buf === null) return undefined;
+    return JSON.parse(buf.toString("utf8"));
   } finally {
     clearTimeout(timer);
   }
@@ -579,14 +739,15 @@ async function previousTreeDigest(previousRoot) {
   const hash = createHash("sha256");
   const walk = async (directory, relative) => {
     const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
-    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const entry of [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const entryPath = path.join(directory, entry.name);
       const entryRelative = `${relative}/${entry.name}`;
       if (entry.isDirectory()) {
         await walk(entryPath, entryRelative);
       } else if (entry.isFile()) {
-        hash.update(entryRelative);
-        hash.update(await fs.readFile(entryPath));
+        const content = await fs.readFile(entryPath);
+        hash.update(`${entryRelative.length}:${entryRelative}:${content.byteLength}:`);
+        hash.update(content);
       }
     }
   };
@@ -619,8 +780,10 @@ export async function buildPreviousBackend(projectRoot, runner = runCommand) {
   }
 
   const cacheDirectory = path.join(os.tmpdir(), PREVIOUS_BUILD_CACHE_DIRECTORY);
+  await ensurePrivateDirectory(cacheDirectory);
   const cached = path.join(cacheDirectory, `${await previousTreeDigest(previousRoot)}.wasm`);
-  if (await pathExists(cached)) {
+  const cachedStat = await fs.lstat(cached).catch(() => undefined);
+  if (cachedStat?.isFile() && !cachedStat.isSymbolicLink() && cachedStat.size > 0 && cachedStat.size <= MAX_LEGACY_BASELINE_BYTES) {
     return { wasm: cached, cached: true };
   }
 
@@ -635,13 +798,21 @@ export async function buildPreviousBackend(projectRoot, runner = runCommand) {
     const build = await runner("mops", ["build"], { cwd: scratch }, PREVIOUS_BUILD_TIMEOUT_MS);
     const wasm = path.join(scratch, "src", "backend", "dist", "backend.wasm");
     if (build.code !== 0 || !(await pathExists(wasm))) {
+      const detail = typeof build.stderr === "string" ? build.stderr.trim() : "";
+      if (detail.length > 0) {
+        console.error(`previous backend build stderr:\n${detail}`);
+      }
       return { reason: "previous_backend_build_failed", scratch };
     }
     // Publish through a rename so a concurrent reader never sees a partial file.
-    await fs.mkdir(cacheDirectory, { recursive: true });
-    const staged = `${cached}.${String(process.pid)}`;
-    await fs.copyFile(wasm, staged);
-    await fs.rename(staged, cached);
+    const stageDir = await fs.mkdtemp(path.join(cacheDirectory, "stage-"));
+    const staged = path.join(stageDir, "previous.wasm");
+    try {
+      await fs.writeFile(staged, await fs.readFile(wasm), { mode: 0o600, flag: "wx" });
+      await fs.rename(staged, cached);
+    } finally {
+      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
     return { wasm: cached, scratch };
   } catch (error) {
     return { reason: `previous_backend_build_failed (${describeError(error)})`, scratch };
@@ -689,6 +860,8 @@ function runVitest(vitestBin, laneDirectory, vitestArguments, environment) {
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
+  const requireReplica = argv.includes("--require-replica");
+  const vitestArguments = argv.filter((arg) => arg !== "--require-replica");
   const laneDirectory = path.dirname(fileURLToPath(import.meta.url));
   const projectRoot = path.resolve(laneDirectory, "..", "..");
 
@@ -704,13 +877,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   const artifactSkip = await backendLaneArtifactSkip(projectRoot, laneDirectory, baseline.wasm);
   if (artifactSkip !== null) {
-    skip(artifactSkip);
+    skip(artifactSkip, requireReplica);
     return;
   }
 
   const modules = resolveLaneModules(pathToFileURL(path.join(laneDirectory, "run-backend-lane.mjs")).href, projectRoot);
   if (modules.skip !== undefined) {
-    skip(modules.skip);
+    skip(modules.skip, requireReplica);
     return;
   }
 
@@ -719,7 +892,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   try {
     await import("@dfinity/pic");
   } catch (error) {
-    skip(`no_pocketic_client (${describeError(error)})`);
+    skip(`no_pocketic_client (${describeError(error)})`, requireReplica);
     return;
   }
 
@@ -727,7 +900,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   // a PocketIC process itself.
   const sidecar = await resolveSidecarServerUrl(env);
   if (sidecar.skip !== undefined) {
-    skip(sidecar.skip);
+    skip(sidecar.skip, requireReplica);
     return;
   }
 
@@ -735,7 +908,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   // is what proves it can host the run, and a half-dead server answers the
   // first question while failing the second.
   if (!(await canHostReplica(sidecar.url))) {
-    skip("pocketic_sidecar_unreachable");
+    skip("pocketic_sidecar_unreachable", requireReplica);
     return;
   }
 
@@ -746,7 +919,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   if (baseline.wasm !== undefined) {
     const currentWasm = path.join(projectRoot, BACKEND_WASM_RELATIVE_PATH);
     if (!(await canReplayLegacyBaseline(sidecar.url, baseline.wasm, currentWasm))) {
-      skip("converted_project (the supplied legacy baseline does not replay into this build)");
+      skip("converted_project (the supplied legacy baseline does not replay into this build)", requireReplica);
       return;
     }
   }
@@ -757,7 +930,6 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   // result; the same pattern decides that and, on failure, what gets excluded.
   // Building must never fail the gate either: an old tree that no longer
   // compiles says nothing about the new one.
-  const vitestArguments = [...argv];
   let previous = { reason: "no_upgrade_tests" };
   const laneFiles = await scanLaneTestFiles(laneDirectory);
   if (laneFiles.misnamedUpgradeTests.length > 0) {
@@ -826,7 +998,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   // serialized run above is the defence against that class; this one covers the
   // sidecar that does not come back.
   if (exitCode !== 0 && !(await canHostReplica(sidecar.url))) {
-    skip("pocketic_sidecar_unreachable (the sidecar stopped hosting the replica during the run)");
+    skip("pocketic_sidecar_unreachable (the sidecar stopped hosting the replica during the run)", requireReplica);
     return;
   }
   process.exitCode = exitCode;
@@ -852,6 +1024,7 @@ function isEntrypoint() {
 }
 
 if (isEntrypoint()) {
+  const requireReplica = process.argv.slice(2).includes("--require-replica");
   // The runner is infrastructure by definition, so any fault inside it is an
   // infrastructure fault. Without this the gate could be blocked by a defect in
   // the lane's own plumbing rather than by anything wrong with the app. This
@@ -860,9 +1033,9 @@ if (isEntrypoint()) {
   // rejection surfaces, and an EACCES on a readdir must not fail a deployment.
   const failSafe = (error) => {
     if (process.exitCode === undefined || process.exitCode === 0) {
-      skip(`lane_runner_error (${describeError(error)})`);
+      skip(`lane_runner_error (${describeError(error)})`, requireReplica);
     }
-    process.exit(process.exitCode ?? 0);
+    process.exit(process.exitCode ?? (requireReplica ? 1 : 0));
   };
   process.on("uncaughtException", failSafe);
   process.on("unhandledRejection", failSafe);

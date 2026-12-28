@@ -37,7 +37,6 @@ mixin () {
     "| `getCallerAdmin()` | The caller's admin record, or `null`. |\n" #
     "| `isCallerOwner()` | Whether the caller is the configured owner recorded in the admin map. |\n" #
     "| `isOwnerClaimed()` | Whether an owner exists or bootstrap is unconfigured. |\n" #
-    "| `getPageViews(path)`, `listPageViews()` | Public aggregate analytics reads. |\n" #
     "| `getApiDoc()` | This API and release-policy document. |\n" #
     "\n" #
     "## Protected reads\n" #
@@ -48,7 +47,8 @@ mixin () {
     "| --- | --- |\n" #
     "| `listAllProducts()`, `getProduct(id)` | Read all products or one product, including drafts. |\n" #
     "| `listAllFaqs()`, `getFaq(id)` | Read all FAQs or one FAQ, including drafts. |\n" #
-    "| `listSubmissions(filter)`, `getSubmission(id)` | Read Contact/Waitlist records and their review status. |\n" #
+    "| `listSubmissions(filter)`, `getSubmission(id)` | Read Contact/Waitlist records and their review status (up to 100 newest matching records per list call). |\n" #
+    "| `getPageViews(path)`, `listPageViews()` | Read aggregate page-view counts for tracked public routes. |\n" #
     "| `listAdmins()` | Read the Ovanite admin roster. |\n" #
     "\n" #
     "## Protected writes\n" #
@@ -57,7 +57,7 @@ mixin () {
     "\n" #
     "- Content: `createProduct`, `updateProduct`, `setProductState`, `deleteProduct`, `createFaq`, `updateFaq`, `setFaqState`, `deleteFaq`, and `updateSiteContent`. New products and FAQs begin as drafts.\n" #
     "- Submissions: `setSubmissionStatus` and `deleteSubmission`. These require an editor or owner even though public submission intake is currently disabled.\n" #
-    "- Admin team: `addAdmin`, `setAdminRole`, and `removeAdmin` require the owner; attempts to assign the reserved owner role are rejected.\n" #
+    "- Admin team: `addAdmin`, `setAdminRole`, and `removeAdmin` require the owner; attempts to assign the reserved owner role, add anonymous/management principals, or exceed 50 admins are rejected.\n" #
     "\n" #
     "## Public write release gates\n" #
     "\n" #
@@ -65,14 +65,14 @@ mixin () {
     "- `recordPageView(path)` currently traps with `Public analytics writes are disabled by backend release policy`. The source sets `publicAnalyticsWritesEnabled = false` because public calls need bounded route cardinality and effective abuse/cost controls.\n" #
     "- Do not turn either gate on until persistence, input validation, anti-abuse/rate controls, privacy/retention, operational response, and direct-canister end-to-end tests are verified.\n" #
     "\n" #
-    "When public submissions are deliberately enabled in a reviewed release, the backend validates names, email lengths, messages/notes, and duplicate submissions. Duplicate receipts are redacted and do not disclose the existing person's name, email, or message. These guarantees do not make the currently disabled intake operational.\n" #
+    "When public submissions are deliberately enabled in a reviewed release, the backend validates names, email format and lengths, messages/notes, control characters, and duplicate submissions. Duplicate receipts are redacted and do not disclose the existing person's name, email, or message. These guarantees do not make the currently disabled intake operational.\n" #
     "\n" #
     "## Input and state bounds\n" #
     "\n" #
-    "- At most 100 products and 100 FAQs may be stored through the content API.\n" #
-    "- Product name: 120 characters; description: 5000; product link and image URL: 2048 each. Product links and image URLs must use HTTPS, include a host, and must not contain embedded credentials or whitespace.\n" #
-    "- FAQ question: 300 characters; answer: 10000. Each editable site-copy field is capped at 10000 characters.\n" #
-    "- Public FAQ queries return at most 20 records even if a caller supplies an extremely large `Nat` limit.\n" #
+    "- At most 50 admins, 100 products, 100 FAQs, 10000 submissions, and 1000 tracked analytics routes may be stored.\n" #
+    "- Product name: 120 chars (480 UTF-8 bytes); description: 5000 chars (8192 bytes); product link, image URL, and internal site-copy href: 2048 chars/bytes each. External URLs must use HTTPS with a valid host/port authority and no credentials, backslashes, authority percent-encoding, control/bidi characters, or whitespace. Legacy `imageKey` blobs are capped at 256 UTF-8 bytes.\n" #
+    "- FAQ question: 300 chars (1200 bytes); answer: 10000 chars (12000 bytes). Each editable site-copy field is capped at 10000 chars (12000 bytes).\n" #
+    "- Public FAQ queries return at most 20 records even if a caller supplies an extremely large `Nat` limit; `listSubmissions` returns at most 100 newest matching records.\n" #
     "\n" #
     "## OQL data surface\n" #
     "\n" #

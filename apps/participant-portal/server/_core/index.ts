@@ -1,6 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import { createServer } from "http";
+import { eq } from "drizzle-orm";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { publicPlatformScript } from "./publicConfig";
@@ -8,11 +9,12 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { registerAssessmentCallbackRoute } from "../portal/assessmentCallbackRoute";
-import { getDb } from "../db";
+import { closeDb, getDb } from "../db";
 import {
   automatedAssessmentRuns,
   decisions,
   evaluations,
+  portalAuditChainState,
   portalAuditEvents,
   rubricVersions,
   submissions,
@@ -21,6 +23,7 @@ import {
   validationResults,
   withdrawals,
 } from "../../drizzle/schema";
+import { ENV } from "./env";
 import { checkPortalReadiness, createReadinessCache } from "./readiness";
 import { registerStorageProxy } from "./storageProxy";
 import { createRateLimitMiddleware, parseTrustedProxyHops } from "./rateLimit";
@@ -46,9 +49,60 @@ function currentRequestId(res: express.Response): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function isAllowedMutationOrigin(req: express.Request): boolean {
+  const fetchSite = req.header("sec-fetch-site")?.toLowerCase();
+  if (fetchSite === "cross-site") return false;
+
+  const originHeader = req.header("origin");
+  if (!originHeader) return true;
+
+  let origin: URL;
+  try {
+    origin = new URL(originHeader);
+  } catch {
+    return false;
+  }
+
+  const configuredBase = ENV.assessmentPortalBaseUrl.trim();
+  if (configuredBase) {
+    try {
+      return origin.origin === new URL(configuredBase).origin;
+    } catch {
+      return false;
+    }
+  }
+  if (ENV.isProduction && origin.protocol !== "https:") return false;
+
+  const host = req.get("host");
+  if (!host) return false;
+  return origin.host.toLowerCase() === host.toLowerCase();
+}
+
+function resolveFrameAncestors(allowIframe: boolean): string {
+  if (!allowIframe) return "'none'";
+  const raw = (process.env.OVANITE_IFRAME_ALLOWED_ORIGINS ?? "").trim();
+  if (!raw) return "'none'";
+  const origins = raw.split(",").map(s => s.trim()).filter(Boolean);
+  const valid: string[] = [];
+  for (const item of origins) {
+    try {
+      const parsed = new URL(item);
+      if (parsed.protocol === "https:" && !parsed.username && !parsed.password && parsed.pathname === "/" && !parsed.search && !parsed.hash) {
+        valid.push(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origins so CSP stays restrictive.
+    }
+  }
+  return valid.length > 0 ? valid.join(" ") : "'none'";
+}
+
 async function startServer() {
   const app = express();
   const server = createServer(app);
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
 
   // This portal accepts links and text metadata, not source-archive uploads.
   // Small request limits reduce memory pressure from oversized request bodies.
@@ -59,10 +113,24 @@ async function startServer() {
   app.use(createRequestIdMiddleware());
   app.use(createHttpMetricsMiddleware(metrics));
   app.use((_req, res, next) => {
+    const allowIframe = ENV.allowIframeCookies;
+    const frameAncestors = resolveFrameAncestors(allowIframe);
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("X-Frame-Options", "DENY");
+    if (frameAncestors === "'none'") res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    const cspDirectives = [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://api.fontshare.com",
+      "font-src 'self' https://fonts.gstatic.com https://cdn.fontshare.com",
+      "img-src 'self' data: https:",
+      "connect-src 'self'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      `frame-ancestors ${frameAncestors}`,
+    ];
+    res.setHeader("Content-Security-Policy", cspDirectives.join("; "));
     // Only in production: local and test traffic is plain HTTP, and HSTS there
     // would pin a scheme the developer cannot serve. Subdomains are excluded
     // deliberately—sibling hosts may still be HTTP-only—so this header cannot
@@ -96,7 +164,7 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "32kb", extended: false, parameterLimit: 100 }));
 
   // Liveness proves only that the process can answer HTTP requests.
-  app.get("/api/health/live", (_req, res) => res.json({ status: "ok" }));
+  app.get(["/api/health/live", "/api/health/live/"], (_req, res) => res.json({ status: "ok" }));
 
   // Readiness also verifies secrets/configuration, database connectivity, and
   // every table required for submissions, terms, evaluations, and audit history.
@@ -115,6 +183,11 @@ async function startServer() {
       await db.select().from(withdrawals).limit(0);
       await db.select().from(automatedAssessmentRuns).limit(0);
       await db.select().from(portalAuditEvents).limit(0);
+      const [chainState] = await db.select({ id: portalAuditChainState.id })
+        .from(portalAuditChainState)
+        .where(eq(portalAuditChainState.id, 1))
+        .limit(1);
+      if (!chainState) throw new Error("Audit chain state row is missing.");
     }), 5_000);
 
   const readinessHandler: express.RequestHandler = (_req, res, next) => {
@@ -151,11 +224,35 @@ async function startServer() {
   // mount those links fall through to the SPA fallback and return HTML.
   registerStorageProxy(app);
 
+  // Defense-in-depth CSRF check for state-changing tRPC requests.
+  app.use("/api/trpc", (req, res, next) => {
+    const method = req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+      next();
+      return;
+    }
+    if (!isAllowedMutationOrigin(req)) {
+      res.status(403).json({ error: "Cross-origin request rejected." });
+      return;
+    }
+    next();
+  });
+
   app.use(
     "/api/trpc",
     createExpressMiddleware({
       router: appRouter,
       createContext,
+      allowBatching: false,
+      onError({ error, path, req }) {
+        if (error.code === "INTERNAL_SERVER_ERROR") {
+          metrics.countError("trpc_internal");
+          errorReporter.report("trpc_internal", error.cause ?? error, {
+            requestId: typeof req.res?.locals.requestId === "string" ? req.res.locals.requestId : null,
+          });
+          console.error(describeOperationalFailure(path ? `trpc_${path.replace(/[^A-Za-z0-9_]/g, "_")}` : "trpc_internal", error.cause ?? error));
+        }
+      },
     })
   );
 
@@ -206,6 +303,25 @@ async function startServer() {
     process.exit(1);
   });
   server.listen(port, "0.0.0.0", () => console.log(`Server listening on port ${port}`));
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down gracefully.`);
+    const forceTimer = setTimeout(() => process.exit(1), 10_000);
+    forceTimer.unref?.();
+    server.close(() => {
+      void closeDb()
+        .catch(error => console.error(describeOperationalFailure("db_shutdown", error)))
+        .finally(() => {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        });
+    });
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 startServer().catch(error => {

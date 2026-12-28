@@ -260,15 +260,15 @@ service : {
   /// configured in backend source before deployment. The email is only a
   /// secondary consistency check; it is never sufficient to authorize access.
   claimOwner: (email: text) -> (bool);
-  /// Creates an FAQ. Admin only.
+  /// Creates an FAQ. Editor or owner only.
   createFaq: (input: FaqInput) -> (Faq);
-  /// Creates a product. Admin only.
+  /// Creates a product. Editor or owner only.
   createProduct: (input: ProductInput) -> (Product);
-  /// Deletes an FAQ. Admin only.
+  /// Deletes an FAQ. Editor or owner only.
   deleteFaq: (id: nat) -> (bool);
-  /// Deletes a product. Admin only.
+  /// Deletes a product. Editor or owner only.
   deleteProduct: (id: nat) -> (bool);
-  /// Deletes a submission. Admin only.
+  /// Deletes a submission. Editor or owner only.
   deleteSubmission: (id: nat) -> (bool);
   execute: (qJson: text) -> (Result) query;
   getApiDoc: () -> (text) query;
@@ -289,9 +289,10 @@ service : {
   isCallerAdmin: () -> (bool) query;
   /// Returns whether the caller is the owner.
   isCallerOwner: () -> (bool) query;
-  /// Returns whether owner setup is closed. This is true when an owner already
-  /// exists OR when no owner principal has been configured. It is false only
-  /// while a configured owner principal is eligible to claim an empty deployment.
+  /// Returns whether owner setup is closed. This is true when the currently
+  /// configured owner has already claimed OR when no owner principal has been
+  /// configured. It becomes false when `ownerPrincipalText` is configured or
+  /// rotated to a principal that has not claimed yet.
   isOwnerClaimed: () -> (bool) query;
   /// Every admin. Admin only.
   listAdmins: () -> (vec Admin) query;
@@ -318,11 +319,11 @@ service : {
   schema: () -> (text) query;
   /// Changes an admin's role. Owner only; the owner's own role cannot change.
   setAdminRole: ("principal": principal, role: AdminRole) -> (opt Admin);
-  /// Publishes or unpublishes an FAQ. Admin only.
+  /// Publishes or unpublishes an FAQ. Editor or owner only.
   setFaqState: (id: nat, state: PublishState) -> (opt Faq);
-  /// Publishes or unpublishes a product. Admin only.
+  /// Publishes or unpublishes a product. Editor or owner only.
   setProductState: (id: nat, state: PublishState) -> (opt Product);
-  /// Sets a submission's review status. Admin only.
+  /// Sets a submission's review status. Editor or owner only.
   setSubmissionStatus: (id: nat, status: SubmissionStatus) ->
    (opt Submission);
   /// Contact writes remain unavailable until the backend release policy is
@@ -331,10 +332,10 @@ service : {
   /// Waitlist writes remain unavailable until the backend release policy is
   /// deliberately enabled after production anti-abuse and privacy controls pass.
   submitWaitlist: (input: WaitlistInput) -> (SubmitResult);
-  /// Applies a partial update to an FAQ. Admin only.
+  /// Applies a partial update to an FAQ. Editor or owner only.
   updateFaq: (id: nat, patch: FaqPatch) -> (opt Faq);
-  /// Applies a partial update to a product. Admin only.
+  /// Applies a partial update to a product. Editor or owner only.
   updateProduct: (id: nat, patch: ProductPatch) -> (opt Product);
-  /// Merges a partial patch into the editable site copy. Admin only.
+  /// Merges a partial patch into the editable site copy. Editor or owner only.
   updateSiteContent: (patch: SiteContentPatch) -> (SiteContent);
 }

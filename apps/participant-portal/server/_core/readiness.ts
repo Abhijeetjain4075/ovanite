@@ -42,14 +42,22 @@ export function missingPortalRuntimeConfig(
   env: PortalRuntimeEnv = process.env,
 ): string[] {
   const missing: string[] = [];
+  const ownerOpenId = clean(env.OWNER_OPEN_ID);
+  const oauthPortalUrl = clean(env.MANUS_OAUTH_PORTAL_URL);
 
   if (!clean(env.MANUS_PROJECT_ID)) missing.push("MANUS_PROJECT_ID");
-  if (!clean(env.OWNER_OPEN_ID)) missing.push("OWNER_OPEN_ID");
-  if (clean(env.MANUS_JWT_SECRET).length < 32) {
+  if (!ownerOpenId) missing.push("OWNER_OPEN_ID");
+  else if (ownerOpenId.startsWith("cron_")) {
+    missing.push("OWNER_OPEN_ID (cannot use cron_ prefix)");
+  }
+  if (Buffer.byteLength(clean(env.MANUS_JWT_SECRET), "utf8") < 32) {
     missing.push("MANUS_JWT_SECRET (must be at least 32 characters)");
   }
   if (!hasValidHttpsUrl(clean(env.MANUS_OAUTH_API_URL))) {
     missing.push("MANUS_OAUTH_API_URL (must be an absolute HTTPS URL)");
+  }
+  if (oauthPortalUrl && !hasValidHttpsUrl(oauthPortalUrl)) {
+    missing.push("MANUS_OAUTH_PORTAL_URL (must be an absolute HTTPS URL)");
   }
   if (!hasValidMysqlUrl(clean(env.DATABASE_URL))) {
     missing.push("DATABASE_URL (must be a valid MySQL connection URL)");
@@ -79,6 +87,22 @@ export async function checkPortalReadiness(
   }
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Readiness probe timed out.")), timeoutMs);
+    timer.unref?.();
+    promise.then(
+      value => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 /**
  * Coalesces concurrent readiness probes and caches their result for a short,
@@ -89,9 +113,13 @@ export function createReadinessCache<T>(
   probe: () => Promise<T>,
   ttlMs = 5_000,
   now: () => number = () => performance.now(),
+  timeoutMs = 5_000,
 ): () => Promise<T> {
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
     throw new Error("Readiness cache TTL must be a positive finite number.");
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error("Readiness probe timeout must be a positive finite number.");
   }
 
   let cached: { value: T; expiresAt: number } | null = null;
@@ -102,7 +130,7 @@ export function createReadinessCache<T>(
     if (cached && current < cached.expiresAt) return cached.value;
     if (inFlight) return inFlight;
 
-    const pending = Promise.resolve().then(probe);
+    const pending = withTimeout(Promise.resolve().then(probe), timeoutMs);
     inFlight = pending;
     try {
       const value = await pending;

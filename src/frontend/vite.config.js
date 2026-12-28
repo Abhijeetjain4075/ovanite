@@ -15,6 +15,9 @@ const ii_url =
     : `https://id.ai/authorize`;
 
 process.env.II_URL = process.env.II_URL || ii_url;
+if (!process.env.VITE_PUBLIC_ORIGIN && process.env.PUBLIC_ORIGIN) {
+  process.env.VITE_PUBLIC_ORIGIN = process.env.PUBLIC_ORIGIN;
+}
 
 export default defineConfig({
   logLevel: "error",

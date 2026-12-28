@@ -10,6 +10,26 @@ import {
   safeEntryPath,
 } from "../scripts/archive.mjs";
 
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let value = i;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    }
+    table[i] = value >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 /** Minimal zip writer for fixtures: lets a test choose `store` or `deflate`. */
 function buildZip(entries) {
   const locals = [];
@@ -19,11 +39,12 @@ function buildZip(entries) {
     const name = Buffer.from(entry.path, "utf8");
     const method = entry.method ?? 0;
     const body = method === 8 ? deflateRawSync(entry.data) : Buffer.from(entry.data);
+    const checksum = entry.crc ?? crc32(entry.data);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(0, 14); // crc (not checked by the reader)
+    local.writeUInt32LE(checksum, 14);
     local.writeUInt32LE(body.length, 18);
     local.writeUInt32LE(entry.data.length, 22);
     local.writeUInt16LE(name.length, 26);
@@ -33,7 +54,7 @@ function buildZip(entries) {
     header.writeUInt16LE(20, 4);
     header.writeUInt16LE(20, 6);
     header.writeUInt16LE(method, 10);
-    header.writeUInt32LE(0, 16);
+    header.writeUInt32LE(checksum, 16);
     header.writeUInt32LE(body.length, 20);
     header.writeUInt32LE(entry.data.length, 24);
     header.writeUInt16LE(name.length, 28);
@@ -372,6 +393,23 @@ describe("createZip", () => {
     assert.throws(
       () => createZip([{ path: "../escape.txt", data: Buffer.from("x") }]),
       /Refusing to package/,
+    );
+  });
+});
+
+describe("archive integrity and decompression bounds", () => {
+  it("refuses a zip entry with a tampered CRC-32 checksum", () => {
+    const zip = buildZip([
+      { path: "notes.txt", data: Buffer.from("hello world"), crc: 0xdeadbeef },
+    ]);
+    assert.throws(() => extractZip(zip), /failed checksum verification/);
+  });
+
+  it("refuses a gzip bomb that exceeds the maxTotalBytes cap", () => {
+    const bomb = gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x41));
+    assert.throws(
+      () => extractArchive("bomb.tar.gz", bomb, { maxTotalBytes: 50 * 1024 }),
+      /exceeds|limit|too large|size|max/i,
     );
   });
 });

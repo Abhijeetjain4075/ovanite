@@ -16,7 +16,7 @@
  * Everything is written mode 0600 inside 0700 folders because submissions are
  * personal data; `intake-export/` is ignored by git and must never be served.
  */
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,18 +25,86 @@ import { DEFAULT_LIMITS, createZip, extractArchive } from "./archive.mjs";
 
 export const DEFAULT_ORIGIN = "https://ovanite-intake-gn5iks.freebuff.site";
 export const MIN_TOKEN_LENGTH = 32;
+const MAX_OFFSET = 100_000;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+/** Validates that the operator origin uses HTTPS (or loopback HTTP with explicit opt-in). */
+export function normalizeOrigin(
+  origin = DEFAULT_ORIGIN,
+  { allowLocalHttp = false } = {},
+) {
+  const parsed = new URL(String(origin));
+  if (parsed.username || parsed.password) {
+    throw new Error("Origin must not include embedded credentials.");
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isLoopback =
+    hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+  if (parsed.protocol === "https:") {
+    return parsed.origin;
+  }
+  if (parsed.protocol === "http:" && allowLocalHttp && isLoopback) {
+    return parsed.origin;
+  }
+  throw new Error(
+    `Refusing non-HTTPS origin "${origin}". Pass --allow-local-http only for local loopback testing.`,
+  );
+}
 
 /** Keeps a stored name safe as a single path segment under the export folder. */
 export function safeFileName(name) {
   const raw = typeof name === "string" ? name : "";
   const base = raw.split(/[\\/]/).pop() ?? "";
-  const cleaned = base
+  let cleaned = base
     // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
-    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069";]/g, "")
     .replace(/\s+/g, " ")
-    .trim();
+    .trim()
+    .replace(/[. ]+$/g, "");
   if (!cleaned || cleaned === "." || cleaned === "..") return "attachment";
-  return cleaned.length > 120 ? cleaned.slice(cleaned.length - 120) : cleaned;
+  if (cleaned.length > 120) {
+    cleaned = cleaned.slice(cleaned.length - 120).replace(/[. ]+$/g, "") || "attachment";
+  }
+  if (WINDOWS_RESERVED_NAME.test(cleaned)) cleaned = `_${cleaned}`;
+  return cleaned;
+}
+
+function disambiguateFileName(name, usedLower) {
+  const base = safeFileName(name);
+  if (!usedLower.has(base.toLowerCase())) {
+    usedLower.add(base.toLowerCase());
+    return base;
+  }
+  const dot = base.lastIndexOf(".");
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : "";
+  for (let index = 2; index < 10_000; index += 1) {
+    const candidate = `${stem}-${index}${ext}`;
+    if (!usedLower.has(candidate.toLowerCase())) {
+      usedLower.add(candidate.toLowerCase());
+      return candidate;
+    }
+  }
+  throw new Error(`Could not produce a unique export file name for "${base}".`);
+}
+
+function resolveInsideRoot(root, ...parts) {
+  const resolvedRoot = resolve(root);
+  const target = resolve(resolvedRoot, ...parts);
+  if (target !== resolvedRoot && !target.startsWith(`${resolvedRoot}${sep}`)) {
+    throw new Error(`Refusing to write outside export root: "${parts.join("/")}".`);
+  }
+  return target;
+}
+
+function requireUuid(value, label = "submission id") {
+  const text = String(value ?? "");
+  if (!UUID_PATTERN.test(text)) {
+    throw new Error(`Invalid ${label} returned by server: expected a UUID.`);
+  }
+  return text;
 }
 
 /**
@@ -57,7 +125,7 @@ const FORBIDDEN_OUTPUT_SEGMENTS = new Set([
 export function assertSafeOutputDir(path) {
   const segments = resolve(path).split(sep).filter(Boolean);
   const offending = segments.find((segment) =>
-    FORBIDDEN_OUTPUT_SEGMENTS.has(segment),
+    FORBIDDEN_OUTPUT_SEGMENTS.has(segment.toLowerCase()),
   );
   if (offending) {
     throw new Error(
@@ -91,24 +159,59 @@ async function readJson(response, what) {
 /** The stored records, newest first, without any attachment content. */
 export async function listSubmissions({
   origin = DEFAULT_ORIGIN,
+  allowLocalHttp = false,
   token,
   fetcher = fetch,
   limit = 200,
   offset = 0,
 } = {}) {
   requireToken(token);
-  const base = new URL(origin).origin;
+  const base = normalizeOrigin(origin, { allowLocalHttp });
+  const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 200)));
+  const safeOffset = Math.min(MAX_OFFSET, Math.max(0, Math.trunc(Number(offset) || 0)));
   const listing = await readJson(
     await fetcher(
-      `${base}/api/intake?limit=${encodeURIComponent(String(limit))}&offset=${encodeURIComponent(String(offset))}`,
+      `${base}/api/intake?limit=${encodeURIComponent(String(safeLimit))}&offset=${encodeURIComponent(String(safeOffset))}`,
       {
         headers: { authorization: `Bearer ${token}` },
         cache: "no-store",
+        redirect: "error",
       },
     ),
     "the submission list",
   );
   return Array.isArray(listing?.rows) ? listing.rows : [];
+}
+
+async function listAllSubmissions({
+  origin,
+  allowLocalHttp = false,
+  token,
+  fetcher = fetch,
+  pageSize = 200,
+} = {}) {
+  const safePageSize = Math.min(200, Math.max(1, Math.trunc(Number(pageSize) || 200)));
+  const rows = [];
+  for (let offset = 0; ; ) {
+    if (offset > MAX_OFFSET) {
+      throw new Error(
+        `Listing reached the server's offset limit (${MAX_OFFSET}). Not every submission was read.`,
+      );
+    }
+    const page = await listSubmissions({
+      origin,
+      allowLocalHttp,
+      token,
+      fetcher,
+      limit: safePageSize,
+      offset,
+    });
+    if (page.length === 0) break;
+    rows.push(...page);
+    offset += page.length;
+    if (page.length < safePageSize) break;
+  }
+  return rows;
 }
 
 /**
@@ -123,6 +226,7 @@ export async function listSubmissions({
  */
 export async function syncMirror({
   origin = DEFAULT_ORIGIN,
+  allowLocalHttp = false,
   token,
   mirror,
   fetcher = fetch,
@@ -134,18 +238,32 @@ export async function syncMirror({
     throw new Error("A Supabase mirror is required to sync.");
   }
 
-  const base = new URL(origin).origin;
+  const base = normalizeOrigin(origin, { allowLocalHttp });
+  const safePageSize = Math.min(200, Math.max(1, Math.trunc(Number(pageSize) || 100)));
   const authorization = { authorization: `Bearer ${token}`, accept: "application/json" };
   const totals = { records: 0, files: 0, objects: 0, bytes: 0, skipped: [] };
 
-  for (let offset = 0; ; offset += pageSize) {
-    const page = await listSubmissions({ origin: base, token, fetcher, limit: pageSize, offset });
+  for (let offset = 0; ; ) {
+    if (offset > MAX_OFFSET) {
+      throw new Error(
+        `Mirror sync reached the server's offset limit (${MAX_OFFSET}). Not every submission was mirrored.`,
+      );
+    }
+    const page = await listSubmissions({
+      origin: base,
+      allowLocalHttp,
+      token,
+      fetcher,
+      limit: safePageSize,
+      offset,
+    });
+    if (page.length === 0) break;
     for (const row of page) {
       const reference = String(row.id ?? "");
       const listing = await readJson(
         await fetcher(
           `${base}/api/files?submission=${encodeURIComponent(reference)}`,
-          { headers: authorization, cache: "no-store" },
+          { headers: authorization, cache: "no-store", redirect: "error" },
         ),
         `the attachments of ${reference}`,
       );
@@ -156,7 +274,7 @@ export async function syncMirror({
       for (const file of files) {
         const response = await fetcher(
           `${base}/api/files/${encodeURIComponent(String(file.id))}`,
-          { headers: { authorization: `Bearer ${token}` }, cache: "no-store" },
+          { headers: { authorization: `Bearer ${token}` }, cache: "no-store", redirect: "error" },
         );
         if (!response.ok) {
           throw new Error(
@@ -213,15 +331,33 @@ export async function syncMirror({
       if (Array.isArray(result?.skipped)) totals.skipped.push(...result.skipped);
       log(`  mirrored ${reference}  ${rows.length} attachment(s)`);
     }
-    if (page.length < pageSize) break;
+    offset += page.length;
+    if (page.length < safePageSize) break;
   }
 
   return totals;
 }
 
 async function writePrivateFile(path, data) {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, data, { mode: 0o600 });
+  const parent = dirname(path);
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  const parentInfo = await lstat(parent);
+  if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink()) {
+    throw new Error(`Refusing to write inside non-directory or symlink: "${parent}".`);
+  }
+  const existing = await lstat(path).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error)));
+  if (existing?.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink: "${path}".`);
+  }
+  const tempPath = `${path}.${process.pid}.${Date.now()}.partial`;
+  try {
+    await writeFile(tempPath, data, { mode: 0o600, flag: "wx" });
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, path);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -252,14 +388,16 @@ async function mapWithConcurrency(items, concurrency, worker) {
 
 export async function listSubmissionsWithCounts({
   origin = DEFAULT_ORIGIN,
+  allowLocalHttp = false,
   token,
   fetcher = fetch,
   limit = 200,
   rows,
   concurrency = 4,
 } = {}) {
-  const base = new URL(origin).origin;
-  const listing = rows ?? (await listSubmissions({ origin: base, token, fetcher, limit }));
+  const base = normalizeOrigin(origin, { allowLocalHttp });
+  const listing =
+    rows ?? (await listAllSubmissions({ origin: base, allowLocalHttp, token, fetcher, pageSize: limit }));
 
   return mapWithConcurrency(listing, concurrency, async (row) => {
     const reference = String(row.id ?? "");
@@ -271,6 +409,7 @@ export async function listSubmissionsWithCounts({
       {
         headers: { authorization: `Bearer ${token}` },
         cache: "no-store",
+        redirect: "error",
       },
     );
     // A store without object support answers 503; that is "unknown", not zero.
@@ -295,6 +434,7 @@ export async function listSubmissionsWithCounts({
  */
 export async function exportSubmissions({
   origin = DEFAULT_ORIGIN,
+  allowLocalHttp = false,
   token,
   outDir,
   fetcher = fetch,
@@ -308,13 +448,24 @@ export async function exportSubmissions({
   if (!outDir) throw new Error("An output directory is required.");
   assertSafeOutputDir(outDir);
 
-  const base = new URL(origin).origin;
+  const base = normalizeOrigin(origin, { allowLocalHttp });
   const authorization = { authorization: `Bearer ${token}` };
-  const rows = await listSubmissions({ origin: base, token, fetcher, limit });
+  const rows = await listAllSubmissions({
+    origin: base,
+    allowLocalHttp,
+    token,
+    fetcher,
+    pageSize: limit,
+  });
 
   const root = resolve(outDir);
   await mkdir(root, { recursive: true, mode: 0o700 });
-  const submissionsPath = join(root, "submissions.json");
+  const rootInfo = await lstat(root);
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) {
+    throw new Error(`Refusing to export into non-directory or symlink: "${root}".`);
+  }
+  await chmod(root, 0o700);
+  const submissionsPath = resolveInsideRoot(root, "submissions.json");
   await writePrivateFile(
     submissionsPath,
     `${JSON.stringify(rows, null, 2)}\n`,
@@ -323,21 +474,22 @@ export async function exportSubmissions({
 
   const exported = [];
   for (const row of rows) {
-    const reference = String(row.id ?? "");
+    const reference = requireUuid(row.id, "submission id");
     const files = await readJson(
       await fetcher(
         `${base}/api/files?submission=${encodeURIComponent(reference)}`,
-        { headers: authorization, cache: "no-store" },
+        { headers: authorization, cache: "no-store", redirect: "error" },
       ),
       `the attachments of ${reference}`,
     );
 
     const written = [];
     const downloaded = [];
+    const usedNames = new Set();
     for (const file of Array.isArray(files?.files) ? files.files : []) {
       const response = await fetcher(
         `${base}/api/files/${encodeURIComponent(String(file.id))}`,
-        { headers: authorization, cache: "no-store" },
+        { headers: authorization, cache: "no-store", redirect: "error" },
       );
       if (!response.ok) {
         throw new Error(
@@ -345,9 +497,9 @@ export async function exportSubmissions({
         );
       }
       const bytes = new Uint8Array(await response.arrayBuffer());
-      const name = safeFileName(file.name);
+      const name = disambiguateFileName(file.name, usedNames);
       const relative = join("attachments", reference, name);
-      await writePrivateFile(join(root, relative), bytes);
+      await writePrivateFile(resolveInsideRoot(root, relative), bytes);
       const saved = { name: file.name, size: file.size, path: relative };
       downloaded.push({ name, bytes });
 
@@ -360,7 +512,10 @@ export async function exportSubmissions({
               : null;
           if (folder) {
             for (const entry of result.entries) {
-              await writePrivateFile(join(root, folder, entry.path), entry.data);
+              await writePrivateFile(
+                resolveInsideRoot(root, folder, entry.path),
+                entry.data,
+              );
             }
           }
           saved.extracted = {
@@ -397,7 +552,7 @@ export async function exportSubmissions({
         })),
       ]);
       bundlePath = join("share", `${reference}.zip`);
-      await writePrivateFile(join(root, bundlePath), archive);
+      await writePrivateFile(resolveInsideRoot(root, bundlePath), archive);
     }
 
     exported.push({
@@ -421,7 +576,12 @@ export async function exportSubmissions({
 
 function argument(argv, name) {
   const index = argv.indexOf(name);
-  return index === -1 ? undefined : argv[index + 1];
+  if (index === -1) return undefined;
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`Option ${name} requires a value.`);
+  }
+  return value;
 }
 
 function printTable(rows) {
@@ -527,11 +687,16 @@ async function main() {
     return;
   }
 
+  const allowLocalHttp = argv.includes("--allow-local-http");
+
   if (argv.includes("--status")) {
+    const safeOrigin = normalizeOrigin(origin, { allowLocalHttp });
+    requireToken(token);
     const status = await readJson(
-      await fetch(`${new URL(origin).origin}/api/status`, {
+      await fetch(`${safeOrigin}/api/status`, {
         headers: { authorization: `Bearer ${token}` },
         cache: "no-store",
+        redirect: "error",
       }),
       "the service status",
     );

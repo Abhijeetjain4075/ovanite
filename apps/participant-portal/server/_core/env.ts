@@ -4,9 +4,11 @@ export const ENV = {
   get cookieSecret() { return process.env.MANUS_JWT_SECRET ?? ""; },
   get databaseUrl() { return process.env.DATABASE_URL ?? ""; },
   get oAuthServerUrl() { return process.env.MANUS_OAUTH_API_URL ?? ""; },
+  get oAuthPortalUrl() { return process.env.MANUS_OAUTH_PORTAL_URL ?? ""; },
   // Preserve the legacy hint when supplied; otherwise roles remain application data.
   get ownerOpenId() { return process.env.OWNER_OPEN_ID ?? ""; },
   get isProduction() { return process.env.NODE_ENV === "production"; },
+  get allowIframeCookies() { return process.env.OVANITE_ALLOW_IFRAME_COOKIES === "true"; },
   /**
    * JavaScript-readable bearer sessions exist only as a preview/WebView
    * fallback. They are enabled in non-production and must be turned on
@@ -20,6 +22,7 @@ export const ENV = {
   },
   get forgeApiUrl() { return process.env.MANUS_API_URL ?? ""; },
   get forgeApiKey() { return process.env.MANUS_API_KEY ?? ""; },
+  get storageAllowedHosts() { return process.env.OVANITE_STORAGE_ALLOWED_HOSTS ?? ""; },
   // Fine-grained token restricted to Actions: write on this repository; never expose to clients.
   get assessmentGitHubToken() { return process.env.OVANITE_GITHUB_ACTIONS_TOKEN ?? ""; },
   // Must match the GitHub repository secret used by the static-assessment workflow.

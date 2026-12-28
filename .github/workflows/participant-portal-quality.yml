@@ -4,40 +4,16 @@ on:
   pull_request:
     paths:
       - "apps/participant-portal/**"
-      - "scripts/check-portal-migrations.mjs"
-      - "scripts/check-portal-alerts.mjs"
-      - "scripts/check-portal-alerts.test.mjs"
-      - "scripts/portal-backup.mjs"
-      - "scripts/portal-backup.test.mjs"
-      - ".github/workflows/participant-portal-quality.yml"
-      - ".github/workflows/candidate-static-assessment.yml"
+      - "scripts/*.mjs"
       - ".github/assessment/**"
-      - ".github/workflows/portal-alerting.yml"
-      - ".github/workflows/portal-backup.yml"
-      - ".github/workflows/frontend-quality.yml"
-      - ".github/workflows/backend-quality.yml"
-      - ".github/workflows/security.yml"
-      - ".github/workflows/release-gates.yml"
-      - ".github/workflows/load-test.yml"
+      - ".github/workflows/*.yml"
   push:
     branches: [main, mavis]
     paths:
       - "apps/participant-portal/**"
-      - "scripts/check-portal-migrations.mjs"
-      - "scripts/check-portal-alerts.mjs"
-      - "scripts/check-portal-alerts.test.mjs"
-      - "scripts/portal-backup.mjs"
-      - "scripts/portal-backup.test.mjs"
-      - ".github/workflows/participant-portal-quality.yml"
-      - ".github/workflows/candidate-static-assessment.yml"
+      - "scripts/*.mjs"
       - ".github/assessment/**"
-      - ".github/workflows/portal-alerting.yml"
-      - ".github/workflows/portal-backup.yml"
-      - ".github/workflows/frontend-quality.yml"
-      - ".github/workflows/backend-quality.yml"
-      - ".github/workflows/security.yml"
-      - ".github/workflows/release-gates.yml"
-      - ".github/workflows/load-test.yml"
+      - ".github/workflows/*.yml"
   workflow_dispatch:
 
 permissions:
@@ -51,6 +27,7 @@ jobs:
   quality:
     name: Typecheck, tests, and production build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: apps/participant-portal
@@ -82,6 +59,7 @@ jobs:
   operations-tooling:
     name: Portal alert and backup tooling tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,6 +75,7 @@ jobs:
   filesystem-security:
     name: Trivy dependency, secret, and configuration scan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,6 +94,7 @@ jobs:
   workflow-lint:
     name: GitHub Actions workflow lint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -131,4 +111,5 @@ jobs:
         run: "go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12"
       - name: Lint every workflow
         run: |
-          "$(go env GOPATH)/bin/actionlint" .github/workflows/participant-portal-quality.yml .github/workflows/candidate-static-assessment.yml .github/workflows/frontend-quality.yml .github/workflows/backend-quality.yml .github/workflows/security.yml .github/workflows/release-gates.yml .github/workflows/load-test.yml .github/workflows/intake-service.yml .github/workflows/portal-alerting.yml .github/workflows/portal-backup.yml
+          "$(go env GOPATH)/bin/actionlint" .github/workflows/*.yml
+

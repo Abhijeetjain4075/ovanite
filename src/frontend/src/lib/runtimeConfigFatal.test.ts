@@ -48,6 +48,16 @@ describe("markRuntimeConfigDegraded", () => {
       "rendered application",
     );
   });
+
+  it("sets runtimeConfigError on non-placeholder failures outside localhost", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    markRuntimeConfigDegraded(["/env.json returned HTTP 500"], {
+      local: false,
+    });
+    expect(
+      document.documentElement.dataset[RUNTIME_CONFIG_ERROR_ATTRIBUTE],
+    ).toBe("failed");
+  });
 });
 
 describe("renderStartupFailure", () => {

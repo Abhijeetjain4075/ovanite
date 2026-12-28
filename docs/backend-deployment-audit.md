@@ -55,9 +55,18 @@ All values written to `env.json` are public and must never contain passwords, pr
 - Backend and frontend source still reference Caffeine-specific object-storage packages. An independently compatible gateway has not been proven. Image upload/download remains blocked until upload, read, and delete tests pass against a verified storage implementation or the adapter is replaced.
 - No mainnet canister was deployed and no mainnet cycles were spent during this audit.
 
-## Additional abuse-control release gate
+## Verified upstream dependency audit (2026-12-28)
 
-- Public analytics writes are now disabled by a server-side Motoko release policy, independent of browser consent. Re-enable only after choosing a finite canonical route vocabulary and verifying ingress-level rate/cost protections; anonymous client-side consent alone is not a security boundary. The current behavior deliberately favors bounded operational risk over live page-view counting.
+Read-only inspection of the locked `.mops/caffeineai-*` packages identified:
+
+- **`caffeineai-object-storage@0.1.2` (HIGH):** `_immutableObjectStorageUpdateGatewayPrincipals()` (`Mixin.mo:35`) has no caller authorization check, allowing anonymous cycle-drain/inter-canister DoS when exposed; `_immutableObjectStorageCreateCertificate(blobHash)` (`Mixin.mo:73`) also lacks caller authorization. **`Storage.mo:23`** contains an upstream env-var typo (`CAFFFEINE_STORAGE_CASHIER_PRINCIPAL`, triple `F`), and `_immutableObjectStorageState` is declared `transient`. Track upstream remediation or replace the mixin before enabling object storage on mainnet.
+- **`caffeineai-authorization@1.0.1` (CRITICAL upstream, mitigated in Ovanite):** `_initialize_access_control()` and `_internet_identity_sign_in_finish()` allow the first non-anonymous caller to register as generic `#admin`. This is mitigated in Ovanite because `src/backend/lib/admin.mo` (`admins` map) is the sole authorization authority and migration `20261029_150000.mo` sets `adminAssigned = true` (covered by live PocketIC 15.0.0 negative tests).
+- **`caffeineai-oql@0.6.2` (verified safe):** `.controllerOnly()` enforces `caller.isController()` in both `Registry.schema()` and `Executor.runWith()`; `BlobValue._toRow()` is crash-safe.
+
+## Additional abuse-control and verification updates (2026-12-28)
+
+- Public analytics writes are disabled by `src/backend/lib/analytics-policy.mo`, independent of browser consent. Even when re-enabled in a future reviewed release, `src/backend/lib/analytics.mo` now enforces raw UTF-8 byte limits before trimming (`512` bytes), a `1_000` route cap, segment validation (rejecting `%`, `\`, control/bidi, `.`, `..`), ASCII-case-insensitive `/admin` exclusion, and sorted `listViews()`.
+- `mops.toml` no longer passes `-no-check-ir`; `moc 1.16.0` passes full IR verification, `src/backend/dist/backend.{wasm,did,most}` and Candid bindings were regenerated, and PocketIC 15.0.0 (`test/pocketic/backend.test.ts`) verifies anonymous/unregistered rejection across admin and analytics endpoints.
 
 ## Required release gates
 

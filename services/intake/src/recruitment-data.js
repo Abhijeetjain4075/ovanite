@@ -191,7 +191,9 @@ export const ROLE_PERMISSIONS = {
 };
 
 export function permissionsFor(role) {
-  return ROLE_PERMISSIONS[role] ?? [];
+  return typeof role === "string" && Object.hasOwn(ROLE_PERMISSIONS, role)
+    ? ROLE_PERMISSIONS[role]
+    : [];
 }
 
 export function hasPermission(role, permission) {
@@ -237,6 +239,26 @@ export const CRITICAL_GATE_CODES = [
 ];
 
 export const GATE_STATUSES = ["open", "confirmed", "cleared", "dismissed"];
+
+export const GATE_TRANSITIONS = {
+  open: ["confirmed", "cleared", "dismissed"],
+  confirmed: ["cleared", "dismissed"],
+  cleared: ["open", "confirmed"],
+  dismissed: ["open", "confirmed"],
+};
+
+export const ADJUDICATION_OUTCOMES = [
+  "reviewed",
+  "progress",
+  "progress_with_conditions",
+  "hold",
+  "decline",
+];
+
+export const ADJUDICATION_PERMITTING_OUTCOMES = new Set([
+  "progress",
+  "progress_with_conditions",
+]);
 
 /** Which status changes produce a candidate-facing message. */
 export const COMMUNICATION_TEMPLATES = {

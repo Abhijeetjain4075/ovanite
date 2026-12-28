@@ -30,9 +30,30 @@ jobs:
     steps:
       - name: Ping the intake service
         env:
-          INTAKE_URL: https://ovanite-intake-gn5iks.freebuff.site
+          INTAKE_URL: ${{ vars.OVANITE_INTAKE_URL || 'https://ovanite-intake-gn5iks.freebuff.site' }}
+          EXPECT_MIRROR: ${{ vars.OVANITE_EXPECT_INTAKE_MIRROR || 'false' }}
         run: |
           set -euo pipefail
-          body="$(curl -sS --fail-with-body --max-time 20 --retry 3 --retry-delay 5 "$INTAKE_URL/healthz")"
-          echo "$body"
-          echo "$body" | grep -q '"ok":true'
+          base="$(printf '%s' "$INTAKE_URL" | sed -E 's#/+$##')"
+          node -e '
+            const raw = process.argv[1];
+            if (/[\x00-\x1f\x7f\s]/.test(raw)) throw new Error("OVANITE_INTAKE_URL contains invalid whitespace or control chars");
+            const u = new URL(raw);
+            if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash || (u.pathname && u.pathname !== "/")) {
+              throw new Error("OVANITE_INTAKE_URL must be an HTTPS origin with no path, query, fragment, or credentials");
+            }
+          ' "$base"
+          body="$(curl -sS --fail --proto '=https' --max-filesize 65536 --max-time 20 --retry 3 --retry-delay 5 "${base}/healthz")"
+          store="$(printf '%s' "$body" | jq -r '.store // "unknown"')"
+          mirror="$(printf '%s' "$body" | jq -r '.mirror // "unknown"')"
+          echo "healthz store=${store} mirror=${mirror}"
+          printf '%s' "$body" | jq -e '.ok == true' >/dev/null
+          if [ "$mirror" = "unavailable" ]; then
+            echo "Intake mirror reported unavailable." >&2
+            exit 1
+          fi
+          if [ "$EXPECT_MIRROR" = "true" ] && [ "$mirror" != "ok" ]; then
+            echo "Intake mirror expected ok, got ${mirror}." >&2
+            exit 1
+          fi
+          echo "Intake keepalive succeeded (store=${store}, mirror=${mirror})."

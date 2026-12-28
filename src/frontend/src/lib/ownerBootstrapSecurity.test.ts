@@ -15,7 +15,7 @@ describe("owner bootstrap security invariant", () => {
       "public let ownerPrincipalText : ?Text = null;",
     );
     expect(adminApi).toContain(
-      "not AdminLib.isEmpty(admins) or not AdminLib.isOwnerBootstrapConfigured()",
+      "not AdminLib.isOwnerBootstrapConfigured() or AdminLib.hasActiveOwner(admins);",
     );
   });
 
@@ -28,9 +28,15 @@ describe("owner bootstrap security invariant", () => {
     expect(configuredPrincipalCheck).toBeGreaterThan(-1);
     expect(emailCheck).toBeGreaterThan(-1);
     expect(configuredPrincipalCheck).toBeLessThan(emailCheck);
+    expect(adminLibrary).toContain("func configuredOwnerPrincipalText()");
     expect(adminLibrary).toContain(
-      'expected != "" and Principal.toText(principal) == expected;',
+      "if (principal.isAnonymous()) { return false }",
     );
+    expect(adminLibrary).toContain('trimmed == "" or');
+    expect(adminLibrary).toContain("trimmed == managementCanisterText or");
+    expect(adminLibrary).toContain('trimmed == "2vxsx-fae" or');
+    expect(adminLibrary).toContain("not isValidPrincipalText(trimmed)");
+    expect(adminLibrary).toContain("case (?expected) { text == expected }");
   });
 
   it("does not let the pure ownership claim helper grant a different principal", () => {

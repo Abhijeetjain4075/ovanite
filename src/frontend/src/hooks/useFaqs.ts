@@ -7,12 +7,15 @@ export const faqsQueryKey = ["faqs", "published"] as const;
 /** Published FAQs in admin-defined order. */
 export function useFaqs(limit = 12) {
   const { actor, isFetching } = useBackendActor();
+  const safeLimit =
+    Number.isInteger(limit) && limit >= 0 ? Math.trunc(limit) : 0;
+
   return useQuery<Faq[]>({
-    queryKey: [...faqsQueryKey, limit],
+    queryKey: [...faqsQueryKey, safeLimit],
     queryFn: async () => {
-      if (!actor) return [];
-      return actor.listPublishedFaqs(BigInt(limit));
+      if (!actor || safeLimit === 0) return [];
+      return actor.listPublishedFaqs(BigInt(safeLimit));
     },
-    enabled: !!actor && !isFetching,
+    enabled: !!actor && !isFetching && safeLimit > 0,
   });
 }

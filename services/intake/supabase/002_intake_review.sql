@@ -6,12 +6,14 @@
 -- It is additive and idempotent.
 
 alter table public.intake
-  add column if not exists review_status text not null default 'pending';
+  add column if not exists review_status text not null default 'pending'
+  check (review_status in ('pending', 'approved', 'rejected'));
 alter table public.intake
   add column if not exists reviewed_at timestamptz;
 
 alter table public.intake_file
-  add column if not exists review_status text not null default 'pending';
+  add column if not exists review_status text not null default 'pending'
+  check (review_status in ('pending', 'approved', 'rejected'));
 alter table public.intake_file
   add column if not exists reviewed_at timestamptz;
 

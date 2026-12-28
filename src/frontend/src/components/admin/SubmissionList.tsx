@@ -34,7 +34,9 @@ function statusTone(status: SubmissionStatus): string {
 }
 
 function kindLabel(kind: Submission["kind"]): string {
-  return kind === "waitlist" ? "Waitlist" : "Contact";
+  if (kind === "waitlist") return "Waitlist";
+  if (kind === "contact") return "Contact";
+  return String(kind);
 }
 
 /**
@@ -179,7 +181,7 @@ export function SubmissionList({
   );
 }
 
-/** Small helper so the page can render a consistent "load more" affordance. */
+/** Footer showing the visible entry count and a manual refresh button. */
 export function SubmissionListFooter({
   count,
   onRefresh,

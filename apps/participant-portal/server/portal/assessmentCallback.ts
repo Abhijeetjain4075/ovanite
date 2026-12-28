@@ -1,11 +1,19 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import type { Request, Response } from "express";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { ENV } from "../_core/env";
+import { describeOperationalFailure } from "../_core/redact";
 import { getDb } from "../db";
-import { automatedAssessmentRuns, portalAuditEvents } from "../../drizzle/schema";
-import { appendAuditEvent } from "./auditChain";
+import { automatedAssessmentRuns } from "../../drizzle/schema";
+import { appendAuditEvent, lockAuditChainState } from "./auditChain";
+import { isValidGitHubFullName } from "./validation";
+
+const MIN_CALLBACK_SECRET_BYTES = 32;
+const MIN_CALLBACK_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const MAX_REPORT_BYTES = 450_000;
 
 const countSchema = z.number().int().min(0).max(1000000000);
 const findingSchema = z.object({
@@ -20,7 +28,21 @@ const findingSchema = z.object({
   packageName: z.string().trim().max(200).optional(),
   installedVersion: z.string().trim().max(100).optional(),
   fixedVersion: z.string().trim().max(100).optional(),
-  referenceUrl: z.string().url().max(2048).refine(value => { try { return new URL(value).protocol === "https:"; } catch { return false; } }, "References must use HTTPS.").optional(),
+  referenceUrl: z.string().url().max(2048).refine(value => {
+    try {
+      const url = new URL(value);
+      const host = url.hostname.toLowerCase();
+      const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+      return url.protocol === "https:" && !url.username && !url.password &&
+        (url.port === "" || url.port === "443") &&
+        Boolean(host) && !host.endsWith(".") &&
+        host !== "localhost" && !host.endsWith(".localhost") &&
+        !host.endsWith(".local") && !host.endsWith(".internal") &&
+        isIP(bare) === 0;
+    } catch {
+      return false;
+    }
+  }, "References must use public HTTPS URLs without embedded credentials.").optional(),
 }).strict();
 
 const reportSchema = z.object({
@@ -61,6 +83,50 @@ const reportSchema = z.object({
   if (!summary.truncated && findings.length !== summary.totalFindings) {
     ctx.addIssue({ code: "custom", path: ["findings"], message: "Untruncated reports must include every finding." });
   }
+
+  const severities = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
+  const types = { vulnerability: 0, secret: 0, misconfiguration: 0, license: 0, other: 0 };
+  for (const finding of findings) {
+    severities[finding.severity] += 1;
+    types[finding.type] += 1;
+  }
+  if (types.other > 0) {
+    ctx.addIssue({ code: "custom", path: ["findings"], message: "Finding type 'other' has no matching summary bucket." });
+  }
+  if (!summary.truncated) {
+    if (
+      severities.CRITICAL !== summary.critical ||
+      severities.HIGH !== summary.high ||
+      severities.MEDIUM !== summary.medium ||
+      severities.LOW !== summary.low ||
+      severities.UNKNOWN !== summary.unknown
+    ) {
+      ctx.addIssue({ code: "custom", path: ["findings"], message: "Finding severities must match summary counts." });
+    }
+    if (
+      types.vulnerability !== summary.vulnerabilities ||
+      types.secret !== summary.secrets ||
+      types.misconfiguration !== summary.misconfigurations ||
+      types.license !== summary.licenses
+    ) {
+      ctx.addIssue({ code: "custom", path: ["findings"], message: "Finding categories must match summary counts." });
+    }
+  } else {
+    if (
+      severities.CRITICAL > summary.critical ||
+      severities.HIGH > summary.high ||
+      severities.MEDIUM > summary.medium ||
+      severities.LOW > summary.low ||
+      severities.UNKNOWN > summary.unknown ||
+      types.vulnerability > summary.vulnerabilities ||
+      types.secret > summary.secrets ||
+      types.misconfiguration > summary.misconfigurations ||
+      types.license > summary.licenses
+    ) {
+      ctx.addIssue({ code: "custom", path: ["findings"], message: "Visible findings cannot exceed summary counts." });
+    }
+  }
+
   const expectedGate = summary.critical + summary.high > 0 || summary.secrets > 0
     ? "blocked"
     : summary.medium + summary.low + summary.unknown > 0 || summary.misconfigurations > 0
@@ -71,9 +137,16 @@ const reportSchema = z.object({
   }
 });
 
+function isBoundedTimestamp(iso: string): boolean {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) &&
+    parsed >= MIN_CALLBACK_TIMESTAMP_MS &&
+    parsed <= Date.now() + MAX_FUTURE_SKEW_MS;
+}
+
 export const assessmentCallbackSchema = z.object({
   assessmentRunId: z.string().uuid(),
-  sourceRepository: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/).refine(value => { const name = value.split("/")[1]; return name !== "." && name !== ".."; }),
+  sourceRepository: z.string().trim().refine(isValidGitHubFullName, "Invalid GitHub repository identifier."),
   sourceSha: z.string().regex(/^[a-f0-9]{40}$/i),
   status: z.enum(["running", "completed", "failed"]),
   workflowRunId: z.string().regex(/^\d{1,32}$/),
@@ -87,8 +160,8 @@ export const assessmentCallbackSchema = z.object({
       return false;
     }
   }),
-  startedAt: z.string().datetime().optional(),
-  finishedAt: z.string().datetime().optional(),
+  startedAt: z.string().datetime().refine(isBoundedTimestamp, "Start timestamp is out of bounds.").optional(),
+  finishedAt: z.string().datetime().refine(isBoundedTimestamp, "Finish timestamp is out of bounds.").optional(),
   errorCode: z.enum(["source_checkout_failed", "scan_failed", "worker_failed"]).nullable().optional(),
   report: reportSchema.optional(),
 }).strict().superRefine((value, ctx) => {
@@ -106,6 +179,9 @@ export const assessmentCallbackSchema = z.object({
   }
   if (value.status === "running" && (value.finishedAt || value.errorCode || value.report)) {
     ctx.addIssue({ code: "custom", path: ["status"], message: "A running callback cannot contain terminal output." });
+  }
+  if (value.status === "failed" && value.report) {
+    ctx.addIssue({ code: "custom", path: ["report"], message: "A failed callback cannot include a completed report." });
   }
   if (value.status === "completed" && value.errorCode) {
     ctx.addIssue({ code: "custom", path: ["errorCode"], message: "A completed callback cannot contain a failure code." });
@@ -162,22 +238,30 @@ export function decideAssessmentCallbackTransition(
 
 function hasValidBearer(req: Request, expectedSecret: string): boolean {
   const header = req.header("authorization") ?? "";
-  if (!header.startsWith("Bearer ") || !expectedSecret) return false;
-  const received = Buffer.from(header.slice(7));
-  const expected = Buffer.from(expectedSecret);
-  return received.length === expected.length && timingSafeEqual(received, expected);
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match || !expectedSecret) return false;
+  const receivedDigest = createHash("sha256").update(match[1].trim(), "utf8").digest();
+  const expectedDigest = createHash("sha256").update(expectedSecret, "utf8").digest();
+  return timingSafeEqual(receivedDigest, expectedDigest);
+}
+
+/** Verify Bearer secret before running express.json so unauthenticated traffic cannot force body parsing. */
+export function verifyAssessmentCallbackAuth(req: Request, res: Response): boolean {
+  res.setHeader("Cache-Control", "no-store");
+  const configuredSecret = ENV.assessmentCallbackSecret.trim();
+  if (!configuredSecret || Buffer.byteLength(configuredSecret, "utf8") < MIN_CALLBACK_SECRET_BYTES) {
+    res.status(503).json({ error: "Assessment callback is not configured." });
+    return false;
+  }
+  if (!hasValidBearer(req, configuredSecret)) {
+    res.status(401).json({ error: "Unauthorized." });
+    return false;
+  }
+  return true;
 }
 
 export async function assessmentCallbackHandler(req: Request, res: Response): Promise<void> {
-  res.setHeader("Cache-Control", "no-store");
-  if (!ENV.assessmentCallbackSecret) {
-    res.status(503).json({ error: "Assessment callback is not configured." });
-    return;
-  }
-  if (!hasValidBearer(req, ENV.assessmentCallbackSecret)) {
-    res.status(401).json({ error: "Unauthorized." });
-    return;
-  }
+  if (!verifyAssessmentCallbackAuth(req, res)) return;
 
   const parsed = assessmentCallbackSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -185,8 +269,8 @@ export async function assessmentCallbackHandler(req: Request, res: Response): Pr
     return;
   }
   const callback = parsed.data;
-  if (callback.report && Buffer.byteLength(JSON.stringify(callback.report), "utf8") > 450000) {
-    res.status(413).json({ error: "Assessment report exceeds the allowed size." });
+  if (callback.report && Buffer.byteLength(JSON.stringify(callback.report), "utf8") > MAX_REPORT_BYTES) {
+    res.status(413).json({ error: "Assessment report exceeds the 450 KB allowed size." });
     return;
   }
 
@@ -198,6 +282,7 @@ export async function assessmentCallbackHandler(req: Request, res: Response): Pr
 
   try {
     const result = await db.transaction(async tx => {
+      await lockAuditChainState(tx);
       const [run] = await tx.select().from(automatedAssessmentRuns)
         .where(eq(automatedAssessmentRuns.id, callback.assessmentRunId))
         .limit(1).for("update");
@@ -207,7 +292,20 @@ export async function assessmentCallbackHandler(req: Request, res: Response): Pr
       const transition = decideAssessmentCallbackTransition(
         run.status, run.workflowRunId, callback.status, callback.workflowRunId,
       );
+      if (transition === "already_terminal") {
+        if (callback.status === "completed" && run.report?.sbom.sha256 !== callback.report?.sbom.sha256) {
+          return "terminal_conflict" as const;
+        }
+        if (callback.status === "failed" && run.errorCode !== (callback.errorCode ?? "worker_failed")) {
+          return "terminal_conflict" as const;
+        }
+        return transition;
+      }
       if (transition !== "update") return transition;
+      if (callback.status !== "running" && callback.finishedAt && run.startedAt &&
+          Date.parse(callback.finishedAt) < run.startedAt.getTime()) {
+        return "invalid_transition" as const;
+      }
 
       const now = new Date();
       const startedAt = callback.startedAt ? new Date(callback.startedAt) : now;
@@ -258,13 +356,15 @@ export async function assessmentCallbackHandler(req: Request, res: Response): Pr
       return;
     }
     if (result === "terminal_conflict" || result === "workflow_mismatch" || result === "invalid_transition") {
+      console.warn(`[AssessmentCallback] Conflict rejected (${result}).`);
       res.status(409).json({ error: "Assessment callback conflicts with the stored run state." });
       return;
     }
     // Duplicate running or terminal callbacks from the same workflow are safe no-ops.
     res.status(204).end();
-  } catch {
+  } catch (error) {
     // Avoid leaking database details, report contents, or submitted project information.
+    console.error(describeOperationalFailure("assessment_callback", error));
     res.status(500).json({ error: "Assessment callback could not be recorded." });
   }
 }

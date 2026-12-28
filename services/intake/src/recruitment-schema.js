@@ -30,11 +30,11 @@ export const RECRUITMENT_SCHEMA = [
     compensation_amount INTEGER,
     compensation_currency TEXT,
     compensation_note TEXT,
-    compensation_confirmed INTEGER NOT NULL DEFAULT 0,
+    compensation_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (compensation_confirmed IN (0, 1)),
     employment_type TEXT,
     location TEXT,
     work_model TEXT,
-    status TEXT NOT NULL DEFAULT 'draft',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'pending_approval', 'published', 'paused', 'closed', 'archived')),
     priority INTEGER NOT NULL DEFAULT 99,
     version INTEGER NOT NULL DEFAULT 1,
     created_by TEXT,
@@ -73,7 +73,7 @@ export const RECRUITMENT_SCHEMA = [
     technical_explanation TEXT NOT NULL,
     availability TEXT,
     compensation_expectation TEXT,
-    consent INTEGER NOT NULL,
+    consent INTEGER NOT NULL CHECK (consent IN (0, 1)),
     status TEXT NOT NULL DEFAULT 'submitted',
     dedupe_hash TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -95,7 +95,7 @@ export const RECRUITMENT_SCHEMA = [
     application_id TEXT NOT NULL,
     object_key TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
-    size INTEGER NOT NULL,
+    size INTEGER NOT NULL CHECK (size > 0),
     content_type TEXT NOT NULL,
     digest TEXT NOT NULL,
     created_at TEXT NOT NULL
@@ -123,7 +123,7 @@ export const RECRUITMENT_SCHEMA = [
     role_family TEXT NOT NULL DEFAULT 'general',
     criteria TEXT NOT NULL,
     bands TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'draft',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'retired')),
     created_by TEXT,
     created_at TEXT NOT NULL,
     published_by TEXT,
@@ -131,7 +131,7 @@ export const RECRUITMENT_SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS rec_assessment_template (
     id TEXT PRIMARY KEY,
-    route TEXT NOT NULL,
+    route TEXT NOT NULL CHECK (route IN ('existing_product', 'controlled_build')),
     key TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     version INTEGER NOT NULL,
@@ -142,7 +142,7 @@ export const RECRUITMENT_SCHEMA = [
     security_expectations TEXT NOT NULL,
     required_artifacts TEXT NOT NULL,
     rules TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'draft',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'retired')),
     created_by TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -156,8 +156,8 @@ export const RECRUITMENT_SCHEMA = [
     application_id TEXT NOT NULL,
     template_id TEXT NOT NULL,
     rubric_version_id TEXT NOT NULL,
-    route TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'invited',
+    route TEXT NOT NULL CHECK (route IN ('existing_product', 'controlled_build')),
+    status TEXT NOT NULL DEFAULT 'invited' CHECK (status IN ('invited', 'in_progress', 'submitted', 'reviewing', 'completed', 'cancelled')),
     invited_by TEXT,
     invited_at TEXT,
     due_at TEXT,
@@ -173,7 +173,7 @@ export const RECRUITMENT_SCHEMA = [
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
     reviewer_email TEXT NOT NULL,
-    assignment_role TEXT NOT NULL DEFAULT 'reviewer',
+    assignment_role TEXT NOT NULL DEFAULT 'reviewer' CHECK (assignment_role IN ('reviewer', 'adjudicator')),
     assigned_by TEXT NOT NULL,
     assigned_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'assigned',
@@ -188,27 +188,29 @@ export const RECRUITMENT_SCHEMA = [
     reviewer_email TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1,
     supersedes_id TEXT,
-    status TEXT NOT NULL DEFAULT 'submitted',
+    status TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('submitted', 'amended')),
     ratings TEXT NOT NULL,
     evidence TEXT NOT NULL,
     notes TEXT,
-    total REAL NOT NULL,
+    total REAL NOT NULL CHECK (total >= 0 AND total <= 100),
     scoring_version INTEGER NOT NULL,
     submitted_at TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS rec_scorecard_run
     ON rec_scorecard (run_id, reviewer_email, revision)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS rec_scorecard_active_unique
+    ON rec_scorecard (run_id, reviewer_email) WHERE status = 'submitted'`,
   `CREATE TABLE IF NOT EXISTS rec_critical_gate (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
     code TEXT NOT NULL,
     finding TEXT NOT NULL,
     evidence TEXT NOT NULL,
-    severity TEXT NOT NULL,
+    severity TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
     verification TEXT,
     reviewer_email TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'confirmed', 'cleared', 'dismissed')),
     resolution_note TEXT,
     adjudication_note TEXT,
     created_at TEXT NOT NULL,
@@ -221,8 +223,9 @@ export const RECRUITMENT_SCHEMA = [
     adjudicator_email TEXT NOT NULL,
     rationale TEXT NOT NULL,
     resolved_scorecard_ids TEXT,
+    resolved_gate_ids TEXT,
     outcome TEXT NOT NULL,
-    final_score REAL,
+    final_score REAL CHECK (final_score IS NULL OR (final_score >= 0 AND final_score <= 100)),
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS rec_adjudication_run
@@ -233,7 +236,7 @@ export const RECRUITMENT_SCHEMA = [
     stage TEXT NOT NULL,
     scheduled_at TEXT,
     interviewer_email TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'scheduled',
+    status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'completed', 'cancelled')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -247,7 +250,7 @@ export const RECRUITMENT_SCHEMA = [
     strengths TEXT,
     concerns TEXT,
     follow_up TEXT,
-    recommendation TEXT NOT NULL,
+    recommendation TEXT NOT NULL CHECK (recommendation IN ('advance', 'hold', 'not_progressing')),
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS rec_feedback_interview
@@ -255,7 +258,7 @@ export const RECRUITMENT_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS rec_decision (
     id TEXT PRIMARY KEY,
     application_id TEXT NOT NULL,
-    recommendation TEXT NOT NULL,
+    recommendation TEXT NOT NULL CHECK (recommendation IN ('hire', 'reject', 'hold')),
     rationale TEXT NOT NULL,
     approver_email TEXT NOT NULL,
     created_at TEXT NOT NULL
@@ -269,13 +272,16 @@ export const RECRUITMENT_SCHEMA = [
     compensation_amount INTEGER,
     compensation_currency TEXT,
     engagement_type TEXT,
-    status TEXT NOT NULL DEFAULT 'draft',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'issued', 'accepted', 'declined', 'withdrawn')),
     issued_by TEXT,
     issued_at TEXT,
     responded_at TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE (application_id, version)
   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS rec_offer_app_version
+    ON rec_offer (application_id, version)`,
   `CREATE INDEX IF NOT EXISTS rec_offer_application
     ON rec_offer (application_id, created_at)`,
   `CREATE TABLE IF NOT EXISTS rec_communication (
@@ -296,9 +302,9 @@ export const RECRUITMENT_SCHEMA = [
     id TEXT PRIMARY KEY,
     application_id TEXT,
     requester_email TEXT NOT NULL,
-    request_type TEXT NOT NULL,
+    request_type TEXT NOT NULL CHECK (request_type IN ('access', 'correction', 'withdrawal', 'deletion')),
     note TEXT,
-    status TEXT NOT NULL DEFAULT 'received',
+    status TEXT NOT NULL DEFAULT 'received' CHECK (status IN ('received', 'in_progress', 'completed', 'refused')),
     resolution_note TEXT,
     created_by TEXT,
     created_at TEXT NOT NULL,
@@ -310,8 +316,8 @@ export const RECRUITMENT_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS rec_staff (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
-    role TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active',
+    role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
     invited_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
     revoked_at TEXT
@@ -343,6 +349,24 @@ export const RECRUITMENT_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS rec_audit_entity
     ON rec_audit_event (entity_type, entity_id, seq)`,
 ];
+
+const ADDITIVE_COLUMNS = [
+  ["rec_adjudication", "resolved_gate_ids", "TEXT"],
+];
+
+async function ensureColumn(db, table, column, definition) {
+  const info = await db.prepare(`PRAGMA table_info(${table})`).all();
+  const columns = info.results ?? [];
+  if (columns.some((row) => row.name === column)) return;
+  try {
+    await db
+      .prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+      .run();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/duplicate column name/i.test(message)) throw error;
+  }
+}
 
 const prepared = new WeakSet();
 
@@ -463,6 +487,9 @@ export async function ensureRecruitmentSchema(db) {
   if (prepared.has(db)) return;
   for (const statement of RECRUITMENT_SCHEMA) {
     await db.prepare(statement).run();
+  }
+  for (const [table, column, definition] of ADDITIVE_COLUMNS) {
+    await ensureColumn(db, table, column, definition);
   }
   const nowIso = new Date().toISOString();
   await seedVacancies(db, nowIso);

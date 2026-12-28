@@ -5,13 +5,16 @@ on:
     paths:
       - "src/backend/**"
       - "src/frontend/src/backend.ts"
+      - "src/frontend/src/backend.d.ts"
       - "src/frontend/src/declarations/**"
       - "scripts/normalize-generated-candid-options.mjs"
       - "scripts/normalize-generated-candid-options.test.mjs"
       - "scripts/check-backend-migrations.mjs"
+      - "scripts/generate-backend-sbom.mjs"
       - "scripts/verify-backend-contract-parity.mjs"
       - "package.json"
       - "test/pocketic/backend.test.ts"
+      - "test/pocketic/run-backend-lane.mjs"
       - "mops.toml"
       - "mops.lock"
       - "icp.yaml"
@@ -21,13 +24,16 @@ on:
     paths:
       - "src/backend/**"
       - "src/frontend/src/backend.ts"
+      - "src/frontend/src/backend.d.ts"
       - "src/frontend/src/declarations/**"
       - "scripts/normalize-generated-candid-options.mjs"
       - "scripts/normalize-generated-candid-options.test.mjs"
       - "scripts/check-backend-migrations.mjs"
+      - "scripts/generate-backend-sbom.mjs"
       - "scripts/verify-backend-contract-parity.mjs"
       - "package.json"
       - "test/pocketic/backend.test.ts"
+      - "test/pocketic/run-backend-lane.mjs"
       - "mops.toml"
       - "mops.lock"
       - "icp.yaml"
@@ -65,8 +71,10 @@ jobs:
             git diff --check "$PR_BASE_SHA" "$PR_HEAD_SHA"
           elif [[ "$GITHUB_EVENT_NAME" == "push" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
             git diff --check "$PUSH_BEFORE" "$GITHUB_SHA"
-          else
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
             git diff --check HEAD^ HEAD
+          else
+            git diff-tree --check --root HEAD
           fi
 
       - name: Enforce backend migration invariants
@@ -136,6 +144,12 @@ jobs:
             -- src/frontend/src/backend.ts \
                src/frontend/src/backend.d.ts \
                src/frontend/src/declarations
+          untracked_bindings="$(git ls-files --others --exclude-standard -- src/frontend/src/backend.ts src/frontend/src/backend.d.ts src/frontend/src/declarations)"
+          if [[ -n "$untracked_bindings" ]]; then
+            echo "BINDING FAILURE: untracked generated files found:" >&2
+            printf '%s\n' "$untracked_bindings" >&2
+            exit 1
+          fi
 
       - name: Verify Candid, generated IDL and wrapper agree on names and modes
         # Regeneration proves the files are current; this proves they agree with
@@ -151,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           icp network start -d
-          trap 'icp network stop || true' EXIT
+          trap 'icp identity delete ci-unregistered >/dev/null 2>&1 || true; icp network stop || true' EXIT
           icp deploy backend
 
           # A fresh install must apply the enhanced migration chain and seed all
@@ -296,6 +310,10 @@ jobs:
           }
           cleanup() {
             icp network stop || true
+            icp identity delete ci-configured-owner >/dev/null 2>&1 || true
+            icp identity delete ci-viewer >/dev/null 2>&1 || true
+            icp identity delete ci-editor >/dev/null 2>&1 || true
+            icp identity delete ci-unregistered >/dev/null 2>&1 || true
             restore_source
           }
           trap cleanup EXIT

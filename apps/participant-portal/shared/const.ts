@@ -31,9 +31,17 @@ export const decodeOAuthState = (state: string): OAuthState => {
   }
   try {
     const parsed = JSON.parse(decoded);
-    if (parsed && typeof parsed.redirectUri === "string") return parsed;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.redirectUri === "string" &&
+      typeof parsed.nonce === "string" &&
+      parsed.nonce.length > 0
+    ) {
+      return { redirectUri: parsed.redirectUri, nonce: parsed.nonce };
+    }
   } catch {
-    // Legacy links: `state` was a bare base64(redirectUri) with no nonce.
+    // Malformed or legacy state without a CSRF nonce must fail closed.
   }
-  return { redirectUri: decoded };
+  return { redirectUri: "" };
 };

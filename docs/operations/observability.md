@@ -16,7 +16,7 @@ Node process:
 | `portal_http_requests_total` | counter | `method`, `route`, `status` | Every response, including rejected and rate-limited traffic |
 | `portal_http_request_duration_seconds` | histogram | `route` | Request latency, buckets 5ms → 10s plus `+Inf` |
 | `portal_readiness_checks_total` | counter | `result` | `ready` / `not_ready` outcomes of the readiness probe |
-| `portal_errors_total` | counter | `operation` | Allowlisted operational failures (`http_request`, `readiness_probe`, `server_start`, `server_runtime`) |
+| `portal_errors_total` | counter | `operation` | Allowlisted operational failures (`http_request`, `readiness_probe`, `server_start`, `server_runtime`, `trpc_internal`) |
 | `portal_build_info` | gauge | `release` | Build identity, always `1` |
 | `portal_uptime_seconds` | gauge | – | Seconds since the metrics registry was created |
 
@@ -163,15 +163,16 @@ The exported site has no server-side logging. What it does have:
 - `/api/health` on the portal is unrelated, the static site cannot be probed for
   readiness; use an external uptime check on `/` plus a content assertion.
 - A deployed origin with an unusable `env.json` keeps rendering the public site
-  in static mode: backend-dependent features (site copy, forms, admin, sign-in)
-  stay in their closed states, every problem is logged to the console, and
-  `document.documentElement.dataset.runtimeMode = "static"` is set. No operator
-  text is shown to visitors, and `runtimeConfigError` is **not** set, because a
-  site served without its backend is a mode, not an error.
-- A bootstrap that cannot mount at all sets `runtimeMode = "failed"` and
-  `runtimeConfigError = "failed"`, then replaces the page with a neutral reload
-  prompt (`data-ocid="startup-failure"`); it never names an environment,
-  canister, or configuration key.
+  in static mode when `loadRuntimeConfig()` returns a static fallback:
+  backend-dependent features (site copy, forms, admin, sign-in) stay in their
+  closed states, every problem is logged to the console, and
+  `document.documentElement.dataset.runtimeMode = "static"` is set. If
+  `showRuntimeConfigFailure()` (`src/frontend/src/lib/runtimeConfigFatal.ts`) is
+  invoked instead, it sets `runtimeConfigError = "failed"` on non-local origins
+  and renders a neutral reload prompt (`data-ocid="startup-failure"`), never
+  naming an environment, canister, or configuration key.
+- A bootstrap that cannot mount at all also sets `runtimeMode = "failed"` and
+  `runtimeConfigError = "failed"`, showing the same neutral reload prompt.
 - A static-mode deployment never mounts the Caffeine actor or identity
   providers (`BackendActorProvider` / `IdentityProvider` render only when the
   runtime contract names a canonical canister principal), so the visitor console

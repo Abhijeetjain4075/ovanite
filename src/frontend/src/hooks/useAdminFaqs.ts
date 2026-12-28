@@ -1,4 +1,5 @@
 import { useBackendActor } from "@/hooks/useBackendActor";
+import { useIdentity } from "@/hooks/useIdentity";
 import type { Faq, FaqInput, FaqPatch, PublishState } from "@/types/content";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -7,13 +8,16 @@ export const adminFaqsQueryKey = ["admin", "faqs"] as const;
 /** Every FAQ, published or not. Admin only. */
 export function useAdminFaqs() {
   const { actor, isFetching } = useBackendActor();
+  const { identity, isAuthenticated } = useIdentity();
+  const principalText = identity?.getPrincipal().toText() ?? "anonymous";
+
   return useQuery<Faq[]>({
-    queryKey: adminFaqsQueryKey,
+    queryKey: [...adminFaqsQueryKey, principalText],
     queryFn: async () => {
       if (!actor) return [];
       return actor.listAllFaqs();
     },
-    enabled: !!actor && !isFetching,
+    enabled: !!actor && !isFetching && isAuthenticated,
   });
 }
 

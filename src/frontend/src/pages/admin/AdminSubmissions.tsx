@@ -1,25 +1,27 @@
 import { useMemo, useState } from "react";
 
 import { SubmissionKind as Kind, SubmissionStatus as Status } from "@/backend";
+import { AdminLayout } from "@/components/admin/AdminLayout";
 import { SubmissionDetail } from "@/components/admin/SubmissionDetail";
 import {
   SubmissionList,
   SubmissionListFooter,
 } from "@/components/admin/SubmissionList";
-import { Container } from "@/components/layout/Container";
 import { PageMeta } from "@/components/layout/PageMeta";
 import { MicroBadge } from "@/components/shared/primitives";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useAdmin } from "@/hooks/useAdmin";
 import {
   useAdminSubmissions,
   useDeleteSubmission,
   useSetSubmissionStatus,
 } from "@/hooks/useAdminSubmissions";
 import { cn } from "@/lib/utils";
-import type {
-  SubmissionFilter,
-  SubmissionKind,
-  SubmissionStatus,
+import {
+  AdminRole,
+  type SubmissionFilter,
+  type SubmissionKind,
+  type SubmissionStatus,
 } from "@/types/content";
 
 type KindFilter = "all" | SubmissionKind;
@@ -55,6 +57,9 @@ function friendlyError(error: unknown): string {
  * a detail pane with mark-as-read / mark-as-handled / delete actions.
  */
 export default function AdminSubmissions() {
+  const { data: admin } = useAdmin();
+  const canEdit = admin?.role !== AdminRole.viewer;
+
   const [kind, setKind] = useState<KindFilter>("all");
   const [status, setStatus] = useState<StatusFilter>("all");
   const [selectedId, setSelectedId] = useState<bigint | null>(null);
@@ -77,7 +82,8 @@ export default function AdminSubmissions() {
   } = useAdminSubmissions(filter);
 
   // The unread badge reflects the whole inbox, not the active filter.
-  const { data: allSubmissions = [] } = useAdminSubmissions({});
+  const { data: allSubmissions = [], isError: isAllError } =
+    useAdminSubmissions({});
 
   const setStatusMutation = useSetSubmissionStatus();
   const deleteMutation = useDeleteSubmission();
@@ -98,7 +104,7 @@ export default function AdminSubmissions() {
   }
 
   function handleMarkRead() {
-    if (!selected) return;
+    if (!selected || !canEdit) return;
     setActionError(null);
     setStatusMutation.mutate(
       { id: selected.id, status: Status.read },
@@ -107,7 +113,7 @@ export default function AdminSubmissions() {
   }
 
   function handleMarkHandled() {
-    if (!selected) return;
+    if (!selected || !canEdit) return;
     setActionError(null);
     setStatusMutation.mutate(
       { id: selected.id, status: Status.handled },
@@ -116,7 +122,7 @@ export default function AdminSubmissions() {
   }
 
   function handleDelete() {
-    if (!selected) return;
+    if (!selected || !canEdit) return;
     setActionError(null);
     deleteMutation.mutate(selected.id, {
       onSuccess: () => setSelectedId(null),
@@ -129,34 +135,30 @@ export default function AdminSubmissions() {
       <PageMeta
         title="Submissions"
         description="Review contact and waitlist submissions for Ovanite."
+        noIndex
       />
-      <div className="border-b border-border bg-card">
-        <Container className="py-10 md:py-14">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p className="eyebrow">Admin · Inbox</p>
-              <h1 className="mt-3 font-display text-3xl font-bold tracking-tight md:text-4xl">
-                Submissions
-              </h1>
-              <p className="mt-3 max-w-xl text-sm text-muted-foreground">
-                Contact and waitlist entries, newest first. No emails are sent —
-                every submission is retained here for review.
-              </p>
-            </div>
-            <MicroBadge data-ocid="admin.submissions.unread_badge">
-              {unreadCount} unread
-            </MicroBadge>
-          </div>
-        </Container>
-      </div>
-
-      <Container className="py-10 md:py-14">
+      <AdminLayout
+        title="Submissions"
+        description="Contact and waitlist entries, newest first. No emails are sent — every submission is retained here for review."
+        action={
+          <MicroBadge data-ocid="admin.submissions.unread_badge">
+            {isAllError
+              ? "—"
+              : allSubmissions.length >= 100
+                ? `${unreadCount}+ unread (latest 100)`
+                : `${unreadCount} unread`}
+          </MicroBadge>
+        }
+      >
         <div className="flex flex-wrap items-center gap-6">
           <div>
             <p className="eyebrow mb-2">Kind</p>
             <Tabs
               value={kind}
-              onValueChange={(value) => setKind(value as KindFilter)}
+              onValueChange={(value) => {
+                setActionError(null);
+                setKind(value as KindFilter);
+              }}
             >
               <TabsList
                 data-ocid="admin.submissions.kind.tab"
@@ -180,7 +182,10 @@ export default function AdminSubmissions() {
             <p className="eyebrow mb-2">Status</p>
             <Tabs
               value={status}
-              onValueChange={(value) => setStatus(value as StatusFilter)}
+              onValueChange={(value) => {
+                setActionError(null);
+                setStatus(value as StatusFilter);
+              }}
             >
               <TabsList
                 data-ocid="admin.submissions.status.tab"
@@ -232,10 +237,11 @@ export default function AdminSubmissions() {
               isUpdating={setStatusMutation.isPending}
               isDeleting={deleteMutation.isPending}
               actionError={actionError}
+              canEdit={canEdit}
             />
           </div>
         </div>
-      </Container>
+      </AdminLayout>
     </>
   );
 }

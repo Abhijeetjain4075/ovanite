@@ -11,6 +11,7 @@ import {
   SecondaryButton,
 } from "@/components/shared/primitives";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAdmin } from "@/hooks/useAdmin";
 import {
   useAdminFaqs,
   useCreateFaq,
@@ -19,7 +20,7 @@ import {
   useUpdateFaq,
 } from "@/hooks/useAdminFaqs";
 import { formatDate } from "@/lib/format";
-import type { Faq, FaqInput } from "@/types/content";
+import { AdminRole, type Faq, type FaqInput } from "@/types/content";
 
 const SKELETON_IDS = Array.from(
   { length: 4 },
@@ -35,6 +36,9 @@ function errorText(error: unknown): string {
 }
 
 export default function AdminFaqs() {
+  const { data: admin } = useAdmin();
+  const canEdit = admin?.role !== AdminRole.viewer;
+
   const { data, isLoading, isError, refetch } = useAdminFaqs();
   const createFaq = useCreateFaq();
   const updateFaq = useUpdateFaq();
@@ -44,14 +48,17 @@ export default function AdminFaqs() {
   const [editing, setEditing] = useState<Faq | null>(null);
   const [creating, setCreating] = useState(false);
   const [confirmingId, setConfirmingId] = useState<bigint | null>(null);
+  const [stateErrorId, setStateErrorId] = useState<bigint | null>(null);
+  const [deleteErrorId, setDeleteErrorId] = useState<bigint | null>(null);
 
   const faqs = data ?? [];
   const sorted = [...faqs].sort((a, b) => {
-    if (a.sortOrder === b.sortOrder) return Number(a.id - b.id);
+    if (a.sortOrder === b.sortOrder)
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     return a.sortOrder < b.sortOrder ? -1 : 1;
   });
 
-  const formOpen = creating || editing !== null;
+  const formOpen = canEdit && (creating || editing !== null);
   const activeMutation = editing ? updateFaq : createFaq;
 
   function closeForm() {
@@ -62,6 +69,7 @@ export default function AdminFaqs() {
   }
 
   function handleSubmit(input: FaqInput) {
+    if (!canEdit) return;
     if (editing) {
       updateFaq.mutate(
         { id: editing.id, patch: input },
@@ -77,24 +85,36 @@ export default function AdminFaqs() {
       <PageMeta
         title="FAQs"
         description="Create, edit, order, and publish the frequently asked questions shown on the Ovanite site."
+        noIndex
       />
       <AdminLayout
         title="FAQs"
         description="Create, edit, order, and publish the questions shown on the public site."
         action={
-          <PrimaryButton
-            type="button"
-            onClick={() => {
-              setEditing(null);
-              setCreating(true);
-            }}
-            data-ocid="admin.faqs.create_button"
-          >
-            <Plus aria-hidden="true" className="h-4 w-4" />
-            New FAQ
-          </PrimaryButton>
+          canEdit ? (
+            <PrimaryButton
+              type="button"
+              onClick={() => {
+                createFaq.reset();
+                updateFaq.reset();
+                setEditing(null);
+                setCreating(true);
+              }}
+              data-ocid="admin.faqs.create_button"
+            >
+              <Plus aria-hidden="true" className="h-4 w-4" />
+              New FAQ
+            </PrimaryButton>
+          ) : undefined
         }
       >
+        {!canEdit ? (
+          <p className="mb-6 border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
+            Read-only viewer access. Creating, editing, publishing, and deleting
+            FAQs require editor or owner permissions.
+          </p>
+        ) : null}
+
         {formOpen ? (
           <div className="mb-8">
             <h2 className="mb-4 font-display text-lg font-bold tracking-tight">
@@ -150,15 +170,21 @@ export default function AdminFaqs() {
             <p className="mx-auto mt-3 max-w-md text-sm text-muted-foreground">
               Published FAQs appear in the questions section of the public site.
             </p>
-            <PrimaryButton
-              type="button"
-              className="mt-6"
-              onClick={() => setCreating(true)}
-              data-ocid="admin.faqs.empty_create_button"
-            >
-              <Plus aria-hidden="true" className="h-4 w-4" />
-              New FAQ
-            </PrimaryButton>
+            {canEdit ? (
+              <PrimaryButton
+                type="button"
+                className="mt-6"
+                onClick={() => {
+                  createFaq.reset();
+                  updateFaq.reset();
+                  setCreating(true);
+                }}
+                data-ocid="admin.faqs.empty_create_button"
+              >
+                <Plus aria-hidden="true" className="h-4 w-4" />
+                New FAQ
+              </PrimaryButton>
+            ) : null}
           </div>
         ) : (
           <ul data-ocid="admin.faqs.list" className="space-y-3">
@@ -189,70 +215,84 @@ export default function AdminFaqs() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <SecondaryButton
-                        type="button"
-                        onClick={() =>
-                          setFaqState.mutate({
-                            id: faq.id,
-                            state: isPublished
-                              ? PublishState.draft
-                              : PublishState.published,
-                          })
-                        }
-                        disabled={setFaqState.isPending}
-                        data-ocid={`admin.faqs.publish_toggle.${i + 1}`}
-                      >
-                        {isPublished ? "Unpublish" : "Publish"}
-                      </SecondaryButton>
-                      <SecondaryButton
-                        type="button"
-                        onClick={() => {
-                          setCreating(false);
-                          setEditing(faq);
-                        }}
-                        data-ocid={`admin.faqs.edit_button.${i + 1}`}
-                      >
-                        <Pencil aria-hidden="true" className="h-4 w-4" />
-                        Edit
-                      </SecondaryButton>
-                      {confirmingId === faq.id ? (
-                        <>
-                          <SecondaryButton
-                            type="button"
-                            onClick={() => {
-                              deleteFaq.mutate(faq.id);
-                              setConfirmingId(null);
-                            }}
-                            disabled={deleteFaq.isPending}
-                            data-ocid={`admin.faqs.confirm_delete_button.${i + 1}`}
-                            className="border-destructive/50 text-destructive hover:bg-destructive/10"
-                          >
-                            Confirm delete
-                          </SecondaryButton>
-                          <SecondaryButton
-                            type="button"
-                            onClick={() => setConfirmingId(null)}
-                            data-ocid={`admin.faqs.cancel_delete_button.${i + 1}`}
-                          >
-                            Cancel
-                          </SecondaryButton>
-                        </>
-                      ) : (
+                    {canEdit ? (
+                      <div className="flex flex-wrap items-center gap-2">
                         <SecondaryButton
                           type="button"
-                          onClick={() => setConfirmingId(faq.id)}
-                          data-ocid={`admin.faqs.delete_button.${i + 1}`}
-                          className="text-destructive hover:bg-destructive/10"
+                          onClick={() => {
+                            setStateErrorId(null);
+                            setFaqState.mutate(
+                              {
+                                id: faq.id,
+                                state: isPublished
+                                  ? PublishState.draft
+                                  : PublishState.published,
+                              },
+                              {
+                                onError: () => setStateErrorId(faq.id),
+                              },
+                            );
+                          }}
+                          disabled={setFaqState.isPending}
+                          data-ocid={`admin.faqs.publish_toggle.${i + 1}`}
                         >
-                          <Trash2 aria-hidden="true" className="h-4 w-4" />
-                          Delete
+                          {isPublished ? "Unpublish" : "Publish"}
                         </SecondaryButton>
-                      )}
-                    </div>
+                        <SecondaryButton
+                          type="button"
+                          onClick={() => {
+                            createFaq.reset();
+                            updateFaq.reset();
+                            setCreating(false);
+                            setEditing(faq);
+                          }}
+                          data-ocid={`admin.faqs.edit_button.${i + 1}`}
+                        >
+                          <Pencil aria-hidden="true" className="h-4 w-4" />
+                          Edit
+                        </SecondaryButton>
+                        {confirmingId === faq.id ? (
+                          <>
+                            <SecondaryButton
+                              type="button"
+                              onClick={() => {
+                                setDeleteErrorId(null);
+                                deleteFaq.mutate(faq.id, {
+                                  onError: () => setDeleteErrorId(faq.id),
+                                  onSettled: () => setConfirmingId(null),
+                                });
+                              }}
+                              disabled={deleteFaq.isPending}
+                              data-ocid={`admin.faqs.confirm_delete_button.${i + 1}`}
+                              className="border-destructive/50 text-destructive hover:bg-destructive/10"
+                            >
+                              Confirm delete
+                            </SecondaryButton>
+                            <SecondaryButton
+                              type="button"
+                              onClick={() => setConfirmingId(null)}
+                              disabled={deleteFaq.isPending}
+                              data-ocid={`admin.faqs.cancel_delete_button.${i + 1}`}
+                            >
+                              Cancel
+                            </SecondaryButton>
+                          </>
+                        ) : (
+                          <SecondaryButton
+                            type="button"
+                            onClick={() => setConfirmingId(faq.id)}
+                            data-ocid={`admin.faqs.delete_button.${i + 1}`}
+                            className="text-destructive hover:bg-destructive/10"
+                          >
+                            <Trash2 aria-hidden="true" className="h-4 w-4" />
+                            Delete
+                          </SecondaryButton>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
 
-                  {setFaqState.isError ? (
+                  {setFaqState.isError && stateErrorId === faq.id ? (
                     <p
                       role="alert"
                       data-ocid={`admin.faqs.state_error.${i + 1}`}
@@ -261,7 +301,7 @@ export default function AdminFaqs() {
                       {errorText(setFaqState.error)}
                     </p>
                   ) : null}
-                  {deleteFaq.isError ? (
+                  {deleteFaq.isError && deleteErrorId === faq.id ? (
                     <p
                       role="alert"
                       data-ocid={`admin.faqs.delete_error.${i + 1}`}

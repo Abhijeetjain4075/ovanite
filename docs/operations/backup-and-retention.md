@@ -85,8 +85,9 @@ Owner setup in repository settings (`Abhijeetjain4075/ovanite`):
    with versioning on, default encryption on (SSE-S3 or KMS), public access
    blocked, and a 90-day lifecycle rule matching the retention table.
 2. Add repository **variables**: `OVANITE_BACKUP_S3_BUCKET`,
-   `OVANITE_BACKUP_AWS_REGION`, optional `OVANITE_BACKUP_S3_PREFIX` (defaults are
-   `ovanite-backups/portal` and `ovanite-backups/intake`), and
+   `OVANITE_BACKUP_AWS_REGION`, optional `OVANITE_BACKUP_S3_PREFIX` (base prefix,
+   default `ovanite-backups`; the workflow appends `/portal` and `/intake`),
+   optional `OVANITE_BACKUP_SSE_KMS_KEY_ID` (enables SSE-KMS instead of AES256), and
    `OVANITE_PORTAL_BACKUP_ENABLED=true` / `OVANITE_INTAKE_BACKUP_ENABLED=true`.
 3. Add repository **secrets**: `OVANITE_PORTAL_DATABASE_URL` (read-only backup
    user preferred), `INTAKE_ADMIN_TOKEN` (only for the intake job),

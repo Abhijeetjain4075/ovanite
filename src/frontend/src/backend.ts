@@ -331,23 +331,23 @@ export interface backendInterface {
      */
     claimOwner(email: string): Promise<boolean>;
     /**
-     * / Creates an FAQ. Admin only.
+     * / Creates an FAQ. Editor or owner only.
      */
     createFaq(input: FaqInput): Promise<Faq>;
     /**
-     * / Creates a product. Admin only.
+     * / Creates a product. Editor or owner only.
      */
     createProduct(input: ProductInput): Promise<Product>;
     /**
-     * / Deletes an FAQ. Admin only.
+     * / Deletes an FAQ. Editor or owner only.
      */
     deleteFaq(id: bigint): Promise<boolean>;
     /**
-     * / Deletes a product. Admin only.
+     * / Deletes a product. Editor or owner only.
      */
     deleteProduct(id: bigint): Promise<boolean>;
     /**
-     * / Deletes a submission. Admin only.
+     * / Deletes a submission. Editor or owner only.
      */
     deleteSubmission(id: bigint): Promise<boolean>;
     execute(qJson: string): Promise<Result>;
@@ -435,15 +435,15 @@ export interface backendInterface {
      */
     setAdminRole(principal: Principal, role: AdminRole): Promise<Admin | null>;
     /**
-     * / Publishes or unpublishes an FAQ. Admin only.
+     * / Publishes or unpublishes an FAQ. Editor or owner only.
      */
     setFaqState(id: bigint, state: PublishState): Promise<Faq | null>;
     /**
-     * / Publishes or unpublishes a product. Admin only.
+     * / Publishes or unpublishes a product. Editor or owner only.
      */
     setProductState(id: bigint, state: PublishState): Promise<Product | null>;
     /**
-     * / Sets a submission's review status. Admin only.
+     * / Sets a submission's review status. Editor or owner only.
      */
     setSubmissionStatus(id: bigint, status: SubmissionStatus): Promise<Submission | null>;
     /**
@@ -457,15 +457,15 @@ export interface backendInterface {
      */
     submitWaitlist(input: WaitlistInput): Promise<SubmitResult>;
     /**
-     * / Applies a partial update to an FAQ. Admin only.
+     * / Applies a partial update to an FAQ. Editor or owner only.
      */
     updateFaq(id: bigint, patch: FaqPatch): Promise<Faq | null>;
     /**
-     * / Applies a partial update to a product. Admin only.
+     * / Applies a partial update to a product. Editor or owner only.
      */
     updateProduct(id: bigint, patch: ProductPatch): Promise<Product | null>;
     /**
-     * / Merges a partial patch into the editable site copy. Admin only.
+     * / Merges a partial patch into the editable site copy. Editor or owner only.
      */
     updateSiteContent(patch: SiteContentPatch): Promise<SiteContent>;
 }
@@ -1637,7 +1637,7 @@ function from_candid_variant_n52(_uploadFile: (file: ExternalBlob) => Promise<Ui
 } | {
     read: null;
 }): SubmissionStatus {
-    return "new" in value ? SubmissionStatus.new : "handled" in value ? SubmissionStatus.handled : "read" in value ? SubmissionStatus.read : value;
+    return "new" in value ? SubmissionStatus.new_ : "handled" in value ? SubmissionStatus.handled : "read" in value ? SubmissionStatus.read : value;
 }
 function from_candid_variant_n54(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: {
     contact: null;
@@ -1780,11 +1780,11 @@ async function to_candid_record_n21(_uploadFile: (file: ExternalBlob) => Promise
 }> {
     return {
         sortOrder: value.sortOrder,
-        link: value.link !== undefined ? candid_some(value.link) : candid_none(),
+        link: value.link != null ? candid_some(value.link) : candid_none(),
         name: value.name,
         description: value.description,
-        imageKey: value.imageKey ? candid_some(await to_candid_ExternalBlob_n22(_uploadFile, _downloadFile, value.imageKey)) : candid_none(),
-        imageUrl: value.imageUrl !== undefined ? candid_some(value.imageUrl) : candid_none()
+        imageKey: value.imageKey != null ? candid_some(await to_candid_ExternalBlob_n22(_uploadFile, _downloadFile, value.imageKey)) : candid_none(),
+        imageUrl: value.imageUrl != null ? candid_some(value.imageUrl) : candid_none()
     };
 }
 function to_candid_record_n3(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: {
@@ -1793,7 +1793,7 @@ function to_candid_record_n3(_uploadFile: (file: ExternalBlob) => Promise<Uint8A
     proposed_top_up_amount: [] | [bigint];
 } {
     return {
-        proposed_top_up_amount: value.proposed_top_up_amount !== undefined ? candid_some(value.proposed_top_up_amount) : candid_none()
+        proposed_top_up_amount: value.proposed_top_up_amount != null ? candid_some(value.proposed_top_up_amount) : candid_none()
     };
 }
 function to_candid_record_n59(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: {
@@ -1804,8 +1804,8 @@ function to_candid_record_n59(_uploadFile: (file: ExternalBlob) => Promise<Uint8
     kind: [] | [_SubmissionKind];
 } {
     return {
-        status: value.status ? candid_some(to_candid_SubmissionStatus_n60(_uploadFile, _downloadFile, value.status)) : candid_none(),
-        kind: value.kind ? candid_some(to_candid_SubmissionKind_n62(_uploadFile, _downloadFile, value.kind)) : candid_none()
+        status: value.status != null ? candid_some(to_candid_SubmissionStatus_n60(_uploadFile, _downloadFile, value.status)) : candid_none(),
+        kind: value.kind != null ? candid_some(to_candid_SubmissionKind_n62(_uploadFile, _downloadFile, value.kind)) : candid_none()
     };
 }
 function to_candid_record_n72(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: {
@@ -1819,7 +1819,7 @@ function to_candid_record_n72(_uploadFile: (file: ExternalBlob) => Promise<Uint8
 } {
     return {
         name: value.name,
-        note: value.note !== undefined ? candid_some(value.note) : candid_none(),
+        note: value.note != null ? candid_some(value.note) : candid_none(),
         email: value.email
     };
 }
@@ -1833,9 +1833,9 @@ function to_candid_record_n74(_uploadFile: (file: ExternalBlob) => Promise<Uint8
     answer: [] | [string];
 } {
     return {
-        question: value.question !== undefined ? candid_some(value.question) : candid_none(),
-        sortOrder: value.sortOrder !== undefined ? candid_some(value.sortOrder) : candid_none(),
-        answer: value.answer !== undefined ? candid_some(value.answer) : candid_none()
+        question: value.question != null ? candid_some(value.question) : candid_none(),
+        sortOrder: value.sortOrder != null ? candid_some(value.sortOrder) : candid_none(),
+        answer: value.answer != null ? candid_some(value.answer) : candid_none()
     };
 }
 async function to_candid_record_n76(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: {
@@ -1854,12 +1854,12 @@ async function to_candid_record_n76(_uploadFile: (file: ExternalBlob) => Promise
     imageUrl: [] | [string];
 }> {
     return {
-        sortOrder: value.sortOrder !== undefined ? candid_some(value.sortOrder) : candid_none(),
-        link: value.link !== undefined ? candid_some(value.link) : candid_none(),
-        name: value.name !== undefined ? candid_some(value.name) : candid_none(),
-        description: value.description !== undefined ? candid_some(value.description) : candid_none(),
-        imageKey: value.imageKey ? candid_some(await to_candid_ExternalBlob_n22(_uploadFile, _downloadFile, value.imageKey)) : candid_none(),
-        imageUrl: value.imageUrl !== undefined ? candid_some(value.imageUrl) : candid_none()
+        sortOrder: value.sortOrder != null ? candid_some(value.sortOrder) : candid_none(),
+        link: value.link != null ? candid_some(value.link) : candid_none(),
+        name: value.name != null ? candid_some(value.name) : candid_none(),
+        description: value.description != null ? candid_some(value.description) : candid_none(),
+        imageKey: value.imageKey != null ? candid_some(await to_candid_ExternalBlob_n22(_uploadFile, _downloadFile, value.imageKey)) : candid_none(),
+        imageUrl: value.imageUrl != null ? candid_some(value.imageUrl) : candid_none()
     };
 }
 function to_candid_record_n78(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: {
@@ -1904,25 +1904,25 @@ function to_candid_record_n78(_uploadFile: (file: ExternalBlob) => Promise<Uint8
     waitlistBody: [] | [string];
 } {
     return {
-        contactBody: value.contactBody !== undefined ? candid_some(value.contactBody) : candid_none(),
-        privacyBody: value.privacyBody !== undefined ? candid_some(value.privacyBody) : candid_none(),
-        heroDescription: value.heroDescription !== undefined ? candid_some(value.heroDescription) : candid_none(),
-        primaryCtaHref: value.primaryCtaHref !== undefined ? candid_some(value.primaryCtaHref) : candid_none(),
-        primaryCtaLabel: value.primaryCtaLabel !== undefined ? candid_some(value.primaryCtaLabel) : candid_none(),
-        philosophyTitle: value.philosophyTitle !== undefined ? candid_some(value.philosophyTitle) : candid_none(),
-        contactTitle: value.contactTitle !== undefined ? candid_some(value.contactTitle) : candid_none(),
-        philosophyBody: value.philosophyBody !== undefined ? candid_some(value.philosophyBody) : candid_none(),
-        aboutTitle: value.aboutTitle !== undefined ? candid_some(value.aboutTitle) : candid_none(),
-        waitlistTitle: value.waitlistTitle !== undefined ? candid_some(value.waitlistTitle) : candid_none(),
-        secondaryCtaHref: value.secondaryCtaHref !== undefined ? candid_some(value.secondaryCtaHref) : candid_none(),
-        approachBody: value.approachBody !== undefined ? candid_some(value.approachBody) : candid_none(),
-        aboutBody: value.aboutBody !== undefined ? candid_some(value.aboutBody) : candid_none(),
-        termsBody: value.termsBody !== undefined ? candid_some(value.termsBody) : candid_none(),
-        approachTitle: value.approachTitle !== undefined ? candid_some(value.approachTitle) : candid_none(),
-        heroHeadline: value.heroHeadline !== undefined ? candid_some(value.heroHeadline) : candid_none(),
-        secondaryCtaLabel: value.secondaryCtaLabel !== undefined ? candid_some(value.secondaryCtaLabel) : candid_none(),
-        footerText: value.footerText !== undefined ? candid_some(value.footerText) : candid_none(),
-        waitlistBody: value.waitlistBody !== undefined ? candid_some(value.waitlistBody) : candid_none()
+        contactBody: value.contactBody != null ? candid_some(value.contactBody) : candid_none(),
+        privacyBody: value.privacyBody != null ? candid_some(value.privacyBody) : candid_none(),
+        heroDescription: value.heroDescription != null ? candid_some(value.heroDescription) : candid_none(),
+        primaryCtaHref: value.primaryCtaHref != null ? candid_some(value.primaryCtaHref) : candid_none(),
+        primaryCtaLabel: value.primaryCtaLabel != null ? candid_some(value.primaryCtaLabel) : candid_none(),
+        philosophyTitle: value.philosophyTitle != null ? candid_some(value.philosophyTitle) : candid_none(),
+        contactTitle: value.contactTitle != null ? candid_some(value.contactTitle) : candid_none(),
+        philosophyBody: value.philosophyBody != null ? candid_some(value.philosophyBody) : candid_none(),
+        aboutTitle: value.aboutTitle != null ? candid_some(value.aboutTitle) : candid_none(),
+        waitlistTitle: value.waitlistTitle != null ? candid_some(value.waitlistTitle) : candid_none(),
+        secondaryCtaHref: value.secondaryCtaHref != null ? candid_some(value.secondaryCtaHref) : candid_none(),
+        approachBody: value.approachBody != null ? candid_some(value.approachBody) : candid_none(),
+        aboutBody: value.aboutBody != null ? candid_some(value.aboutBody) : candid_none(),
+        termsBody: value.termsBody != null ? candid_some(value.termsBody) : candid_none(),
+        approachTitle: value.approachTitle != null ? candid_some(value.approachTitle) : candid_none(),
+        heroHeadline: value.heroHeadline != null ? candid_some(value.heroHeadline) : candid_none(),
+        secondaryCtaLabel: value.secondaryCtaLabel != null ? candid_some(value.secondaryCtaLabel) : candid_none(),
+        footerText: value.footerText != null ? candid_some(value.footerText) : candid_none(),
+        waitlistBody: value.waitlistBody != null ? candid_some(value.waitlistBody) : candid_none()
     };
 }
 function to_candid_variant_n13(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: AdminRole): {
@@ -1962,8 +1962,8 @@ function to_candid_variant_n61(_uploadFile: (file: ExternalBlob) => Promise<Uint
 } | {
     read: null;
 } {
-    return value == SubmissionStatus.new ? {
-        new_: null
+    return value == SubmissionStatus.new_ ? {
+        new: null
     } : value == SubmissionStatus.handled ? {
         handled: null
     } : value == SubmissionStatus.read ? {

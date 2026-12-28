@@ -9,7 +9,7 @@ import {
 } from "@/components/ui/accordion";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFaqs } from "@/hooks/useFaqs";
-import { buildFaqJsonLd } from "@/lib/faqJsonLd";
+import { buildFaqJsonLd, serializeJsonLd } from "@/lib/faqJsonLd";
 
 const SKELETON_IDS = Array.from({ length: 4 }, (_, i) => `faq-skeleton-${i}`);
 
@@ -17,19 +17,9 @@ const JSON_LD_ELEMENT_ID = "faq-jsonld";
 
 /**
  * Inject the FAQPage JSON-LD into the document head imperatively.
- *
- * React 19 does not apply `dangerouslySetInnerHTML` to a rendered `<script>`
- * element (it builds the node via `innerHTML` and drops the content), so a
- * declarative script never carries the JSON. Creating the element directly and
- * setting `textContent` guarantees the structured data reaches the DOM. The
- * element is removed on cleanup so it never outlives the FAQ content.
- *
- * The serialized string is the effect dependency: it is a primitive that stays
- * stable while the FAQ data is unchanged, so the script is not re-created on
- * every render.
  */
 function useFaqJsonLd(jsonLd: ReturnType<typeof buildFaqJsonLd>) {
-  const serialized = jsonLd ? JSON.stringify(jsonLd) : null;
+  const serialized = jsonLd ? serializeJsonLd(jsonLd) : null;
 
   useEffect(() => {
     if (!serialized) return;
@@ -138,8 +128,12 @@ export function FaqSection() {
                 ))}
               </Accordion>
 
-              {/* Crawlable copy: always in the DOM, never visible or focusable. */}
-              <div className="sr-only" data-ocid="home.faq_crawlable_content">
+              {/* Crawlable copy: always in the DOM, hidden from screen readers to prevent double-reading. */}
+              <div
+                aria-hidden="true"
+                className="sr-only"
+                data-ocid="home.faq_crawlable_content"
+              >
                 {visible.map((faq, i) => (
                   <div key={`crawlable-${String(faq.id)}`}>
                     <h3 data-ocid={`home.faq.crawlable_question.${i + 1}`}>

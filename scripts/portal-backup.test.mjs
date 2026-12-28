@@ -24,7 +24,7 @@ afterEach(async () => {
   while (tempDirs.length) await rm(tempDirs.pop(), { recursive: true, force: true });
 });
 
-function fixtureSql({ omitTable, omitAuditColumn, omitMigrations = false, omitMigrationRows = false } = {}) {
+function fixtureSql({ omitTable, omitAuditColumn, omitMigrations = false, omitMigrationRows = false, omitDumpCompleted = false } = {}) {
   const tables = REQUIRED_PORTAL_TABLES.filter(table => table !== omitTable && table !== "__drizzle_migrations");
   const blocks = tables.map(table => {
     const columns = ["id"];
@@ -46,6 +46,9 @@ function fixtureSql({ omitTable, omitAuditColumn, omitMigrations = false, omitMi
       ...(omitMigrationRows ? [] : ["INSERT INTO `__drizzle_migrations` VALUES (1,'0000',1700000000000);"]),
     ].join("\n"));
   }
+  if (!omitDumpCompleted) {
+    blocks.push("-- Dump completed on 2026-12-28  3:23:00");
+  }
   return blocks.join("\n");
 }
 
@@ -65,6 +68,20 @@ describe("parseMysqlUrl", () => {
     assert.equal(parsed.database, "ovanite_portal");
     assert.equal(parsed.user, "portal");
     assert.equal(parsed.password, "secret@value");
+  });
+
+  it("rejects option-injection values and leading dashes without echoing credentials", () => {
+    for (const value of [
+      "mysql://--init-command=boom:supersecret@db.example.test/ovanite_portal",
+      "mysql://portal:supersecret@db.example.test/--all-databases",
+      ["mysql://portal", "supersecret@-h/ovanite_portal"].join(":"),
+      "mysql://portal:supersecret@db.example.test/bad%20name",
+    ]) {
+      assert.throws(() => parseMysqlUrl(value), error => {
+        assert.equal(String(error.message).includes("supersecret"), false);
+        return true;
+      });
+    }
   });
 
   it("rejects invalid URLs without echoing credentials", () => {
@@ -89,6 +106,24 @@ describe("verifyPortalBackup", () => {
     assert.equal(result.tables.length, REQUIRED_PORTAL_TABLES.length);
   });
 
+  it("reports checksumSource as argument when only --sha256 is supplied", async () => {
+    const dir = await makeTempDir();
+    const { path, digest } = await writeArchive(dir, fixtureSql());
+    await rm(`${path}.sha256`);
+    const result = await verifyPortalBackup(path, digest);
+    assert.equal(result.ok, true, JSON.stringify(result.problems));
+    assert.equal(result.checksumSource, "argument");
+  });
+
+  it("rejects a corrupt sidecar even when --sha256 is provided", async () => {
+    const dir = await makeTempDir();
+    const { path, digest } = await writeArchive(dir, fixtureSql());
+    await writeFile(`${path}.sha256`, "not-a-valid-sha256\n");
+    const result = await verifyPortalBackup(path, digest);
+    assert.equal(result.ok, false);
+    assert.ok(result.problems.some(problem => problem.code === "checksum_invalid"));
+  });
+
   it("rejects a checksum mismatch", async () => {
     const dir = await makeTempDir();
     const { path } = await writeArchive(dir, fixtureSql());
@@ -106,7 +141,7 @@ describe("verifyPortalBackup", () => {
     assert.ok(result.problems.some(problem => problem.code === "checksum_missing"));
   });
 
-  it("rejects missing portal tables, audit-chain columns, or migrations", async () => {
+  it("rejects missing portal tables, audit-chain columns, migrations, or dump trailer", async () => {
     const dir = await makeTempDir();
 
     const missingTable = await writeArchive(dir, fixtureSql({ omitTable: "submissions" }), "missing-table.sql.gz");
@@ -123,6 +158,19 @@ describe("verifyPortalBackup", () => {
     const missingMigrationsResult = await verifyPortalBackup(missingMigrations.path);
     assert.equal(missingMigrationsResult.ok, false);
     assert.ok(missingMigrationsResult.problems.some(problem => problem.code === "missing_migrations"));
+
+    const incompleteDump = await writeArchive(dir, fixtureSql({ omitDumpCompleted: true }), "incomplete.sql.gz");
+    const incompleteResult = await verifyPortalBackup(incompleteDump.path);
+    assert.equal(incompleteResult.ok, false);
+    assert.ok(incompleteResult.problems.some(problem => problem.code === "dump_incomplete"));
+  });
+
+  it("enforces the uncompressed byte cap during verification", async () => {
+    const dir = await makeTempDir();
+    const { path, digest } = await writeArchive(dir, fixtureSql());
+    const result = await verifyPortalBackup(path, digest, { maxUncompressedBytes: 64 });
+    assert.equal(result.ok, false);
+    assert.ok(result.problems.some(problem => problem.code === "backup_too_large"));
   });
 
   it("rejects a corrupt gzip archive even with a matching checksum", async () => {
@@ -138,13 +186,40 @@ describe("verifyPortalBackup", () => {
 });
 
 describe("dumpPortalBackup", () => {
-  it("streams mysqldump through gzip, writes private files, and verifies the result", async () => {
+  it("streams mysqldump through gzip with TLS and minimal env, writes private files, and leaves existing parent permissions untouched", async () => {
     const dir = await makeTempDir();
+    await chmod(dir, 0o755);
     const fixturePath = join(dir, "fixture.sql");
     await writeFile(fixturePath, fixtureSql());
+    const argsLog = join(dir, "args.log");
+    const envLog = join(dir, "env.log");
     const fakeDump = join(dir, "fake-mysqldump.sh");
-    await writeFile(fakeDump, `#!/bin/sh\nif [ "$MYSQL_PWD" != "s3cr3t" ]; then echo "missing password env" >&2; exit 2; fi\ncat "${fixturePath}"\n`);
+    await writeFile(
+      fakeDump,
+      `#!/bin/sh\nif [ "$MYSQL_PWD" != "s3cr3t" ]; then echo "missing password env" >&2; exit 2; fi\nprintf '%s\\n' "$@" > "${argsLog}"\nenv > "${envLog}"\ncat "${fixturePath}"\n`,
+    );
     await chmod(fakeDump, 0o755);
+
+    const prevLeak = process.env.SHOULD_NOT_LEAK_TO_MYSQLDUMP;
+    process.env.SHOULD_NOT_LEAK_TO_MYSQLDUMP = "secret-value";
+    try {
+      const existingOut = join(dir, "portal-existing-dir.sql.gz");
+      const existingRes = await dumpPortalBackup({
+        outPath: existingOut,
+        databaseUrl: "mysql://portal:s3cr3t@127.0.0.1:3306/ovanite_portal",
+        mysqldump: fakeDump,
+      });
+      assert.equal(existingRes.ok, true);
+      assert.equal((await stat(dir)).mode & 0o777, 0o755);
+    } finally {
+      if (prevLeak === undefined) delete process.env.SHOULD_NOT_LEAK_TO_MYSQLDUMP;
+      else process.env.SHOULD_NOT_LEAK_TO_MYSQLDUMP = prevLeak;
+    }
+
+    const argsText = await readFile(argsLog, "utf8");
+    assert.match(argsText, /--ssl-mode=VERIFY_IDENTITY/);
+    const envText = await readFile(envLog, "utf8");
+    assert.equal(envText.includes("SHOULD_NOT_LEAK_TO_MYSQLDUMP"), false);
 
     const outPath = join(dir, "out", "portal-test.sql.gz");
     const result = await dumpPortalBackup({
@@ -157,6 +232,7 @@ describe("dumpPortalBackup", () => {
     assert.match(result.sha256, /^[a-f0-9]{64}$/);
     assert.equal(result.tables, REQUIRED_PORTAL_TABLES.length);
     assert.equal(JSON.stringify(result).includes("s3cr3t"), false);
+    assert.equal((await stat(join(dir, "out"))).mode & 0o777, 0o700);
     assert.equal((await stat(outPath)).mode & 0o777, 0o600);
     assert.equal((await stat(`${outPath}.sha256`)).mode & 0o777, 0o600);
     const sidecar = await readFile(`${outPath}.sha256`, "utf8");
@@ -165,6 +241,20 @@ describe("dumpPortalBackup", () => {
     const verified = spawnSync(process.execPath, ["scripts/portal-backup.mjs", "verify", outPath], { encoding: "utf8" });
     assert.equal(verified.status, 0, verified.stderr);
     assert.equal(JSON.parse(verified.stdout).ok, true);
+  });
+
+  it("rejects missing values for --out and --sha256 flags", () => {
+    const missingOut = spawnSync(process.execPath, ["scripts/portal-backup.mjs", "dump", "--out"], { encoding: "utf8" });
+    assert.equal(missingOut.status, 1);
+    assert.match(missingOut.stderr, /--out/);
+
+    const flagAsOut = spawnSync(process.execPath, ["scripts/portal-backup.mjs", "dump", "--out", "--force"], { encoding: "utf8" });
+    assert.equal(flagAsOut.status, 1);
+    assert.match(flagAsOut.stderr, /--out/);
+
+    const missingSha = spawnSync(process.execPath, ["scripts/portal-backup.mjs", "verify", "x.sql.gz", "--sha256"], { encoding: "utf8" });
+    assert.equal(missingSha.status, 1);
+    assert.match(missingSha.stderr, /--sha256/);
   });
 
   it("refuses to overwrite an existing archive", async () => {

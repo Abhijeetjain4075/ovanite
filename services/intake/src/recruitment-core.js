@@ -11,12 +11,15 @@
  * scorecards, gates, file ids, object keys or download links.
  */
 import {
+  mediaTypeOf,
   parseBoundedFormData,
   readBoundedBytes,
   readBoundedJson,
+  utf8ByteLength,
 } from "./body.js";
 import { constantTimeEqual, prepareAttachments } from "./core.js";
 import { objectKeyFor } from "./files.js";
+import { clientAddressFrom, retryAfterSeconds } from "./rate-limit.js";
 import {
   ASSESSMENT_ROUTES,
   COMMUNICATION_TEMPLATES,
@@ -33,6 +36,7 @@ const REFERENCE_PATTERN = /^OVA-\d{4}-[A-Z]{2,5}-[A-Z0-9]{8}$/;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REFERENCE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const INGRESS_LIMIT = { bucket: "ingress", windowMs: 60 * 60 * 1000, max: 30 };
 const SUBMIT_LIMITS = [
   { bucket: "hour", windowMs: 60 * 60 * 1000, max: 5 },
   { bucket: "day", windowMs: 24 * 60 * 60 * 1000, max: 20 },
@@ -81,12 +85,10 @@ function isHttpsUrl(value) {
   }
 }
 
-function requestAddress(request) {
-  return (
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown"
-  );
+function requestAddress(request, deps) {
+  return clientAddressFrom(request, {
+    trustForwardedFor: deps?.trustForwardedFor === true,
+  });
 }
 
 function methodNotAllowed(allow) {
@@ -228,8 +230,11 @@ export function validateApplicationInput(body) {
 }
 
 async function readApplicationRequest(request) {
-  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  if (contentType.includes("multipart/form-data")) {
+  // Preserve the raw Content-Type header so case-sensitive multipart boundary
+  // tokens (RFC 2046) are never lowercased.
+  const rawContentType = request.headers.get("content-type") ?? "";
+  const mediaType = mediaTypeOf(rawContentType);
+  if (mediaType === "multipart/form-data") {
     // Bounded stream read: a missing or understated Content-Length cannot
     // buffer an unbounded multipart body in memory.
     const bounded = await readBoundedBytes(request, MAX_MULTIPART_BYTES);
@@ -241,26 +246,30 @@ async function readApplicationRequest(request) {
             : json(400, { ok: false, error: "invalid_payload" }),
       };
     }
-    const form = await parseBoundedFormData(bounded.bytes, contentType);
+    let rawBytes = bounded.bytes;
+    bounded.bytes = null;
+    const form = await parseBoundedFormData(rawBytes, rawContentType);
+    rawBytes = null;
     if (!form) {
       return { error: json(400, { ok: false, error: "invalid_payload" }) };
     }
-    const payload = form.get("payload");
-    if (typeof payload !== "string" || payload.length > MAX_BODY_BYTES) {
+    const payloads = form.getAll("payload");
+    if (payloads.length !== 1 || typeof payloads[0] !== "string" || utf8ByteLength(payloads[0]) > MAX_BODY_BYTES) {
       return { error: json(400, { ok: false, error: "invalid_payload" }) };
     }
     let body;
     try {
-      body = JSON.parse(payload);
+      body = JSON.parse(payloads[0]);
     } catch {
       return { error: json(400, { ok: false, error: "invalid_json" }) };
     }
-    const files = form
-      .getAll("files")
-      .filter((entry) => typeof entry === "object" && entry !== null);
-    return { body, files };
+    const rawFiles = form.getAll("files");
+    if (rawFiles.some((entry) => typeof entry !== "object" || entry === null || typeof entry.arrayBuffer !== "function")) {
+      return { error: json(400, { ok: false, error: "invalid_payload" }) };
+    }
+    return { body, files: rawFiles };
   }
-  if (!contentType.includes("application/json")) {
+  if (mediaType !== "application/json") {
     return { error: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
   const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
@@ -291,18 +300,10 @@ export function generateReference(vacancyCode, now = Date.now()) {
   return `OVA-${year}-${code}-${random}`;
 }
 
-/** Records a candidate-facing message. Email is not configured, so it is stored
- *  as an in-portal message with a truthful `not_sent` email status. */
-export async function recordCommunication(
-  store,
-  applicationId,
-  templateName,
-  actorEmail,
-  nowIso,
-) {
+export function buildCommunicationRecord(applicationId, templateName, actorEmail, nowIso) {
+  if (!Object.hasOwn(COMMUNICATION_TEMPLATES, templateName)) return null;
   const template = COMMUNICATION_TEMPLATES[templateName];
-  if (!template || typeof store.insertCommunication !== "function") return null;
-  const row = {
+  return {
     id: crypto.randomUUID(),
     applicationId,
     template: templateName,
@@ -314,6 +315,25 @@ export async function recordCommunication(
     createdBy: actorEmail ?? "system",
     createdAt: nowIso,
   };
+}
+
+export function buildStatusCommunicationRecord(applicationId, status, actorEmail, nowIso) {
+  if (!Object.hasOwn(STATUS_COMMUNICATION, status)) return null;
+  return buildCommunicationRecord(applicationId, STATUS_COMMUNICATION[status], actorEmail, nowIso);
+}
+
+/** Records a candidate-facing message. Email is not configured, so it is stored
+ *  as an in-portal message with a truthful `not_sent` email status. */
+export async function recordCommunication(
+  store,
+  applicationId,
+  templateName,
+  actorEmail,
+  nowIso,
+) {
+  if (typeof store.insertCommunication !== "function") return null;
+  const row = buildCommunicationRecord(applicationId, templateName, actorEmail, nowIso);
+  if (!row) return null;
   await store.insertCommunication(row);
   return row;
 }
@@ -325,9 +345,8 @@ export async function recordStatusCommunication(
   actorEmail,
   nowIso,
 ) {
-  const templateName = STATUS_COMMUNICATION[status];
-  if (!templateName) return null;
-  return recordCommunication(store, applicationId, templateName, actorEmail, nowIso);
+  if (!Object.hasOwn(STATUS_COMMUNICATION, status)) return null;
+  return recordCommunication(store, applicationId, STATUS_COMMUNICATION[status], actorEmail, nowIso);
 }
 
 /** POST /api/careers/applications — create one application (+ optional files). */
@@ -339,6 +358,23 @@ export async function handleApplicationSubmit(request, deps) {
   const origin = request.headers.get("origin");
   if (origin && !allowedOrigins.includes(origin)) {
     return json(403, { ok: false, error: "origin_not_allowed" });
+  }
+
+  // Coarse rate limit before buffering up to 25.5 MiB or querying vacancies.
+  const fingerprint = await sha256Hex(
+    `${rateSalt}:careers:${requestAddress(request, deps)}`,
+  );
+  if (typeof store.takeRateToken === "function") {
+    const windowStart = Math.floor(now / INGRESS_LIMIT.windowMs) * INGRESS_LIMIT.windowMs;
+    const bucket = `${fingerprint}:${INGRESS_LIMIT.bucket}:${windowStart}`;
+    const count = await store.takeRateToken(bucket, windowStart);
+    if (count > INGRESS_LIMIT.max) {
+      return json(
+        429,
+        { ok: false, error: "rate_limited" },
+        { "retry-after": String(retryAfterSeconds(windowStart, INGRESS_LIMIT.windowMs, now)) },
+      );
+    }
   }
 
   const read = await readApplicationRequest(request);
@@ -388,9 +424,6 @@ export async function handleApplicationSubmit(request, deps) {
     });
   }
 
-  const fingerprint = await sha256Hex(
-    `${rateSalt}:careers:${requestAddress(request)}`,
-  );
   for (const rule of SUBMIT_LIMITS) {
     const windowStart = Math.floor(now / rule.windowMs) * rule.windowMs;
     const bucket = `${fingerprint}:apply:${rule.bucket}:${windowStart}`;
@@ -402,11 +435,7 @@ export async function handleApplicationSubmit(request, deps) {
       return json(
         429,
         { ok: false, error: "rate_limited" },
-        {
-          "retry-after": String(
-            Math.max(1, Math.ceil((windowStart + rule.windowMs - now) / 1000)),
-          ),
-        },
+        { "retry-after": String(retryAfterSeconds(windowStart, rule.windowMs, now)) },
       );
     }
   }
@@ -417,7 +446,15 @@ export async function handleApplicationSubmit(request, deps) {
       vacancy.id,
       values.email.toLowerCase(),
       values.fullName,
+      values.phone ?? "",
       values.projectDescription,
+      values.contribution,
+      values.collaborationContext ?? "",
+      values.technicalExplanation,
+      values.portfolioUrl ?? "",
+      values.repositoryUrl ?? "",
+      values.demoUrl ?? "",
+      values.assessmentRoute ?? "",
       digests,
     ]),
   );
@@ -500,7 +537,7 @@ export async function handleApplicationSubmit(request, deps) {
       }
     }
     const message = error instanceof Error ? error.message : "";
-    if (/UNIQUE constraint failed/i.test(message)) {
+    if (/rec_application_dedupe|dedupe_hash/i.test(message)) {
       const raced = await store.findApplicationByDedupe(vacancy.id, dedupeHash);
       if (raced) {
         return json(200, {
@@ -561,10 +598,26 @@ export async function handleApplicationStatus(request, deps) {
   if (origin && !allowedOrigins.includes(origin)) {
     return json(403, { ok: false, error: "origin_not_allowed" });
   }
-  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  if (!contentType.includes("application/json")) {
+  if (mediaTypeOf(request.headers.get("content-type")) !== "application/json") {
     return json(415, { ok: false, error: "unsupported_media_type" });
   }
+
+  const fingerprint = await sha256Hex(
+    `${rateSalt}:careers-status:${requestAddress(request, deps)}`,
+  );
+  const windowStart = Math.floor(now / STATUS_LIMIT.windowMs) * STATUS_LIMIT.windowMs;
+  const bucket = `${fingerprint}:status:${windowStart}`;
+  if (typeof store.takeRateToken === "function") {
+    const count = await store.takeRateToken(bucket, windowStart);
+    if (count > STATUS_LIMIT.max) {
+      return json(
+        429,
+        { ok: false, error: "rate_limited" },
+        { "retry-after": String(retryAfterSeconds(windowStart, STATUS_LIMIT.windowMs, now)) },
+      );
+    }
+  }
+
   const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
   if (!bounded.ok) {
     if (bounded.reason === "too_large") {
@@ -583,26 +636,6 @@ export async function handleApplicationStatus(request, deps) {
   const email = cleanString(body.email);
   if (!REFERENCE_PATTERN.test(reference) || !EMAIL_PATTERN.test(email)) {
     return json(400, { ok: false, error: "invalid" });
-  }
-
-  const fingerprint = await sha256Hex(
-    `${rateSalt}:careers-status:${requestAddress(request)}`,
-  );
-  const windowStart = Math.floor(now / STATUS_LIMIT.windowMs) * STATUS_LIMIT.windowMs;
-  const bucket = `${fingerprint}:status:${windowStart}`;
-  if (typeof store.takeRateToken === "function") {
-    const count = await store.takeRateToken(bucket, windowStart);
-    if (count > STATUS_LIMIT.max) {
-      return json(
-        429,
-        { ok: false, error: "rate_limited" },
-        {
-          "retry-after": String(
-            Math.max(1, Math.ceil((windowStart + STATUS_LIMIT.windowMs - now) / 1000)),
-          ),
-        },
-      );
-    }
   }
 
   const application = await store.findApplicationByReference(reference);
@@ -625,7 +658,7 @@ export async function handleApplicationStatus(request, deps) {
   }));
   const artifacts = await store.listApplicationArtifacts(application.id);
   const runs = await store.listRunsByApplication(application.id);
-  const run = runs.find((item) => item.status !== "cancelled") ?? runs[0] ?? null;
+  const run = runs.find((item) => item.status !== "cancelled") ?? null;
   let assessment = null;
   if (run) {
     const template = await store.findTemplateById(run.templateId);
@@ -653,14 +686,18 @@ export async function handleApplicationStatus(request, deps) {
       ? { slug: vacancy.slug, title: vacancy.title }
       : { slug: null, title: null },
     status: application.status,
-    stageLabel: STAGE_LABELS[application.status] ?? application.status,
+    stageLabel: Object.hasOwn(STAGE_LABELS, application.status)
+      ? STAGE_LABELS[application.status]
+      : application.status,
     createdAt: application.createdAt,
     updatedAt: application.updatedAt,
     assessment,
     events: events.map((event) => ({
       action: event.action,
       toStatus: event.toStatus,
-      stageLabel: STAGE_LABELS[event.toStatus] ?? event.toStatus,
+      stageLabel: Object.hasOwn(STAGE_LABELS, event.toStatus)
+        ? STAGE_LABELS[event.toStatus]
+        : event.toStatus,
       createdAt: event.createdAt,
     })),
     messages: messages.map((row) => ({

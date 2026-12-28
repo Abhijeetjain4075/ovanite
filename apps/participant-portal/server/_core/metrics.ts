@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { NextFunction, Request, Response } from "express";
 
@@ -71,7 +71,7 @@ export type MetricsRegistry = {
  * `other`, which is safe even for scanner traffic hitting random paths.
  */
 export function normalizeRouteLabel(rawUrl: string): string {
-  const rawPath = rawUrl.split("?")[0] || "/";
+  const rawPath = (rawUrl.split("?")[0] || "/").toLowerCase();
   const path = rawPath.length > 512 ? "" : rawPath;
   switch (path) {
     case "/api/health":
@@ -80,16 +80,18 @@ export function normalizeRouteLabel(rawUrl: string): string {
     case "/api/metrics":
     case "/api/platform/config.js":
       return path;
+    case "/api/health/live/":
+      return "/api/health/live";
     default:
       break;
   }
   // An absurdly long path is not a page route; fold it before any further work.
   if (!path) return "other";
   if (path.startsWith("/assets/")) return "static";
-  if (path.startsWith("/api/trpc/")) return "/api/trpc";
-  if (path.startsWith("/api/oauth")) return "/api/oauth";
-  if (path.startsWith("/api/assessment")) return "/api/assessment";
-  if (path.startsWith("/manus-storage/")) return "/manus-storage";
+  if (path === "/api/trpc" || path.startsWith("/api/trpc/")) return "/api/trpc";
+  if (path === "/api/oauth" || path.startsWith("/api/oauth/")) return "/api/oauth";
+  if (path === "/api/assessment" || path.startsWith("/api/assessment/")) return "/api/assessment";
+  if (path === "/manus-storage" || path.startsWith("/manus-storage/")) return "/manus-storage";
   if (path.startsWith("/api/")) return "/api/other";
   // SPA page routes (no file extension) are served the same document; anything
   // that looks like a file request and is not a known asset is scanner noise.
@@ -311,10 +313,9 @@ export function createMetricsRegistry(
 }
 
 function constantTimeEquals(expected: string, actual: string): boolean {
-  const expectedBuffer = Buffer.from(expected, "utf8");
-  const actualBuffer = Buffer.from(actual, "utf8");
-  if (expectedBuffer.length !== actualBuffer.length) return false;
-  return timingSafeEqual(expectedBuffer, actualBuffer);
+  const expectedDigest = createHash("sha256").update(expected, "utf8").digest();
+  const actualDigest = createHash("sha256").update(actual, "utf8").digest();
+  return timingSafeEqual(expectedDigest, actualDigest);
 }
 
 const MIN_METRICS_TOKEN_LENGTH = 32;

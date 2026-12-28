@@ -48,9 +48,11 @@ session cookie. State-changing requests must also be same-origin and carry the
 | `editor` | Review and workflow work: applications, assessments, scorecards, gates, interviews, comms; no publish, staff, reviewer assignment, decision, offer or erase |
 | `viewer` | Read-only |
 
-The owner signs in at `/admin` with `therealabhijeetjain@gmail.com` and a
-6-digit RFC 6238 code on a 30-second time step (the current step and one step
-either side are accepted for clock skew). Each time step can be used once. The
+The owner signs in at `/admin` with their configured `ADMIN_EMAIL` (never
+pre-filled in the login form) and a 6-digit RFC 6238 code on a 30-second time
+step (the current step and one step either side are accepted for clock skew).
+A dedicated `ADMIN_TOTP_SECRET` is required unless `ALLOW_TOKEN_DERIVED_TOTP=1`
+is explicitly enabled. Each time step can be used once. The
 owner session lasts 8 hours. To add a reviewer, the owner adds their email
 under Staff and issues a one-time invite link
 `/admin/recruitment#reviewer=<token>`. Only the SHA-256 hash is stored; the

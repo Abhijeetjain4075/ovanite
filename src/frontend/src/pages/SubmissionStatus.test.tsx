@@ -8,6 +8,7 @@ import { renderWithProviders } from "@/test/utils";
 const { useActorMock } = vi.hoisted(() => ({ useActorMock: vi.fn() }));
 
 vi.mock("@caffeineai/core-infrastructure", () => ({
+  InternetIdentityProvider: ({ children }: { children: unknown }) => children,
   useActor: useActorMock,
   useInternetIdentity: () => ({
     isAuthenticated: false,

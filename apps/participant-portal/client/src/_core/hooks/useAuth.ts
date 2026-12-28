@@ -1,5 +1,6 @@
 import { startLogin } from "@/const";
 import { trpc } from "@/lib/trpc";
+import { useQueryClient } from "@tanstack/react-query";
 import { TRPCClientError } from "@trpc/client";
 import { useCallback, useEffect, useMemo } from "react";
 
@@ -8,47 +9,62 @@ type UseAuthOptions = {
   redirectPath?: string;
 };
 
+function safeRelativePath(path: string | undefined): string | null {
+  if (!path) return null;
+  if (/[\x00-\x1f\x7f\s]/.test(path)) return null;
+  if (!/^\/(?!\/|\\)/.test(path)) return null;
+  if (typeof window !== "undefined") {
+    try {
+      const parsed = new URL(path, window.location.origin);
+      if (parsed.origin !== window.location.origin) return null;
+    } catch {
+      return null;
+    }
+  }
+  return path;
+}
+
 export function useAuth(options?: UseAuthOptions) {
   // Login is started via startLogin() in the effect below, only when we actually
   // navigate — never during render. startLogin() mints a one-time nonce + writes
   // the state cookie, so calling it per render would overwrite the cookie and
   // desync it from an in-flight login's `state`.
   const { redirectOnUnauthenticated = false, redirectPath } = options ?? {};
+  const safeRedirectPath = safeRelativePath(redirectPath);
+  const queryClient = useQueryClient();
   const utils = trpc.useUtils();
 
   const meQuery = trpc.auth.me.useQuery(undefined, {
     retry: false,
-    refetchOnWindowFocus: false,
+    refetchOnWindowFocus: true,
   });
 
-  const logoutMutation = trpc.auth.logout.useMutation({
-    onSuccess: () => {
-      utils.auth.me.setData(undefined, null);
-    },
-  });
+  const logoutMutation = trpc.auth.logout.useMutation();
 
   const logout = useCallback(async () => {
+    let shouldClear = false;
     try {
       await logoutMutation.mutateAsync();
+      shouldClear = true;
     } catch (error: unknown) {
       if (
         error instanceof TRPCClientError &&
         error.data?.code === "UNAUTHORIZED"
       ) {
-        return;
+        shouldClear = true;
+      } else {
+        throw error;
       }
-      throw error;
-    } finally {
-      // Clear the Preview auto-login token mirrored into sessionStorage, so
-      // header-based sessions (Safari ITP / WebView) are logged out too. The
-      // backend cookie is cleared by the logout mutation.
+    }
+    if (shouldClear) {
+      logoutMutation.reset();
       try {
         sessionStorage.removeItem("manus-cookie");
       } catch {}
+      queryClient.clear();
       utils.auth.me.setData(undefined, null);
-      await utils.auth.me.invalidate();
     }
-  }, [logoutMutation, utils]);
+  }, [logoutMutation, queryClient, utils]);
 
   const state = useMemo(() => ({
     user: meQuery.data ?? null,
@@ -68,17 +84,21 @@ export function useAuth(options?: UseAuthOptions) {
     if (meQuery.isLoading || logoutMutation.isPending) return;
     if (state.user) return;
     if (typeof window === "undefined") return;
-    if (redirectPath && window.location.pathname === redirectPath) return;
+    if (safeRedirectPath && window.location.pathname === safeRedirectPath) return;
 
     // Navigate at this moment only. startLogin() mints the nonce + cookie itself.
-    if (redirectPath) {
-      window.location.href = redirectPath;
+    if (safeRedirectPath) {
+      window.location.href = safeRedirectPath;
     } else {
-      startLogin();
+      try {
+        startLogin();
+      } catch (loginError) {
+        console.error("[Auth Redirect Error]", loginError);
+      }
     }
   }, [
     redirectOnUnauthenticated,
-    redirectPath,
+    safeRedirectPath,
     logoutMutation.isPending,
     meQuery.isLoading,
     state.user,

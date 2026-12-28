@@ -92,7 +92,10 @@ export const ACCEPT_ATTRIBUTE = ALLOWED_EXTENSIONS.join(",");
 
 export function extensionOf(name: string): string {
   const lower = name.trim().toLowerCase();
-  if (lower.endsWith(".tar.gz")) return ".tar.gz";
+  if (lower === ".tar.gz") return "";
+  if (lower.endsWith(".tar.gz")) {
+    return ".tar.gz";
+  }
   const dot = lower.lastIndexOf(".");
   if (dot <= 0 || dot === lower.length - 1) return "";
   return lower.slice(dot);
@@ -109,7 +112,7 @@ export function validateAttachment(
   name: string,
   size: number,
 ): string | undefined {
-  if (size <= 0) return "That file is empty.";
+  if (!Number.isFinite(size) || size <= 0) return "That file is empty.";
   if (size > MAX_FILE_BYTES) return "Each file must be 20 MB or smaller.";
   const extension = extensionOf(name);
   if (!extension) {

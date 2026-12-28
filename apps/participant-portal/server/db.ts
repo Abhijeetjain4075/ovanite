@@ -1,24 +1,63 @@
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
+import mysql, { type Pool } from "mysql2";
 import { InsertUser, users } from "../drizzle/schema";
 import { ENV } from './_core/env';
 import { describeDatabaseOperation } from './_core/redact';
 
+let _pool: Pool | null = null;
 let _db: ReturnType<typeof drizzle> | null = null;
 
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
   if (!_db && process.env.DATABASE_URL) {
     try {
-      _db = drizzle(process.env.DATABASE_URL);
+      // Pin both driver decoding (`timezone: "Z"`) and MySQL session time zone
+      // (`+00:00`) so TIMESTAMP values used in audit hash chain v2 never shift
+      // across host timezone or DST changes.
+      const pool = mysql.createPool({
+        uri: process.env.DATABASE_URL,
+        timezone: "Z",
+        connectionLimit: 10,
+        maxIdle: 10,
+        idleTimeout: 60_000,
+        connectTimeout: 10_000,
+        enableKeepAlive: true,
+        waitForConnections: true,
+        queueLimit: 50,
+      });
+      pool.on("connection", connection => {
+        connection.query("SET time_zone = '+00:00'", error => {
+          if (error) {
+            console.warn(describeDatabaseOperation("set_time_zone", error));
+            connection.destroy();
+          }
+        });
+      });
+      _pool = pool;
+      _db = drizzle({ client: pool });
     } catch (error) {
       // Log only a stable shape: driver messages can embed SQL, hosts and
       // credentials. See _core/redact.ts.
       console.warn(describeDatabaseOperation("connect", error));
+      _pool = null;
       _db = null;
     }
   }
   return _db;
+}
+
+export async function closeDb(): Promise<void> {
+  const pool = _pool;
+  _pool = null;
+  _db = null;
+  if (!pool) return;
+  await new Promise<void>((resolve, reject) => {
+    pool.end(error => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
 }
 
 export async function upsertUser(user: InsertUser): Promise<void> {
@@ -92,5 +131,3 @@ export async function getUserByOpenId(openId: string) {
 
   return result.length > 0 ? result[0] : undefined;
 }
-
-// TODO: add feature queries here as your schema grows.

@@ -93,9 +93,14 @@ async function ensureColumn(db, table, column, definition) {
   const info = await db.prepare(`PRAGMA table_info(${table})`).all();
   const columns = info.results ?? [];
   if (columns.some((row) => row.name === column)) return;
-  await db
-    .prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
-    .run();
+  try {
+    await db
+      .prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+      .run();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/duplicate column name/i.test(message)) throw error;
+  }
 }
 
 const ready = new WeakSet();

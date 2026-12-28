@@ -42,15 +42,15 @@ function evaluate(overrides = {}) {
 }
 
 describe("parsePrometheusText", () => {
-  it("parses labels with escaped characters and ignores comments", () => {
+  it("parses labels with single-pass escaped characters and ignores comments", () => {
     const samples = parsePrometheusText([
       "# HELP something ignored",
       'portal_errors_total{operation="server_runtime"} 2',
-      'example_total{path="a\\\\b\\"c\\nd"} 3 1700000000000',
+      'example_total{path="a\\\\b\\"c\\nd\\\\n"} 3 1700000000000',
     ].join("\n"));
     assert.equal(samples.length, 2);
     assert.deepEqual(samples[0], { name: "portal_errors_total", labels: { operation: "server_runtime" }, value: 2 });
-    assert.equal(samples[1].labels.path, 'a\\b"c\nd');
+    assert.equal(samples[1].labels.path, 'a\\b"c\nd\\n');
     assert.equal(samples[1].value, 3);
   });
 });
@@ -75,9 +75,10 @@ describe("evaluatePortalAlerts", () => {
     assert.equal(result.ok, false);
   });
 
-  it("alerts when metrics cannot be read", () => {
-    const result = evaluate({ metricsError: true });
-    assert.deepEqual(result.alerts.map(alert => alert.code), ["metrics_unavailable"]);
+  it("alerts when metrics cannot be read or lack expected portal metrics", () => {
+    assert.deepEqual(evaluate({ metricsError: true }).alerts.map(alert => alert.code), ["metrics_unavailable"]);
+    assert.deepEqual(evaluate({ metricsText: "" }).alerts.map(alert => alert.code), ["metrics_unavailable"]);
+    assert.deepEqual(evaluate({ metricsText: "<html><body>ok</body></html>" }).alerts.map(alert => alert.code), ["metrics_unavailable"]);
   });
 
   it("alerts when the 5xx ratio exceeds the threshold with enough traffic", () => {
@@ -109,6 +110,7 @@ describe("evaluatePortalAlerts", () => {
     const messages = result.alerts.map(alert => alert.message).join(" ");
     assert.ok(messages.includes("server_start"));
     assert.ok(messages.includes("readiness_probe"));
+    assert.ok(messages.includes("lifetime"));
   });
 
   it("keeps the documented default thresholds", () => {
@@ -123,6 +125,8 @@ describe("alert webhook", () => {
     assert.equal(resolveWebhookUrl(""), null);
     assert.throws(() => resolveWebhookUrl("http://hooks.example.test/alert"));
     assert.throws(() => resolveWebhookUrl("https://user:pass@hooks.example.test/alert"));
+    assert.throws(() => resolveWebhookUrl("https://127.0.0.1/alert"));
+    assert.throws(() => resolveWebhookUrl("https://169.254.169.254/alert"));
   });
 
   it("posts a Slack-compatible text payload and reports delivery", async () => {
@@ -168,7 +172,7 @@ function runCli(args, env) {
 }
 
 describe("check-portal-alerts CLI", () => {
-  async function withServer(metricsBody, handler) {
+  async function withServer(metricsBody, handler, contentType = "text/plain") {
     const server = createServer((req, res) => {
       if (req.url === "/api/health/live") {
         res.writeHead(200, { "content-type": "application/json" });
@@ -182,7 +186,7 @@ describe("check-portal-alerts CLI", () => {
           res.end();
           return;
         }
-        res.writeHead(200, { "content-type": "text/plain" });
+        res.writeHead(200, { "content-type": contentType });
         res.end(metricsBody);
       } else {
         res.writeHead(404);
@@ -210,6 +214,18 @@ describe("check-portal-alerts CLI", () => {
     });
   });
 
+  it("alerts with metrics_unavailable when /api/metrics returns HTML 200", async () => {
+    await withServer("<html><body>login</body></html>", async baseUrl => {
+      const result = await runCli(
+        ["--base-url", baseUrl, "--allow-insecure-local", "--json"],
+        { PORTAL_METRICS_TOKEN: TOKEN, ALERT_WEBHOOK_URL: "" },
+      );
+      assert.equal(result.code, 2, result.stderr);
+      const parsed = JSON.parse(result.stdout);
+      assert.ok(parsed.alerts.some(alert => alert.code === "metrics_unavailable"));
+    }, "text/html");
+  });
+
   it("exits 2 when an alert fires", async () => {
     await withServer(healthyMetrics({ requests: 100, serverErrors: 25 }), async baseUrl => {
       const result = await runCli(
@@ -223,6 +239,31 @@ describe("check-portal-alerts CLI", () => {
     });
   });
 
+  it("validates ALERT_WEBHOOK_URL before probing and rejects missing CLI flag values", async () => {
+    let probed = false;
+    const server = createServer((_req, res) => {
+      probed = true;
+      res.writeHead(200);
+      res.end();
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    try {
+      const badWebhook = await runCli(
+        ["--base-url", `http://127.0.0.1:${port}`, "--allow-insecure-local"],
+        { PORTAL_METRICS_TOKEN: TOKEN, ALERT_WEBHOOK_URL: "http://hooks.example.test/bad" },
+      );
+      assert.equal(badWebhook.code, 1);
+      assert.equal(probed, false, "should fail webhook validation before probing");
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+
+    const missingBase = await runCli(["--base-url"], { PORTAL_METRICS_TOKEN: TOKEN });
+    assert.equal(missingBase.code, 1);
+    assert.match(missingBase.stderr, /--base-url/);
+  });
+
   it("exits 1 when configuration is missing or insecure", async () => {
     const missing = await runCli([], { PORTAL_BASE_URL: "", PORTAL_METRICS_TOKEN: "" });
     assert.equal(missing.code, 1);
@@ -231,5 +272,8 @@ describe("check-portal-alerts CLI", () => {
     const insecure = await runCli(["--base-url", "http://example.test"], { PORTAL_METRICS_TOKEN: TOKEN });
     assert.equal(insecure.code, 1);
     assert.match(insecure.stderr, /https/);
+
+    const privateHttps = await runCli(["--base-url", "https://127.0.0.1"], { PORTAL_METRICS_TOKEN: TOKEN });
+    assert.equal(privateHttps.code, 1);
   });
 });

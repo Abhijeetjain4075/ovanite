@@ -1,7 +1,9 @@
 import { useEffect } from "react";
+import { useInRouterContext, useLocation } from "react-router-dom";
 
 import {
   DEFAULT_SOCIAL_IMAGE,
+  SOCIAL_IMAGE_PATH,
   currentPublicOrigin,
   isPrivateRoute,
 } from "@/lib/seo";
@@ -32,6 +34,10 @@ function setMeta(
   element.setAttribute("content", content);
 }
 
+function removeMeta(selector: string) {
+  document.head.querySelector(selector)?.remove();
+}
+
 function setCanonical(href: string) {
   let element = document.head.querySelector<HTMLLinkElement>(
     'link[rel="canonical"]',
@@ -44,27 +50,27 @@ function setCanonical(href: string) {
   element.setAttribute("href", href);
 }
 
-/**
- * Sets the document title plus description / canonical / Open Graph / Twitter
- * metadata for the active route. Rendered by each page so every public route
- * has unique, crawlable metadata.
- */
-export function PageMeta({
+function PageMetaInner({
   title,
   description,
   image,
   noIndex = false,
   type = "website",
-}: PageMetaProps) {
+  pathname,
+}: PageMetaProps & { pathname: string }) {
   useEffect(() => {
     const fullTitle = `${title} — Ovanite`;
     const origin = currentPublicOrigin();
-    const pathname =
-      typeof window !== "undefined" ? window.location.pathname || "/" : "/";
-    const canonical = `${origin}${pathname === "/" ? "/" : pathname.replace(/\/+$/, "") || "/"}`;
-    const shareImage = image ?? `${origin}/assets/images/ovanite-social.png`;
+    const collapsedPath = `/${pathname.replace(/^\/+/, "")}`;
+    const normalizedPath =
+      collapsedPath === "/" ? "/" : collapsedPath.replace(/\/+$/, "") || "/";
+    const canonical = `${origin}${normalizedPath}`;
+    const defaultShareImage = `${origin}${SOCIAL_IMAGE_PATH}`;
+    const shareImage = image ?? defaultShareImage;
+    const isDefaultImage = shareImage === defaultShareImage;
+    const imageAlt = `${fullTitle}: ${description}`;
     const robots =
-      noIndex || isPrivateRoute(pathname)
+      noIndex || isPrivateRoute(normalizedPath)
         ? "noindex, nofollow"
         : "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1";
 
@@ -101,26 +107,32 @@ export function PageMeta({
       'meta[property="og:image:alt"]',
       "property",
       "og:image:alt",
-      `${fullTitle} — ${description}`,
+      imageAlt,
     );
-    setMeta(
-      'meta[property="og:image:type"]',
-      "property",
-      "og:image:type",
-      "image/png",
-    );
-    setMeta(
-      'meta[property="og:image:width"]',
-      "property",
-      "og:image:width",
-      "1200",
-    );
-    setMeta(
-      'meta[property="og:image:height"]',
-      "property",
-      "og:image:height",
-      "630",
-    );
+    if (isDefaultImage) {
+      setMeta(
+        'meta[property="og:image:type"]',
+        "property",
+        "og:image:type",
+        "image/png",
+      );
+      setMeta(
+        'meta[property="og:image:width"]',
+        "property",
+        "og:image:width",
+        "1200",
+      );
+      setMeta(
+        'meta[property="og:image:height"]',
+        "property",
+        "og:image:height",
+        "630",
+      );
+    } else {
+      removeMeta('meta[property="og:image:type"]');
+      removeMeta('meta[property="og:image:width"]');
+      removeMeta('meta[property="og:image:height"]');
+    }
     setMeta(
       'meta[name="twitter:card"]',
       "name",
@@ -139,11 +151,31 @@ export function PageMeta({
       'meta[name="twitter:image:alt"]',
       "name",
       "twitter:image:alt",
-      `${fullTitle} — ${description}`,
+      imageAlt,
     );
-  }, [title, description, image, noIndex, type]);
+  }, [title, description, image, noIndex, type, pathname]);
 
   return null;
+}
+
+function PageMetaWithRouter(props: PageMetaProps) {
+  const { pathname } = useLocation();
+  return <PageMetaInner {...props} pathname={pathname || "/"} />;
+}
+
+/**
+ * Sets the document title plus description / canonical / Open Graph / Twitter
+ * metadata for the active route. Rendered by each page so every public route
+ * has unique, crawlable metadata.
+ */
+export function PageMeta(props: PageMetaProps) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <PageMetaWithRouter {...props} />;
+  }
+  const fallbackPathname =
+    typeof window !== "undefined" ? window.location.pathname || "/" : "/";
+  return <PageMetaInner {...props} pathname={fallbackPathname} />;
 }
 
 /** Exported for tests and fallbacks that need the default card URL. */

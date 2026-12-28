@@ -24,13 +24,26 @@ export const RUNTIME_CONFIG_ERROR_ATTRIBUTE = "runtimeConfigError";
 export const RUNTIME_MODE_ATTRIBUTE = "runtimeMode";
 export const RUNTIME_MODE_STATIC = "static";
 
+function isPlaceholderProblem(problem: string): boolean {
+  return (
+    /is unset or still the build placeholder/i.test(problem) ||
+    /is unset$/i.test(problem)
+  );
+}
+
 /** Record the static-mode fallback and log every problem. */
 export function markRuntimeConfigDegraded(
   problems: readonly string[],
-  { local }: { local: boolean },
+  { local, fatal }: { local: boolean; fatal?: boolean },
 ): void {
   document.documentElement.dataset[RUNTIME_MODE_ATTRIBUTE] =
     RUNTIME_MODE_STATIC;
+  const hasFatalProblem =
+    fatal === true ||
+    problems.some((problem) => !isPlaceholderProblem(problem));
+  if (!local && hasFatalProblem) {
+    document.documentElement.dataset[RUNTIME_CONFIG_ERROR_ATTRIBUTE] = "failed";
+  }
   // Warnings, not errors: the page rendered. `runtimeMode` is the machine
   // signal, and the build-time gates are what block a misconfigured release.
   for (const problem of problems) {
