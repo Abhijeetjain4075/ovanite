@@ -12,7 +12,7 @@ check-deploy = true
 main = "src/backend/main.mo"
 
 [canisters.backend.check-stable]
-path = ".old/src/backend/dist/backend.most"
+path = "src/backend/dist/backend.most"
 
 [canisters.backend.migrations]
 chain = "src/backend/migrations"
@@ -24,7 +24,12 @@ lintoko = "0.11.0"
 pocket-ic = "15.0.0"
 
 [lint]
-extends = true
+# Keep general Motoko/migration rules (`migration-self-contained`,
+# `no-base-import`). Exclude `caffeineai-authorization` and
+# `caffeineai-object-storage` mixin-inclusion rules because main.mo
+# intentionally replaces those template mixins with `HardenedAuthorization`
+# and `DisabledStorage`.
+extends = ["caffeineai-lints"]
 
 [moc]
 args = [ "-E=M0254", "-W=M0235,M0223,M0236,M0237", "-A=M0241", "--default-persistent-actors", "--implicit-package=core" ]
