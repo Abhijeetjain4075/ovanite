@@ -1,4 +1,4 @@
-import type { SubmissionFormData } from "@/types/portal";
+import { PROJECT_STATUSES, SUBMISSION_CATEGORIES, type SubmissionFormData } from "@/types/portal";
 
 type FieldId = keyof SubmissionFormData & string;
 export type FieldErrors = Partial<Record<FieldId, string>>;
@@ -50,7 +50,7 @@ export function SelectField({ id, label, value, onChange, required, options, pla
   value: string;
   onChange: (value: string) => void;
   required?: boolean;
-  options: string[];
+  options: readonly string[];
   placeholder: string;
   error?: string;
 }) {
@@ -66,5 +66,5 @@ export function SelectField({ id, label, value, onChange, required, options, pla
   );
 }
 
-export const submissionCategories = ["Developer tools", "Education", "Climate & energy", "Health & care", "Finance & commerce", "Public interest", "Creative tools", "Other"];
-export const projectStatuses = ["In progress", "Beta", "Live", "Paused", "Archived"];
+export const submissionCategories = SUBMISSION_CATEGORIES;
+export const projectStatuses = PROJECT_STATUSES;

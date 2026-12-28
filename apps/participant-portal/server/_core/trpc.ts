@@ -2,10 +2,32 @@ import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
-import { resolvePortalRole, type StaffRole } from "../portal/access";
+import { ENV } from "./env";
+import { describeOperationalFailure } from "./redact";
+import { canReview, isStaffRole, resolvePortalRole, type StaffRole } from "../portal/access";
 
 const t = initTRPC.context<TrpcContext>().create({
   transformer: superjson,
+  errorFormatter({ shape, error }) {
+    if (error.code === "INTERNAL_SERVER_ERROR") {
+      console.error(describeOperationalFailure("trpc_internal", error.cause ?? error));
+      return {
+        ...shape,
+        message: "An internal error occurred.",
+        data: {
+          ...shape.data,
+          stack: ENV.isProduction ? undefined : shape.data.stack,
+        },
+      };
+    }
+    return {
+      ...shape,
+      data: {
+        ...shape.data,
+        stack: ENV.isProduction ? undefined : shape.data.stack,
+      },
+    };
+  },
 });
 
 export const router = t.router;
@@ -16,6 +38,9 @@ const requireUser = t.middleware(async opts => {
 
   if (!ctx.user) {
     throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
+  }
+  if (ctx.user.isCron) {
+    throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
   }
 
   return next({
@@ -32,8 +57,11 @@ const requireStaff = t.middleware(async ({ ctx, next }) => {
   if (!ctx.user) {
     throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
   }
+  if (ctx.user.isCron) {
+    throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
+  }
   const portalRole = resolvePortalRole(ctx.user);
-  if (portalRole === "participant") {
+  if (!isStaffRole(portalRole)) {
     throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
   }
   return next({ ctx: { ...ctx, user: ctx.user, portalRole: portalRole as StaffRole } });
@@ -44,7 +72,7 @@ export const staffProcedure = t.procedure.use(requireStaff);
 
 /** Review access for owners and editors. Viewers remain strictly read-only. */
 export const reviewerProcedure = staffProcedure.use(({ ctx, next }) => {
-  if (ctx.portalRole === "viewer") {
+  if (!canReview(ctx.portalRole)) {
     throw new TRPCError({ code: "FORBIDDEN", message: "This action is read-only for your role." });
   }
   return next({ ctx });

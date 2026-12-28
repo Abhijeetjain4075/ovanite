@@ -27,9 +27,12 @@ function normalizeKey(relKey: string): string {
 function appendHashSuffix(relKey: string): string {
   const hash = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
   const lastDot = relKey.lastIndexOf(".");
-  if (lastDot === -1) return `${relKey}_${hash}`;
+  const lastSlash = relKey.lastIndexOf("/");
+  if (lastDot === -1 || lastDot < lastSlash) return `${relKey}_${hash}`;
   return `${relKey.slice(0, lastDot)}_${hash}${relKey.slice(lastDot)}`;
 }
+
+const STORAGE_FETCH_TIMEOUT_MS = 10_000;
 
 export async function storagePut(
   relKey: string,
@@ -45,11 +48,12 @@ export async function storagePut(
 
   const presignResp = await fetch(presignUrl, {
     headers: { Authorization: `Bearer ${forgeKey}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(STORAGE_FETCH_TIMEOUT_MS),
   });
 
   if (!presignResp.ok) {
-    const msg = await presignResp.text().catch(() => presignResp.statusText);
-    throw new Error(`Storage presign failed (${presignResp.status}): ${msg}`);
+    throw new Error(`Storage presign failed (${presignResp.status})`);
   }
 
   const { url: s3Url } = (await presignResp.json()) as { url: string };
@@ -65,6 +69,8 @@ export async function storagePut(
     method: "PUT",
     headers: { "Content-Type": contentType },
     body: blob,
+    redirect: "error",
+    signal: AbortSignal.timeout(STORAGE_FETCH_TIMEOUT_MS),
   });
 
   if (!uploadResp.ok) {
@@ -88,11 +94,12 @@ export async function storageGetSignedUrl(relKey: string): Promise<string> {
 
   const resp = await fetch(getUrl, {
     headers: { Authorization: `Bearer ${forgeKey}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(STORAGE_FETCH_TIMEOUT_MS),
   });
 
   if (!resp.ok) {
-    const msg = await resp.text().catch(() => resp.statusText);
-    throw new Error(`Storage signed URL failed (${resp.status}): ${msg}`);
+    throw new Error(`Storage signed URL failed (${resp.status})`);
   }
 
   const { url } = (await resp.json()) as { url: string };

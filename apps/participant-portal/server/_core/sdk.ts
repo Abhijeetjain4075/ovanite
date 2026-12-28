@@ -6,6 +6,7 @@ import type { Request } from "express";
 import { SignJWT, jwtVerify } from "jose";
 import type { User } from "../../drizzle/schema";
 import * as db from "../db";
+import { CRON_OPEN_ID_PREFIX } from "../portal/access";
 import { ENV } from "./env";
 import { describeOperationalFailure } from "./redact";
 import type {
@@ -28,15 +29,19 @@ export type SessionPayload = {
 const EXCHANGE_TOKEN_PATH = `/webdev.v1.WebDevAuthPublicService/ExchangeToken`;
 const GET_USER_INFO_PATH = `/webdev.v1.WebDevAuthPublicService/GetUserInfo`;
 const GET_USER_INFO_WITH_JWT_PATH = `/webdev.v1.WebDevAuthPublicService/GetUserInfoWithJwt`;
+const SESSION_CLOCK_SKEW_SECONDS = 5;
 
 class OAuthService {
   constructor(private client: ReturnType<typeof axios.create>) {
     console.log("[OAuth] Provider endpoint configured:", Boolean(ENV.oAuthServerUrl));
-    if (!ENV.oAuthServerUrl) {
-      console.error(
-        "[OAuth] ERROR: MANUS_OAUTH_API_URL is not configured! Set MANUS_OAUTH_API_URL environment variable."
-      );
+  }
+
+  private resolveRequestConfig() {
+    const baseURL = ENV.oAuthServerUrl.trim();
+    if (!baseURL) {
+      throw new Error("MANUS_OAUTH_API_URL is not configured");
     }
+    return { baseURL };
   }
 
   private decodeState(state: string): string {
@@ -47,16 +52,21 @@ class OAuthService {
     code: string,
     state: string
   ): Promise<ExchangeTokenResponse> {
+    const redirectUri = this.decodeState(state);
+    if (!redirectUri) {
+      throw new Error("Invalid OAuth redirectUri");
+    }
     const payload: ExchangeTokenRequest = {
       clientId: ENV.appId,
       grantType: "authorization_code",
       code,
-      redirectUri: this.decodeState(state),
+      redirectUri,
     };
 
     const { data } = await this.client.post<ExchangeTokenResponse>(
       EXCHANGE_TOKEN_PATH,
-      payload
+      payload,
+      this.resolveRequestConfig()
     );
 
     return data;
@@ -69,7 +79,8 @@ class OAuthService {
       GET_USER_INFO_PATH,
       {
         accessToken: token.accessToken,
-      }
+      },
+      this.resolveRequestConfig()
     );
 
     return data;
@@ -78,7 +89,6 @@ class OAuthService {
 
 const createOAuthHttpClient = (): AxiosInstance =>
   axios.create({
-    baseURL: ENV.oAuthServerUrl,
     timeout: AXIOS_TIMEOUT_MS,
   });
 
@@ -155,8 +165,10 @@ class SDKServer {
   }
 
   private getSessionSecret() {
-    const secret = ENV.cookieSecret;
-    if (!secret) throw new Error("MANUS_JWT_SECRET is unavailable");
+    const secret = ENV.cookieSecret.trim();
+    if (!secret || Buffer.byteLength(secret, "utf8") < 32) {
+      throw new Error("MANUS_JWT_SECRET must be configured with at least 32 bytes");
+    }
     return new TextEncoder().encode(secret);
   }
 
@@ -203,7 +215,6 @@ class SDKServer {
     cookieValue: string | undefined | null
   ): Promise<{ openId: string; appId: string; name: string } | null> {
     if (!cookieValue) {
-      console.warn("[Auth] Missing session cookie");
       return null;
     }
 
@@ -216,16 +227,25 @@ class SDKServer {
         // apart from one this server actually issued. `clockTolerance` absorbs
         // small skew instead of flapping sessions at the boundary.
         requiredClaims: ["exp", "iat"],
-        clockTolerance: 5,
+        clockTolerance: SESSION_CLOCK_SKEW_SECONDS,
       });
-      const { openId, appId, name } = payload as Record<string, unknown>;
+      const { openId, appId, name, iat, exp } = payload as Record<string, unknown>;
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const maxLifetimeSeconds = SESSION_LIFETIME_MS / 1000 + SESSION_CLOCK_SKEW_SECONDS;
 
       if (
         !isNonEmptyString(openId) ||
         (!isNonEmptyString(appId) || appId !== ENV.appId) ||
-        typeof name !== "string"
+        typeof name !== "string" ||
+        typeof iat !== "number" ||
+        !Number.isFinite(iat) ||
+        typeof exp !== "number" ||
+        !Number.isFinite(exp) ||
+        exp <= iat ||
+        exp - iat > maxLifetimeSeconds ||
+        iat > nowSeconds + SESSION_CLOCK_SKEW_SECONDS
       ) {
-        console.warn("[Auth] Session payload missing required fields");
+        console.warn("[Auth] Session payload missing required fields or invalid lifetime");
         return null;
       }
 
@@ -243,6 +263,10 @@ class SDKServer {
   async getUserInfoWithJwt(
     jwtToken: string
   ): Promise<GetUserInfoWithJwtResponse> {
+    const baseURL = ENV.oAuthServerUrl.trim();
+    if (!baseURL) {
+      throw new Error("MANUS_OAUTH_API_URL is not configured");
+    }
     const payload: GetUserInfoWithJwtRequest = {
       jwtToken,
       projectId: ENV.appId,
@@ -250,7 +274,8 @@ class SDKServer {
 
     const { data } = await this.client.post<GetUserInfoWithJwtResponse>(
       GET_USER_INFO_WITH_JWT_PATH,
-      payload
+      payload,
+      { baseURL }
     );
 
     const loginMethod = this.deriveLoginMethod(
@@ -281,8 +306,9 @@ class SDKServer {
     //    enabled only outside production or by explicit opt-in.
     if (!sessionToken && ENV.allowBearerSessionFallback) {
       const authHeader = req.headers.authorization;
-      if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
-        sessionToken = authHeader.slice(7);
+      if (typeof authHeader === "string") {
+        const match = authHeader.match(/^Bearer\s+(.+)$/i);
+        if (match) sessionToken = match[1].trim();
       }
     }
 
@@ -294,6 +320,9 @@ class SDKServer {
 
     if (session.openId.startsWith(CRON_OPEN_ID_PREFIX)) {
       const userInfo = await this.getUserInfoWithJwt(sessionToken ?? "");
+      if (userInfo.openId !== session.openId) {
+        throw ForbiddenError("Cron session identity mismatch");
+      }
       const taskUid = userInfo.taskUid ?? null;
       if (!taskUid) {
         throw ForbiddenError("Cron session missing task_uid");
@@ -309,6 +338,9 @@ class SDKServer {
     if (!user) {
       try {
         const userInfo = await this.getUserInfoWithJwt(sessionToken ?? "");
+        if (userInfo.openId !== sessionUserId) {
+          throw ForbiddenError("OAuth identity mismatch");
+        }
         await db.upsertUser({
           openId: userInfo.openId,
           name: userInfo.name || null,
@@ -316,7 +348,7 @@ class SDKServer {
           loginMethod: userInfo.loginMethod ?? userInfo.platform ?? null,
           lastSignedIn: signedInAt,
         });
-        user = await db.getUserByOpenId(userInfo.openId);
+        user = await db.getUserByOpenId(sessionUserId);
       } catch (error) {
         console.error(describeOperationalFailure("auth_oauth_sync", error));
         throw ForbiddenError("Failed to sync user info");
@@ -332,8 +364,6 @@ class SDKServer {
     return user;
   }
 }
-
-const CRON_OPEN_ID_PREFIX = "cron_";
 
 /** Result of `sdk.authenticateRequest`. Cron callbacks set `isCron=true` and `taskUid`; see `the Webdev skill references/scheduled-work.md`. */
 export type AuthenticatedUser = User & {
@@ -352,12 +382,13 @@ function buildCronUser(
     email: null,
     loginMethod: null,
     role: "user",
+    portalRole: "participant",
     createdAt: now,
     updatedAt: now,
     lastSignedIn: now,
     taskUid: userInfo.taskUid ?? undefined,
     isCron: true,
-  } as AuthenticatedUser;
+  };
 }
 
 export const sdk = new SDKServer();

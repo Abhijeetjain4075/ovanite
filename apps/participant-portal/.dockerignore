@@ -1,7 +1,16 @@
 node_modules
 dist
 .git
+.gitignore
 .env
 .env.*
 .manus-logs
 *.manus-starter-*
+*.log
+*.md
+**/*.test.ts
+**/*.spec.ts
+vitest.config.ts
+.vscode
+.idea
+coverage

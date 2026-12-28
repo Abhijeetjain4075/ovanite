@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { describeDatabaseError } from "./redact";
 
 /**
@@ -32,6 +33,8 @@ export type ErrorReporter = {
 
 const MAX_RECENT_EVENTS = 50;
 const WEBHOOK_TIMEOUT_MS = 3_000;
+const WEBHOOK_DEDUP_WINDOW_MS = 60_000;
+const WEBHOOK_MAX_PER_MINUTE = 10;
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,64}$/;
 const RELEASE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -45,17 +48,32 @@ function safeRequestId(value: string | null | undefined): string | null {
     : null;
 }
 
+function isDisallowedHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    return true;
+  }
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (isIP(bare) !== 0) return true;
+  return false;
+}
+
 /**
- * Only HTTPS endpoints are accepted; a plain-HTTP webhook would ship operational
- * metadata in clear text, and a malformed URL must never throw from the error
- * path itself.
+ * Only public HTTPS endpoints are accepted; plain HTTP, credentials, loopback,
+ * internal names, and raw IP literals are rejected so an env misconfiguration
+ * cannot turn error reporting into an SSRF primitive.
  */
 function resolveWebhookUrl(value: string | undefined): URL | null {
   const trimmed = (value ?? "").trim();
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username ||
+      parsed.password ||
+      isDisallowedHostname(parsed.hostname)
+    ) {
       return null;
     }
     return parsed;
@@ -86,13 +104,36 @@ export function createErrorReporter(
     1_000,
   );
   const recent: ErrorEvent[] = [];
+  const lastSentBySignature = new Map<string, number>();
+  const sentTimestamps: number[] = [];
+
+  function shouldSendWebhook(event: ErrorEvent, timestampMs: number): boolean {
+    while (sentTimestamps.length > 0 && timestampMs - sentTimestamps[0] >= WEBHOOK_DEDUP_WINDOW_MS) {
+      sentTimestamps.shift();
+    }
+    if (sentTimestamps.length >= WEBHOOK_MAX_PER_MINUTE) return false;
+    const signature = `${event.operation}:${event.name}:${event.code ?? "none"}`;
+    const lastSent = lastSentBySignature.get(signature);
+    if (lastSent !== undefined && timestampMs - lastSent < WEBHOOK_DEDUP_WINDOW_MS) {
+      return false;
+    }
+    if (lastSentBySignature.size > 200) {
+      for (const [key, seenAt] of lastSentBySignature) {
+        if (timestampMs - seenAt >= WEBHOOK_DEDUP_WINDOW_MS) lastSentBySignature.delete(key);
+      }
+    }
+    lastSentBySignature.set(signature, timestampMs);
+    sentTimestamps.push(timestampMs);
+    return true;
+  }
 
   return {
     report(operation, error, context = {}) {
+      const timestampMs = now();
       const description = describeDatabaseError(error);
       const event: ErrorEvent = {
         event: "portal_error",
-        timestamp: new Date(now()).toISOString(),
+        timestamp: new Date(timestampMs).toISOString(),
         release,
         requestId: safeRequestId(context.requestId),
         operation: safeOperation(operation),
@@ -110,7 +151,7 @@ export function createErrorReporter(
       recent.push(event);
       if (recent.length > maxRecent) recent.splice(0, recent.length - maxRecent);
 
-      if (webhook) {
+      if (webhook && shouldSendWebhook(event, timestampMs)) {
         void Promise.resolve()
           .then(() =>
             fetchImpl(webhook.toString(), {
@@ -120,6 +161,7 @@ export function createErrorReporter(
                 "user-agent": "ovanite-portal-error-reporter",
               },
               body: JSON.stringify(event),
+              redirect: "error",
               signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
             }),
           )

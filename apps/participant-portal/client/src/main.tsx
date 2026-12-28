@@ -10,15 +10,24 @@ import "./index.css";
 
 const queryClient = new QueryClient();
 
+let redirectingToLogin = false;
+
 const redirectToLoginIfUnauthorized = (error: unknown) => {
   if (!(error instanceof TRPCClientError)) return;
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || redirectingToLogin) return;
 
-  const isUnauthorized = error.message === UNAUTHED_ERR_MSG;
+  const isUnauthorized =
+    error.data?.code === "UNAUTHORIZED" || error.message === UNAUTHED_ERR_MSG;
 
   if (!isUnauthorized) return;
 
-  startLogin();
+  redirectingToLogin = true;
+  try {
+    startLogin();
+  } catch (loginError) {
+    redirectingToLogin = false;
+    console.error("[Auth Redirect Error]", loginError);
+  }
 };
 
 queryClient.getQueryCache().subscribe(event => {
@@ -43,10 +52,9 @@ const trpcClient = trpc.createClient({
       url: "/api/trpc",
       transformer: superjson,
       headers() {
-        // Preview auto-login fallback: when the browser blocks iframe cookies
-        // (Safari ITP / private browsing / WebView), the runtime mirrors the
-        // session into sessionStorage so we can forward it as a Bearer token.
-        // The regular OAuth cookie flow keeps working and takes priority server-side.
+        // Preview auto-login fallback is restricted to development builds only;
+        // production relies exclusively on HttpOnly session cookies.
+        if (!import.meta.env.DEV) return {};
         try {
           const raw = sessionStorage.getItem("manus-cookie");
           if (raw) {

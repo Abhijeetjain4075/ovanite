@@ -24,10 +24,13 @@ function vitePluginPublicPlatformConfig(): Plugin {
   };
 }
 
-const plugins = [vitePluginPublicPlatformConfig(), react(), tailwindcss(), jsxLocPlugin()];
-
-export default defineConfig({
-  plugins,
+export default defineConfig(({ mode }) => ({
+  plugins: [
+    vitePluginPublicPlatformConfig(),
+    react(),
+    tailwindcss(),
+    ...(mode === "development" ? [jsxLocPlugin()] : []),
+  ],
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "client", "src"),
@@ -58,4 +61,4 @@ export default defineConfig({
       deny: ["**/.*"],
     },
   },
-});
+}));

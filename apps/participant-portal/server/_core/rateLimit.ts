@@ -84,11 +84,19 @@ export function createRateLimiter(
     buckets.set(bucketKey, { ruleName, hits });
   }
 
+  let lastSweepAt = Number.NEGATIVE_INFINITY;
+  const SWEEP_INTERVAL_MS = 60_000;
+
   return {
     check(key: string, ruleName: string, at: number = performance.now()): RateLimitDecision {
       const rule = rules[ruleName];
       if (!rule) throw new Error(`Unknown rate-limit rule: ${ruleName}`);
       if (!Number.isFinite(at)) throw new Error("Rate-limit clock value must be finite.");
+
+      if (at - lastSweepAt >= SWEEP_INTERVAL_MS) {
+        lastSweepAt = at;
+        pruneStaleBuckets(at);
+      }
 
       const requestedKey = JSON.stringify([ruleName, key]);
       if (!buckets.has(requestedKey) && buckets.size >= maxTrackedKeys) {
@@ -122,6 +130,7 @@ export function createRateLimiter(
     },
 
     reset() {
+      lastSweepAt = Number.NEGATIVE_INFINITY;
       buckets.clear();
       for (const [ruleName, overflowKey] of overflowKeys) {
         buckets.set(overflowKey, { ruleName, hits: [] });
@@ -154,7 +163,7 @@ export function rateLimitClass(method: string, path: string): RateLimitClass | n
   }
   if (!normalizedPath.startsWith("/api/")) return null;
 
-  if (normalizedPath === "/api/health/live") return null;
+  if (normalizedPath === "/api/health/live" || normalizedPath === "/api/health/live/") return null;
 
   if (normalizedPath === "/api/assessment/callback" ||
       normalizedPath.startsWith("/api/assessment/callback/")) {
@@ -163,7 +172,8 @@ export function rateLimitClass(method: string, path: string): RateLimitClass | n
   if (normalizedPath === "/api/oauth" ||
       normalizedPath.startsWith("/api/oauth/") ||
       normalizedPath === "/api/auth" ||
-      normalizedPath.startsWith("/api/auth/")) {
+      normalizedPath.startsWith("/api/auth/") ||
+      normalizedPath === "/api/trpc/auth.logout") {
     return "auth";
   }
 

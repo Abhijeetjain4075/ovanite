@@ -2,7 +2,7 @@ import { lazy, Suspense } from "react";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/NotFound";
-import { Route, Switch } from "wouter";
+import { Route, Switch, useParams } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import PortalShell from "./components/PortalShell";
 import { ThemeProvider } from "./contexts/ThemeContext";
@@ -38,9 +38,15 @@ function Router() {
 function PortalHomeRoute() { return <PortalShell><PortalHome /></PortalShell>; }
 function SubmitRoute() { return <PortalShell><SubmitPage /></PortalShell>; }
 function MySubmissionsRoute() { return <PortalShell><MySubmissionsPage /></PortalShell>; }
-function SubmissionDetailRoute() { return <PortalShell><SubmissionDetailPage /></PortalShell>; }
+function SubmissionDetailRoute() {
+  const { id } = useParams<{ id: string }>();
+  return <PortalShell><SubmissionDetailPage key={id} /></PortalShell>;
+}
 function AdminQueueRoute() { return <PortalShell staffOnly><AdminQueuePage /></PortalShell>; }
-function AdminSubmissionRoute() { return <PortalShell staffOnly><AdminSubmissionPage /></PortalShell>; }
+function AdminSubmissionRoute() {
+  const { id } = useParams<{ id: string }>();
+  return <PortalShell staffOnly><AdminSubmissionPage key={id} /></PortalShell>;
+}
 function EvaluationsRoute() { return <PortalShell staffOnly><EvaluationsPage /></PortalShell>; }
 function TermsRoute() { return <PortalShell staffOnly><TermsPage /></PortalShell>; }
 

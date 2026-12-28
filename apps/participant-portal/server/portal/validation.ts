@@ -24,15 +24,34 @@ export function validationOutcome(checks: Record<string, boolean>): "pass" | "fa
   return VALIDATION_CHECK_IDS.every(id => checks[id] === true) ? "pass" : "fail";
 }
 
-export type SubmissionCategory =
-  | "Developer tools"
-  | "Education"
-  | "Climate & energy"
-  | "Health & care"
-  | "Finance & commerce"
-  | "Public interest"
-  | "Creative tools"
-  | "Other";
+export const SUBMISSION_CATEGORY_VALUES = [
+  "Developer tools",
+  "Education",
+  "Climate & energy",
+  "Health & care",
+  "Finance & commerce",
+  "Public interest",
+  "Creative tools",
+  "Other",
+] as const;
+
+export type SubmissionCategory = (typeof SUBMISSION_CATEGORY_VALUES)[number];
+
+export const GITHUB_OWNER_REGEX = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+export const GITHUB_REPO_REGEX = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/;
+
+export function isValidGitHubOwner(owner: string): boolean {
+  return GITHUB_OWNER_REGEX.test(owner);
+}
+
+export function isValidGitHubRepoName(name: string): boolean {
+  return GITHUB_REPO_REGEX.test(name) && name !== "." && name !== ".." && !name.endsWith(".");
+}
+
+export function isValidGitHubFullName(fullName: string): boolean {
+  const parts = fullName.split("/");
+  return parts.length === 2 && isValidGitHubOwner(parts[0]) && isValidGitHubRepoName(parts[1]);
+}
 
 const text = (max: number) => z.string().trim().max(max);
 const draftField = text(10000).optional().default("");
@@ -85,15 +104,14 @@ export function normalizeWebUrl(value: string): string {
 export function parsePublicGitHubRepository(value: string): { owner: string; name: string; fullName: string } | null {
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" || url.hostname.toLowerCase() !== "github.com" ||
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== "https:" || (host !== "github.com" && host !== "www.github.com") ||
         url.port || url.username || url.password || url.search) return null;
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length !== 2) return null;
     const [ownerRaw, repoRaw] = parts;
     const name = repoRaw.replace(/\.git$/i, "");
-    // GitHub owner rules: starts and ends alphanumeric, hyphens only inside.
-    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(ownerRaw)) return null;
-    if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(name) || name === "." || name === "..") return null;
+    if (!isValidGitHubOwner(ownerRaw) || !isValidGitHubRepoName(name)) return null;
     return { owner: ownerRaw, name, fullName: `${ownerRaw}/${name}` };
   } catch {
     return null;
@@ -108,7 +126,7 @@ export const submissionDataSchema = z.object({
   projectName: text(180).min(1, "Enter a project name."),
   shortDescription: text(500).min(1, "Add a short project description."),
   problemSolved: text(10000).min(1, "Describe the problem your software solves."),
-  category: text(100).min(1, "Select a category."),
+  category: z.enum(SUBMISSION_CATEGORY_VALUES),
   repositoryUrl: safeWebUrl(),
   liveUrl: safeWebUrl(),
   documentationUrl: safeWebUrl(),
@@ -131,8 +149,8 @@ export const declarationsSchema = z.object({
 
 export const urlFilterSchema = z.object({
   q: z.string().trim().max(200).optional(),
-  status: z.string().optional(),
-  category: z.string().optional(),
+  status: z.string().trim().max(40).optional(),
+  category: z.enum(SUBMISSION_CATEGORY_VALUES).optional(),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   page: z.number().int().min(1).max(10000).default(1),

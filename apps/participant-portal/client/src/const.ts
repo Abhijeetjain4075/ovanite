@@ -13,16 +13,32 @@ export { COOKIE_NAME, SESSION_LIFETIME_MS } from "@shared/const";
 // with "invalid oauth state". It returns void by design, so there is no URL to
 // stash across renders.
 export const startLogin = () => {
-  const oauthPortalUrl = window.__MANUS_CONFIG__?.oauthPortalUrl;
-  const appId = window.__MANUS_CONFIG__?.projectId;
+  const oauthPortalUrl = window.__MANUS_CONFIG__?.oauthPortalUrl?.trim();
+  const appId = window.__MANUS_CONFIG__?.projectId?.trim();
   if (!oauthPortalUrl || !appId) throw new Error("Manus login is not configured");
-  const redirectUri = `${window.location.origin}/api/oauth/callback`;
 
+  let portalBase: URL;
+  try {
+    portalBase = new URL(oauthPortalUrl);
+  } catch {
+    throw new Error("Manus login endpoint is invalid");
+  }
+  const isLocalDev = import.meta.env.DEV && (portalBase.hostname === "localhost" || portalBase.hostname === "127.0.0.1");
+  if (
+    (portalBase.protocol !== "https:" && !(isLocalDev && portalBase.protocol === "http:")) ||
+    portalBase.username ||
+    portalBase.password
+  ) {
+    throw new Error("Manus login endpoint must use HTTPS");
+  }
+
+  const redirectUri = `${window.location.origin}/api/oauth/callback`;
   const nonce = crypto.randomUUID();
-  document.cookie = `${OAUTH_STATE_COOKIE}=${nonce}; Path=/; Max-Age=600; SameSite=None; Secure`;
+  const secureFlag = window.location.protocol === "https:" ? "; Secure" : "";
+  document.cookie = `${OAUTH_STATE_COOKIE}=${nonce}; Path=/; Max-Age=600; SameSite=Lax${secureFlag}`;
   const state = encodeOAuthState({ redirectUri, nonce });
 
-  const url = new URL(`${oauthPortalUrl}/app-auth`);
+  const url = new URL("/app-auth", portalBase.origin);
   url.searchParams.set("appId", appId);
   url.searchParams.set("redirectUri", redirectUri);
   url.searchParams.set("state", state);

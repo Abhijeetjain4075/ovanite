@@ -31,13 +31,15 @@ export function evaluateRoleAssignment(input: {
   if (input.actorRole !== "owner") return { allowed: false, reason: "not_owner" };
 
   const target = input.targetOpenId.trim();
+  const owner = input.ownerOpenId.trim();
+  const actor = input.actorOpenId.trim();
   if (!target) return { allowed: false, reason: "owner_identity_immutable" };
 
-  if (input.ownerOpenId && target === input.ownerOpenId) {
+  if (owner && target === owner) {
     return { allowed: false, reason: "owner_identity_immutable" };
   }
 
-  if (target === input.actorOpenId) return { allowed: false, reason: "self_change" };
+  if (actor && target === actor) return { allowed: false, reason: "self_change" };
   return { allowed: true, nextRole: input.nextRole };
 }
 

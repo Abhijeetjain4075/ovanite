@@ -8,14 +8,17 @@ import viteConfig from "../../vite.config";
 import { resolveStaticAssetDirectory } from "./staticPaths";
 
 export async function setupVite(app: Express, server: Server) {
+  const resolvedConfig = typeof viteConfig === "function"
+    ? viteConfig({ command: "serve", mode: "development" })
+    : viteConfig;
   const serverOptions = {
+    ...resolvedConfig.server,
     middlewareMode: true,
     hmr: { server },
-    allowedHosts: true as const,
   };
 
   const vite = await createViteServer({
-    ...viteConfig,
+    ...resolvedConfig,
     configFile: false,
     server: serverOptions,
     appType: "custom",

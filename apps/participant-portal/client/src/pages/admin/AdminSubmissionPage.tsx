@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useLocation, useParams } from "wouter";
 import { ArrowLeft, ArrowUpRight, Check, CheckCircle2, Circle, Clock3, ExternalLink, FileText, LockKeyhole, RefreshCw, Save, ShieldCheck } from "lucide-react";
 import { useAuth } from "@/_core/hooks/useAuth";
+import { safeHttpUrl, safeMailto } from "@/lib/safeUrl";
 import { trpc } from "@/lib/trpc";
 
 const dateLabel = (value: Date | string | null | undefined) => value ? new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
@@ -65,7 +66,15 @@ export default function AdminSubmissionPage() {
   }
   async function advance(to: "validation" | "evaluation" | "eligible" | "not_eligible" | "selected" | "rejected" | "archived") {
     setError(""); setMessage("");
-    if (to === "archived" && !window.confirm("Archive this record? It will remain available in the audit trail but leave the active review workflow.")) return;
+    const confirmMessages: Partial<Record<typeof to, string>> = {
+      eligible: "Mark this submission as eligible? This decision is permanently appended to the audit trail.",
+      not_eligible: "Mark this submission as not eligible? This decision is permanently appended to the audit trail.",
+      selected: "Select this project? This decision is permanently appended to the audit trail.",
+      rejected: "Record a rejection for this submission? This decision is permanently appended to the audit trail.",
+      archived: "Archive this record? It will remain available in the audit trail but leave the active review workflow.",
+    };
+    const confirmMessage = confirmMessages[to];
+    if (confirmMessage && !window.confirm(confirmMessage)) return;
     try {
       await advanceMutation.mutateAsync({ id: id ?? "", to, note: decisionNote || undefined });
       setMessage(`Status recorded: ${statusLabel(to)}.`);
@@ -126,7 +135,13 @@ export default function AdminSubmissionPage() {
   async function saveEvaluation() {
     setError(""); setMessage("");
     try {
-      const result = await evaluationMutation.mutateAsync({ id: id ?? "", scores, criterionNotes, notes: evaluationNotes || undefined });
+      const result = await evaluationMutation.mutateAsync({
+        id: id ?? "",
+        rubricVersion: publishedRubric?.version,
+        scores,
+        criterionNotes,
+        notes: evaluationNotes || undefined,
+      });
       setMessage(`Evaluation saved · weighted score ${result.overallScore}/5 using rubric ${result.rubricVersion}.`);
       setScores({}); setCriterionNotes({}); setEvaluationNotes("");
       await refresh();
@@ -144,6 +159,11 @@ export default function AdminSubmissionPage() {
   const scoresComplete = Boolean(publishedRubric?.criteria.length) && publishedRubric!.criteria.every(criterion => scores[criterion.id] !== undefined);
   const weightedPreview = publishedRubric && scoresComplete ? Math.round(publishedRubric.criteria.reduce((sum, criterion) => sum + (scores[criterion.id] ?? 0) * criterion.weight, 0) / 100) : null;
   const activeActions = submission.status === "terms_accepted" || submission.status === "validation" || submission.status === "evaluation" || submission.status === "eligible" || submission.status === "not_eligible";
+  const participantEmail = query.data.userEmail || submission.participantEmail;
+  const mailtoHref = safeMailto(participantEmail);
+  const safeProfileUrl = safeHttpUrl(submission.profileUrl);
+  const hasAssessableRepo = /^https:\/\/(?:www\.)?github\.com\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}(?:\.git)?\/?$/.test(submission.repositoryUrl || "")
+    && !/(?:\/\.|\/\.\.|\/\.\.\/|\.)\/?$/.test((submission.repositoryUrl || "").replace(/\.git\/?$/i, ""));
 
   return (
     <div className="page-wrap">
@@ -152,19 +172,29 @@ export default function AdminSubmissionPage() {
       {message && <div className="success-banner" role="status"><CheckCircle2 size={16} />{message}</div>}{error && <div className="inline-error request-error" role="alert">{error}</div>}
       <div className="admin-review-grid">
         <div className="review-primary">
-          <section className="detail-panel"><div className="panel-heading"><div><p className="eyebrow mono">PROJECT EVIDENCE</p><h2>Submission materials</h2></div><span className="mono panel-count">{materialFields.filter(([key]) => Boolean(submission[key])).length} LINKS</span></div><p className="review-problem"><span className="mono">PROBLEM</span>{submission.problemSolved || "Not provided"}</p><div className="evidence-list">{materialFields.map(([key, label]) => { const value = submission[key]; return value ? <a key={key} className="evidence-link" href={value} target="_blank" rel="noopener noreferrer"><span><ExternalLink size={15} /></span><span><strong>{label}</strong><small>{value}</small></span><ArrowUpRight size={15} /></a> : null; })}</div><div className="review-meta-grid"><div><span>Technology stack</span><strong>{submission.technologyStack || "—"}</strong></div><div><span>Project status</span><strong>{submission.projectStatus || "—"}</strong></div></div></section>
+          <section className="detail-panel"><div className="panel-heading"><div><p className="eyebrow mono">PROJECT EVIDENCE</p><h2>Submission materials</h2></div><span className="mono panel-count">{materialFields.filter(([key]) => Boolean(submission[key])).length} LINKS</span></div><p className="review-problem"><span className="mono">PROBLEM</span>{submission.problemSolved || "Not provided"}</p><div className="evidence-list">{materialFields.map(([key, label]) => { const value = submission[key]; const href = safeHttpUrl(value); return href ? <a key={key} className="evidence-link" href={href} target="_blank" rel="noopener noreferrer"><span><ExternalLink size={15} /></span><span><strong>{label}</strong><small>{value}</small></span><ArrowUpRight size={15} /></a> : null; })}</div><div className="review-meta-grid"><div><span>Technology stack</span><strong>{submission.technologyStack || "—"}</strong></div><div><span>Project status</span><strong>{submission.projectStatus || "—"}</strong></div></div></section>
 
           <section className="detail-panel"><div className="panel-heading"><div><p className="eyebrow mono">PARTICIPANT DECLARATIONS</p><h2>Acceptance record</h2></div><LockKeyhole size={16} /></div><div className="review-meta-grid"><div><span>Terms version</span><strong className="mono">{submission.termsVersion || "—"}</strong></div><div><span>Accepted at</span><strong>{dateLabel(submission.termsAcceptedAt)}</strong></div><div><span>Submission received</span><strong>{dateLabel(submission.submittedAt)}</strong></div><div><span>Authenticated participant</span><strong>{query.data.userName || submission.participantName || "—"}</strong></div></div><div className="staff-declarations">{Object.entries(submission.declarations ?? {}).map(([key, accepted]) => <div key={key}><span className={accepted ? "check-dot checked" : "check-dot"}>{accepted ? <Check size={11} /> : <Circle size={11} />}</span><span>{key.replaceAll(/([A-Z])/g, " $1").replace(/^./, letter => letter.toUpperCase())}</span><strong>{accepted ? "Accepted" : "Not accepted"}</strong></div>)}</div>{acceptedTerms && <details className="accepted-terms"><summary><FileText size={14} /> View immutable accepted terms · {acceptedTerms.version}</summary><div><h3>{acceptedTerms.title}</h3><pre>{acceptedTerms.content}</pre></div></details>}</section>
 
           {submission.status === "validation" && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">01 / VALIDATION</p><h2>Record validation checks</h2></div><span className="status-pill status-validation">Manual review</span></div><p className="section-copy">These checks are recorded by a reviewer. The portal does not fetch participant URLs or execute submitted code.</p><div className="validation-checks">{validationChecks.map(item => <label key={item.id} className="check-row"><input type="checkbox" checked={Boolean(checks[item.id])} onChange={event => setChecks(current => ({ ...current, [item.id]: event.target.checked }))} disabled={!canReview} /><span>{item.label}</span></label>)}</div><label className="field-label" htmlFor="validation-notes">Validation notes</label><textarea id="validation-notes" value={validationNotes} onChange={event => setValidationNotes(event.target.value)} rows={3} maxLength={5000} placeholder="Document the outcome or follow-up needed" disabled={!canReview} /><div className="wizard-actions"><span>{latestValidation && `Latest result: ${latestValidation.outcome} · ${dateLabel(latestValidation.createdAt)}`}</span><button className="button button-primary" type="button" onClick={() => void saveValidation()} disabled={!canReview || validationMutation.isPending}>{validationMutation.isPending ? "Saving…" : "Record validation"}<Save size={14} /></button></div>{latestValidation && <div className={`validation-result ${latestValidation.outcome}`}><strong>Latest validation: {latestValidation.outcome}</strong><span>To move forward, the most recent validation must pass.</span></div>}</section>}
 
-          {isEvaluating && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">02 / STRUCTURED EVALUATION</p><h2>Evaluate against the rubric</h2></div><span className="status-pill status-evaluation">In evaluation</span></div>{publishedRubric ? <><p className="section-copy">Use the published rubric version <span className="mono">{publishedRubric.version}</span>. Score each dimension from 0–5 and note evidence where useful.</p><div className="rubric-score-list">{publishedRubric.criteria.map(criterion => <div className="rubric-score-row" key={criterion.id}><div className="rubric-criterion-copy"><span className="mono weight-label">{criterion.weight}%</span><strong>{criterion.label}</strong><p>{criterion.description}</p></div><label className="score-select-label"><span>Score</span><select aria-label={`${criterion.label} score`} value={scores[criterion.id] ?? ""} onChange={event => setScores(current => ({ ...current, [criterion.id]: Number(event.target.value) }))} disabled={!canReview}><option value="">—</option>{[0, 1, 2, 3, 4, 5].map(score => <option key={score} value={score}>{score} / 5</option>)}</select></label><label className="criterion-note"><span className="sr-only">Notes for {criterion.label}</span><input value={criterionNotes[criterion.id] ?? ""} onChange={event => setCriterionNotes(current => ({ ...current, [criterion.id]: event.target.value }))} placeholder="Evidence note (optional)" maxLength={2000} disabled={!canReview} /></label></div>)}</div><label className="field-label" htmlFor="evaluation-notes">Overall evaluator notes</label><textarea id="evaluation-notes" value={evaluationNotes} onChange={event => setEvaluationNotes(event.target.value)} rows={3} maxLength={5000} placeholder="Summarize the evidence and trade-offs" disabled={!canReview} /><div className="wizard-actions"><span className="weighted-preview">{weightedPreview !== null ? `Weighted result · ${weightedPreview} / 5` : "Score all criteria to calculate the weighted result"}</span><button className="button button-primary" type="button" onClick={() => void saveEvaluation()} disabled={!canReview || !scoresComplete || evaluationMutation.isPending}>{evaluationMutation.isPending ? "Saving…" : "Save evaluation"}<Save size={14} /></button></div></> : <div className="terms-unavailable"><Circle size={17} /><div><strong>No published rubric is available.</strong><p>An owner must publish a rubric before reviewers can score a submission.</p><button className="text-link" type="button" onClick={() => navigate("/admin/evaluations")}>Open rubric workspace <ArrowUpRight size={13} /></button></div></div>}{evaluations.length > 0 && <div className="prior-evaluations"><p className="eyebrow mono">PREVIOUS EVALUATIONS</p>{evaluations.map(({ result, evaluatorName }) => <div key={result.id}><span>{evaluatorName || "Ovanite reviewer"} · {result.rubricVersion}</span><strong>{result.overallScore} / 5</strong></div>)}</div>}</section>}
+          {isEvaluating && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">02 / STRUCTURED EVALUATION</p><h2>Evaluate against the rubric</h2></div><span className="status-pill status-evaluation">In evaluation</span></div>{publishedRubric ? <><p className="section-copy">Use the published rubric version <span className="mono">{publishedRubric.version}</span>. Score each dimension from 0–5 and note evidence where useful.</p><div className="rubric-score-list">{publishedRubric.criteria.map(criterion => <div className="rubric-score-row" key={criterion.id}><div className="rubric-criterion-copy"><span className="mono weight-label">{criterion.weight}%</span><strong>{criterion.label}</strong><p>{criterion.description}</p></div><label className="score-select-label"><span>Score</span><select aria-label={`${criterion.label} score`} value={scores[criterion.id] ?? ""} onChange={event => {
+            const raw = event.target.value;
+            setScores(current => {
+              if (raw === "") {
+                const next = { ...current };
+                delete next[criterion.id];
+                return next;
+              }
+              return { ...current, [criterion.id]: Number(raw) };
+            });
+          }} disabled={!canReview}><option value="">—</option>{[0, 1, 2, 3, 4, 5].map(score => <option key={score} value={score}>{score} / 5</option>)}</select></label><label className="criterion-note"><span className="sr-only">Notes for {criterion.label}</span><input value={criterionNotes[criterion.id] ?? ""} onChange={event => setCriterionNotes(current => ({ ...current, [criterion.id]: event.target.value }))} placeholder="Evidence note (optional)" maxLength={2000} disabled={!canReview} /></label></div>)}</div><label className="field-label" htmlFor="evaluation-notes">Overall evaluator notes</label><textarea id="evaluation-notes" value={evaluationNotes} onChange={event => setEvaluationNotes(event.target.value)} rows={3} maxLength={5000} placeholder="Summarize the evidence and trade-offs" disabled={!canReview} /><div className="wizard-actions"><span className="weighted-preview">{weightedPreview !== null ? `Weighted result · ${weightedPreview} / 5` : "Score all criteria to calculate the weighted result"}</span><button className="button button-primary" type="button" onClick={() => void saveEvaluation()} disabled={!canReview || !scoresComplete || evaluationMutation.isPending}>{evaluationMutation.isPending ? "Saving…" : "Save evaluation"}<Save size={14} /></button></div></> : <div className="terms-unavailable"><Circle size={17} /><div><strong>No published rubric is available.</strong><p>An owner must publish a rubric before reviewers can score a submission.</p><button className="text-link" type="button" onClick={() => navigate("/admin/evaluations")}>Open rubric workspace <ArrowUpRight size={13} /></button></div></div>}{evaluations.length > 0 && <div className="prior-evaluations"><p className="eyebrow mono">PREVIOUS EVALUATIONS</p>{evaluations.map(({ result, evaluatorName }) => <div key={result.id}><span>{evaluatorName || "Ovanite reviewer"} · {result.rubricVersion}</span><strong>{result.overallScore} / 5</strong></div>)}</div>}</section>}
 
           <section className="detail-panel"><div className="panel-heading"><div><p className="eyebrow mono">DECISION HISTORY</p><h2>Evaluator decisions</h2></div><span className="mono panel-count">{decisions.length} ENTRIES</span></div>{decisions.length ? <div className="decision-list">{decisions.map(({ result, decisionMakerName }) => <div className="decision-row" key={result.id}><span className={`status-pill status-${result.decision}`}>{statusLabel(result.decision)}</span><span>{decisionMakerName || "Reviewer"}</span><span>{dateLabel(result.decidedAt)}</span>{result.note && <p>{result.note}</p>}</div>)}</div> : <p className="empty-inline">No decision has been recorded. Decisions require a submitted rubric evaluation.</p>}</section>
         </div>
 
         <aside className="review-aside">
-          <section className="detail-side-panel"><p className="eyebrow mono">PARTICIPANT / PRIVATE DATA</p><h3>{query.data.userName || submission.participantName || "Participant"}</h3><a className="participant-email" href={`mailto:${query.data.userEmail || submission.participantEmail}`}>{query.data.userEmail || submission.participantEmail || "Email unavailable"}</a><div className="fact-line"><span>Country</span><strong>{submission.country || "—"}</strong></div><div className="fact-line"><span>Profile / portfolio</span><strong>{submission.profileUrl ? <a className="text-link" href={submission.profileUrl} target="_blank" rel="noopener noreferrer">Open <ExternalLink size={12} /></a> : "—"}</strong></div><div className="fact-line"><span>Immutable ID</span><strong className="mono">{submission.id}</strong></div></section>
+          <section className="detail-side-panel"><p className="eyebrow mono">PARTICIPANT / PRIVATE DATA</p><h3>{query.data.userName || submission.participantName || "Participant"}</h3>{mailtoHref ? <a className="participant-email" href={mailtoHref}>{participantEmail}</a> : <span className="participant-email">Email unavailable</span>}<div className="fact-line"><span>Country</span><strong>{submission.country || "—"}</strong></div><div className="fact-line"><span>Profile / portfolio</span><strong>{safeProfileUrl ? <a className="text-link" href={safeProfileUrl} target="_blank" rel="noopener noreferrer">Open <ExternalLink size={12} /></a> : "—"}</strong></div><div className="fact-line"><span>Immutable ID</span><strong className="mono">{submission.id}</strong></div></section>
           <section className="detail-side-panel"><p className="eyebrow mono">WORKFLOW ACTIONS</p><p className="section-copy compact-copy">Every status change creates a dated audit event. The server rejects skipped and reversed transitions.</p>{!canReview && <div className="readonly-note"><LockKeyhole size={14} /> Viewer role · read-only</div>}{canReview && <div className="action-stack">
             {submission.status === "terms_accepted" && <button className="button button-primary" type="button" disabled={advanceMutation.isPending} onClick={() => void advance("validation")}>Start validation <ArrowUpRight size={14} /></button>}
             {submission.status === "validation" && latestValidation?.outcome === "pass" && <button className="button button-primary" type="button" disabled={advanceMutation.isPending} onClick={() => void advance("evaluation")}>Move to evaluation <ArrowUpRight size={14} /></button>}
@@ -174,7 +204,7 @@ export default function AdminSubmissionPage() {
             {isOwner && ["selected", "rejected", "withdrawn"].includes(submission.status) && <button className="button button-secondary" type="button" disabled={advanceMutation.isPending} onClick={() => void advance("archived")}>Archive record</button>}
             {!activeActions && !["selected", "rejected", "withdrawn"].includes(submission.status) && <span className="empty-inline">No workflow action is available in this state.</span>}
           </div>}</section>
-          <section className="detail-side-panel"><p className="eyebrow mono">AUDIT TRAIL</p><div className="audit-timeline">{events.map(({ event, actorName }) => <div className="audit-event" key={event.id}><span className="audit-mark" /><div><strong>{statusLabel(event.eventType)}</strong><small>{actorName || event.actorRole} · {dateLabel(event.createdAt)}</small>{event.toStatus && <small>{statusLabel(event.fromStatus || "created")} → {statusLabel(event.toStatus)}</small>}</div></div>)}{!events.length && <p className="empty-inline">No events recorded.</p>}</div></section>
+          <section className="detail-side-panel"><p className="eyebrow mono">AUDIT TRAIL</p><div className="audit-timeline">{[...events].reverse().map(({ event, actorName }) => <div className="audit-event" key={event.id}><span className="audit-mark" /><div><strong>{statusLabel(event.eventType)}</strong><small>{actorName || event.actorRole} · {dateLabel(event.createdAt)}</small>{event.toStatus && <small>{statusLabel(event.fromStatus || "created")} → {statusLabel(event.toStatus)}</small>}</div></div>)}{!events.length && <p className="empty-inline">No events recorded.</p>}</div></section>
         </aside>
       </div>
       <section className="detail-panel automated-assessment-panel">
@@ -200,7 +230,7 @@ export default function AdminSubmissionPage() {
           <div className="wizard-actions">
             <span className="field-hint">{submission.repositoryUrl || "No repository URL supplied."}</span>
             <button className="button button-primary" type="button"
-              disabled={assessmentMutation.isPending || !/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}(?:\.git)?\/?$/.test(submission.repositoryUrl || "")}
+              disabled={assessmentMutation.isPending || !hasAssessableRepo}
               onClick={() => void requestAutomatedAssessment()}>
               {assessmentMutation.isPending ? "Queuing scan…" : "Run static assessment"}
               <ShieldCheck size={14} />
@@ -214,6 +244,7 @@ export default function AdminSubmissionPage() {
             {assessmentRunsQuery.data.map(run => {
               const summary = run.report?.summary;
               const gateLabel = summary?.gateStatus ?? (run.status === "failed" ? "not assessed" : run.status);
+              const safeWorkflowUrl = safeHttpUrl(run.workflowUrl);
               return <details className="validation-history-record" key={run.id}>
                 <summary className="assessment-run-summary">
                   <span><strong>{run.sourceRepository}</strong><small>{run.status.replaceAll("_", " ")}{run.stale ? " · stale" : ""} · {dateLabel(run.createdAt)}</small></span>
@@ -230,7 +261,7 @@ export default function AdminSubmissionPage() {
                   <div><span>License findings</span><strong>{summary?.licenses ?? "—"}</strong></div>
                   <div><span>SBOM components</span><strong>{run.report?.sbom.componentCount ?? "—"}</strong></div>
                 </div>
-                {run.workflowUrl && <p className="field-hint"><a className="text-link" href={run.workflowUrl} target="_blank" rel="noopener noreferrer">Open workflow run <ExternalLink size={12} /></a></p>}
+                {safeWorkflowUrl && <p className="field-hint"><a className="text-link" href={safeWorkflowUrl} target="_blank" rel="noopener noreferrer">Open workflow run <ExternalLink size={12} /></a></p>}
                 {run.errorCode && <p className="validation-record-notes"><strong>Execution status</strong>{run.errorCode.replaceAll("_", " ")}</p>}
                 {run.stale && run.staleReason && <p className="validation-record-notes"><strong>Stale run</strong>{run.staleReason.replaceAll("_", " ")}. Recovery marks this run failed; cancel the GitHub workflow first if it is still active.</p>}
                 {canReview && ["queued", "dispatched", "running"].includes(run.status) && <div className="wizard-actions">
@@ -240,18 +271,21 @@ export default function AdminSubmissionPage() {
                   </button>
                 </div>}
                 {run.report && <>
-                  <p className="field-hint">CycloneDX SBOM · SHA-256 <span className="mono">{run.report.sbom.sha256}</span>. Download the retained `candidate.sbom.cdx.json` from the workflow artifacts. Machine findings are evidence for review, not a hiring decision. {summary?.truncated ? "The displayed finding list is capped; the summary counts include all scanner findings." : ""}</p>
+                  <p className="field-hint">CycloneDX SBOM · SHA-256 <span className="mono">{run.report.sbom.sha256}</span>. Download the retained <code>candidate.sbom.cdx.json</code> from the workflow artifacts. Machine findings are evidence for review, not a hiring decision. {summary?.truncated ? "The displayed finding list is capped; the summary counts include all scanner findings." : ""}</p>
                   {run.report.findings.length ? <div className="assessment-findings">
-                    {run.report.findings.map((finding, index) => <article className="audit-event" key={`${finding.tool}-${finding.ruleId}-${finding.path}-${index}`}>
-                      <span className="audit-mark" />
-                      <div>
-                        <strong>{finding.severity} · {finding.title || finding.ruleId}</strong>
-                        <small>{finding.type} · {finding.path}{finding.line ? `:${finding.line}` : ""}</small>
-                        {finding.packageName && <small>{finding.packageName} · {finding.installedVersion || "version unknown"}{finding.fixedVersion ? ` → ${finding.fixedVersion}` : ""}</small>}
-                        {finding.message && <p>{finding.message}</p>}
-                        {finding.referenceUrl && <small><a href={finding.referenceUrl} target="_blank" rel="noopener noreferrer">Advisory / rule reference <ExternalLink size={11} /></a></small>}
-                      </div>
-                    </article>)}
+                    {run.report.findings.map((finding, index) => {
+                      const safeRefUrl = safeHttpUrl(finding.referenceUrl);
+                      return <article className="audit-event" key={`${finding.tool}-${finding.ruleId}-${finding.path}-${index}`}>
+                        <span className="audit-mark" />
+                        <div>
+                          <strong>{finding.severity} · {finding.title || finding.ruleId}</strong>
+                          <small>{finding.type} · {finding.path}{finding.line ? `:${finding.line}` : ""}</small>
+                          {finding.packageName && <small>{finding.packageName} · {finding.installedVersion || "version unknown"}{finding.fixedVersion ? ` → ${finding.fixedVersion}` : ""}</small>}
+                          {finding.message && <p>{finding.message}</p>}
+                          {safeRefUrl && <small><a href={safeRefUrl} target="_blank" rel="noopener noreferrer">Advisory / rule reference <ExternalLink size={11} /></a></small>}
+                        </div>
+                      </article>;
+                    })}
                   </div> : <p className="empty-inline">No findings were returned by this scan. This does not prove absence of vulnerabilities.</p>}
                 </>}
               </details>;

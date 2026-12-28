@@ -23,7 +23,7 @@ vi.mock("../_core/env", () => ({
 
 const { registerAssessmentCallbackRoute } = await import("./assessmentCallbackRoute");
 
-const SECRET = "test-callback-secret";
+const SECRET = "test-callback-secret-at-least-32-bytes-long";
 let server: Server;
 let baseUrl = "";
 
