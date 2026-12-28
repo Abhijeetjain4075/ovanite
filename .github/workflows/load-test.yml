@@ -27,7 +27,7 @@ on:
         default: "500"
         type: string
       max_error_rate:
-        description: "Maximum ratio of non-2xx/3xx responses (0-1)"
+        description: "Maximum ratio of non-2xx responses (0-1)"
         required: false
         default: "0.01"
         type: string
@@ -88,7 +88,21 @@ jobs:
               addresses = {record[4][0].split("%", 1)[0] for record in records}
               if not addresses:
                   raise RuntimeError("no DNS answers")
-              non_public = [address for address in addresses if not ipaddress.ip_address(address).is_global]
+              blocked_nets = [
+                  ipaddress.ip_network("::ffff:0:0:0/96"),
+                  ipaddress.ip_network("2001:3::/32"),
+                  ipaddress.ip_network("2001:10::/28"),
+                  ipaddress.ip_network("2001:20::/28"),
+                  ipaddress.ip_network("3fff::/20"),
+                  ipaddress.ip_network("5f00::/16"),
+                  ipaddress.ip_network("192.88.99.0/24"),
+              ]
+              def is_allowed_public(addr_text):
+                  addr = ipaddress.ip_address(addr_text)
+                  if not addr.is_global:
+                      return False
+                  return not any(addr in net for net in blocked_nets if addr.version == net.version)
+              non_public = [address for address in addresses if not is_allowed_public(address)]
               if non_public:
                   sys.exit("Refusing target: hostname resolves to a non-public IP address.")
           except SystemExit:
@@ -101,6 +115,7 @@ jobs:
       - name: Run the load test
         env:
           TARGET_URL: ${{ inputs.target_url }}
+          OVANITE_LOAD_TEST_ALLOWED_HOSTS: ${{ vars.OVANITE_LOAD_TEST_ALLOWED_HOSTS }}
           CONCURRENCY: ${{ inputs.concurrency }}
           DURATION_SECONDS: ${{ inputs.duration_seconds }}
           P95_MS: ${{ inputs.p95_ms }}
@@ -110,6 +125,7 @@ jobs:
           set -euo pipefail
           node scripts/load-test.mjs \
             --url "$TARGET_URL" \
+            --allowed-hosts "$OVANITE_LOAD_TEST_ALLOWED_HOSTS" \
             --concurrency "$CONCURRENCY" \
             --duration "$DURATION_SECONDS" \
             --p95 "$P95_MS" \

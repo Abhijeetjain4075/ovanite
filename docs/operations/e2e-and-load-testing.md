@@ -12,7 +12,7 @@ server. The lane deliberately needs no backend:
 
 | Check | Why it exists |
 | --- | --- |
-| `/env.json` returns JSON with all five contract keys | A missing or renamed key silently disables backend access |
+| `/env.json` returns JSON with all six contract keys | A missing or renamed key silently disables backend or intake access |
 | Home renders `main`, has a non-empty title, and shows no `runtime-config-error` marker | Catches a bundle that fails before mounting |
 | Console has no `error` entries on load | Catches failed asset, module and API-origin errors |
 | Clicking Products navigates to `/products` and renders its heading | Catches router and chunk-loading regressions |
@@ -58,12 +58,15 @@ node scripts/load-test.mjs \
 
 | Flag | Meaning |
 | --- | --- |
-| `--url` | Target, `http`/`https`, no embedded credentials (required) |
-| `--concurrency` | Parallel workers, 1–200 (default 10) |
+| `--url` | Target, `https` (or `http` only with `--allow-insecure-local`), no embedded credentials (required) |
+| `--concurrency` | Parallel workers, 1–100 (default 10) |
 | `--duration` | Seconds, 1–300 (default 10) |
 | `--p95` | p95 latency objective in ms (default 1000) |
-| `--max-error-rate` | Maximum ratio of non-2xx/3xx responses (default 0.01) |
+| `--max-error-rate` | Maximum ratio of non-2xx responses (default 0.01) |
 | `--timeout` | Per-request timeout in ms (default 5000) |
+| `--allowed-hosts` | Comma-separated exact host allowlist required for remote targets in hardened runs |
+| `--allow-insecure-local` | Permit `http://` targeting loopback only for local testing |
+| `--max-response-bytes` | Per-response body drain cap in bytes |
 | `--json` | Print only the machine-readable summary |
 
 Exit codes: `0` objectives met, `1` invalid usage, `2` objective breached. A run

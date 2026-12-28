@@ -14,10 +14,19 @@ dist/
 !.env.example
 !.env.sample
 !.env.template
+.dev.vars
+.dev.vars.*
+.npmrc
+.pgpass
+.netrc
+.dfx/
 *.pem
 *.key
 *.p12
 *.pfx
+*.ppk
+*.jks
+*.kdbx
 id_rsa*
 id_ed25519*
 credentials.json
@@ -28,6 +37,13 @@ service-account*.json
 
 # Local export of stored submissions (personal data, never committed)
 intake-export/
+
+# Local backup archives and canister snapshots
+*.sql.gz
+*.sql.gz.sha256
+*.snap
+*.snap.sha256
+*.partial
 
 # Local deployment metadata
 .vercel/

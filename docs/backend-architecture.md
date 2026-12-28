@@ -21,7 +21,7 @@ The intended production topology is Vercel frontend → verified Motoko canister
 | Domain logic | `src/backend/lib/*.mo` | Input normalization, state changes, ordering, deduplication, role decisions, analytics path handling. |
 | API surface | `src/backend/mixins/*.mo` | Public query methods and server-side authorization at every protected method. |
 | State evolution | `src/backend/migrations/` and `mops.toml` | Versioned, upgrade-aware schema/data migrations; stable-state compatibility checks are part of CI. |
-| Contract | `src/frontend/src/declarations/backend.did` and generated TypeScript bindings | Candid interface consumed by the frontend. Regenerate/reconcile after public method or type changes. |
+| Contract | `src/backend/dist/backend.did` and generated TypeScript bindings in `src/frontend/src/declarations/` | Candid interface consumed by the frontend. Regenerate/reconcile after public method or type changes. |
 | Build and smoke verification | `.github/workflows/backend-quality.yml`, `icp.yaml`, `test/pocketic/` | Locked dependencies, Motoko checks, independent build, local network install, public-read and authorization regressions. |
 
 ## 3. Authorization contract
@@ -35,13 +35,13 @@ The backend has a dedicated `admins` map. It is authoritative for Ovanite conten
 | Registered editor | Allowed | Allowed | Allowed | Denied |
 | Configured owner | Allowed | Allowed | Allowed | Allowed |
 
-The policy is enforced inside Motoko methods. The UI is not a security boundary. The owner role is unique and reserved for the one-time bootstrap; normal `addAdmin` and `setAdminRole` operations must never assign `#owner` to a second principal. Owners cannot be demoted or removed.
+The policy is enforced inside Motoko methods. The UI is not a security boundary. The owner role is unique and reserved for the configured operator principal; normal `addAdmin` and `setAdminRole` operations must never assign `#owner` to a second principal. Owner transfer occurs only by changing `ownerPrincipalText` in a reviewed release.
 
 ### Bundled access-control map (not authoritative)
 
-`MixinAuthorization` from `caffeineai-authorization` also contributes `_initialize_access_control`, `_internet_identity_sign_in_start/finish`, `assignCallerUserRole`, `getCallerUserRole` and `isCallerAdmin`. In that dependency, the **first** non-anonymous caller of either initializer becomes `#admin` in its own `userRoles` map, and an `#admin` there may assign roles to anyone. Its state is created by `AccessControl.initState()` in migration `20260918_120000`, so the window exists on a fresh install.
+`MixinAuthorization` from `caffeineai-authorization` contributes `_initialize_access_control`, `_internet_identity_sign_in_start/finish`, `assignCallerUserRole`, `getCallerUserRole` and `isCallerAdmin`. Migration `src/backend/migrations/20261029_150000.mo` sets `adminAssigned = true` and demotes any legacy generic `#admin` entries so the first non-anonymous caller cannot claim the generic `#admin` slot.
 
-That map grants no Ovanite privilege: every privileged method resolves authority from the `admins` map via `lib/admin.mo`, and no application code calls `isCallerAdmin`, `getCallerUserRole`, `hasPermission` or `AccessControl.isAdmin` — the UI gates on the backend's own `getCallerAdmin`. The practical exposure is therefore a misleading signal plus unused stable state, not an authorization bypass. Do not build on those endpoints. Removing the mixin (and its five methods) is the intended end state; it is deferred because it changes the Candid surface and must be validated by the PocketIC lane, which cannot run in an offline sandbox.
+That map grants no Ovanite privilege: every privileged method resolves authority from the `admins` map via `lib/admin.mo`, and no application code calls `isCallerAdmin`, `getCallerUserRole`, `hasPermission` or `AccessControl.isAdmin` — the UI gates on the backend's own `getCallerAdmin`. Do not build on those endpoints.
 
 ### Safe owner bootstrap
 

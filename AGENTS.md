@@ -6,22 +6,39 @@
 
 ## Verified Commands
 
-**Frontend** (run from `src/frontend/`):
+**Frontend** (run from `src/frontend/` or via `pnpm --dir src/frontend`):
 
 - **install**: `pnpm install --prefer-offline`
 - **typecheck**: `pnpm typecheck`
-- **lint fix**: `pnpm fix`
+- **lint / format check**: `pnpm check` (`pnpm fix` to auto-fix)
+- **test**: `pnpm test`
 - **build**: `pnpm build`
 
-**Backend** (run from `src/backend/`):
+**Backend** (run from repo root with `mops` / `caffeine-bindgen` on `PATH`):
 
 - **install**: `mops install`
-- **typecheck**: `mops check --fix`
-- **build**: `mops build`
+- **typecheck**: `mops check backend` (IR checking is enabled in `mops.toml`)
+- **build**: `mops build backend`
+- **parity / migrations / SBOM**: `node scripts/verify-backend-contract-parity.mjs`, `node scripts/check-backend-migrations.mjs`, `node scripts/generate-backend-sbom.mjs --check`
+- **PocketIC tests**: `node test/pocketic/run-backend-lane.mjs`
 
-**Backend and frontend integration** (run from root):
+**Intake service** (run from repo root):
 
-- **generate bindings**: `pnpm bindgen` This step is necessary to ensure the frontend can call the backend methods.
+- **test**: `node --test services/intake/test/*.test.mjs`
+
+**Participant portal** (run from `apps/participant-portal/` or via `pnpm --dir apps/participant-portal`):
+
+- **typecheck**: `pnpm check`
+- **test**: `pnpm test`
+- **build**: `pnpm build`
+
+**Repository scripts & gates** (run from root):
+
+- **generate bindings**: `pnpm bindgen` (required after changing Motoko public methods; run `node scripts/normalize-generated-candid-options.mjs` if needed)
+- **script tests**: `node --test scripts/*.test.mjs`
+- **secret scan**: `node scripts/scan-secrets.mjs`
+- **preflight self-test**: `node scripts/preflight-production.mjs --self-test`
+- **portal migrations check**: `node scripts/check-portal-migrations.mjs`
 
 ## Head Metadata (SEO and Link Previews)
 

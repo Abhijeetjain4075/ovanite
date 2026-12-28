@@ -6,7 +6,16 @@
 /src/backend/lib/ @Abhijeetjain4075
 /src/backend/mixins/ @Abhijeetjain4075
 /.github/workflows/ @Abhijeetjain4075
+/.github/assessment/ @Abhijeetjain4075
+/.github/CODEOWNERS @Abhijeetjain4075
+/services/intake/ @Abhijeetjain4075
+/scripts/ @Abhijeetjain4075
 /apps/participant-portal/server/ @Abhijeetjain4075
 /apps/participant-portal/drizzle/ @Abhijeetjain4075
 /docs/backend-deployment-audit.md @Abhijeetjain4075
 /src/frontend/scripts/ @Abhijeetjain4075
+/package.json @Abhijeetjain4075
+/pnpm-lock.yaml @Abhijeetjain4075
+/mops.toml @Abhijeetjain4075
+/mops.lock @Abhijeetjain4075
+

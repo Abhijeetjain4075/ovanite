@@ -1,11 +1,14 @@
+# Legacy Caffeine workspace manifest retained for tooling compatibility.
+# Independent ICP deployments use icp.yaml and mops.toml as the canonical config.
 manifest_version = "0.1.0"
 
 [project]
-id = "my-app"
-name = "my-app"
+id = "ovanite"
+name = "ovanite"
 
 [workspace]
 include = ["src/**"]
 
 [canisters.frontend]
 depends_on = ["backend"]
+

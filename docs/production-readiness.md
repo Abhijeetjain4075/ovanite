@@ -10,31 +10,31 @@ that a service is deployed, financed, monitored or lawful.
 
 | Area | Status | Evidence |
 | --- | --- | --- |
-| Backend type checking, lint, stable-state compatibility | Ready | `mops check backend` in the backend quality workflow |
-| Backend contract parity (DID ↔ generated IDL ↔ actor wrapper, names and query/update modes) | Ready | `scripts/verify-backend-contract-parity.mjs` |
-| Backend authorization behaviour (owner, editor, viewer, OQL leakage, link sanitization) | Ready | Disposable local ICP network steps in the backend quality workflow |
+| Backend type checking, lint, stable-state compatibility | Ready (IR checks enabled) | `mops check backend` (no `-no-check-ir`), `mops build backend`, and PocketIC 15.0.0 (`test/pocketic/backend.test.ts`); note upstream `caffeineai-object-storage@0.1.2` findings in `docs/backend-deployment-audit.md` |
+| Backend contract parity (DID ↔ generated IDL ↔ actor wrapper, names and query/update modes) | Ready | `scripts/verify-backend-contract-parity.mjs` (48 Candid methods, enum/variant parity verified) |
+| Backend authorization behaviour (owner, editor, viewer, OQL leakage, link sanitization) | Ready | Live PocketIC 15.0.0 negative/positive suite (`11/11` tests) plus disposable local ICP network lane |
 | Backend deployment to a real network | **Not done** | No funded canister; `ownerPrincipalText` is still `null` |
-| Frontend typecheck, lint, unit tests, production build | Ready | Frontend quality workflow |
-| Frontend runtime configuration fails loudly | Ready | `src/frontend/src/lib/runtimeConfig*.ts`, console error + visible panel on a deployed origin |
+| Frontend typecheck, lint, unit tests, production build | Ready | `src/frontend` `typecheck`, `biome check src`, `vitest` (217 tests), `node --test` (22 tests), and `vite build` pass; `vercel.json` valid JSON with security headers |
+| Frontend runtime configuration fails loudly | Ready | `src/frontend/src/lib/runtimeConfig*.ts`, console error + visible panel on a deployed origin; `intake_api_origin` defaults only on `VERCEL_ENV=production` |
 | Frontend deployability gate | Ready | `node src/frontend/scripts/verify-runtime-config.mjs` (release gates workflow verifies both refusal and acceptance) |
 | Frontend SEO, GEO, AEO metadata | Ready (technical); rankings are owner/measured | Per-route canonical/robots/Open Graph/Twitter metadata, first-party 1200×630 share image, `Organization`/`WebSite`/`FAQPage`/`BreadcrumbList` JSON-LD, canonical sitemap, robots, and `llms.txt` materialized from `PUBLIC_ORIGIN` — `PageMeta`, `Breadcrumbs`, `prepare-public-assets.mjs` and tests. Ranking #1 on any platform cannot be guaranteed from code; it depends on indexing, content, links, and measurement |
 | Production preflight (owner principal, canister id, backend host, portal secrets) | Ready and armed | `node scripts/preflight-production.mjs --self-test` |
-| Participant portal typecheck, unit tests, build | Ready | `pnpm check`, `pnpm test` (164 tests), and `pnpm build` pass locally with locked dependencies (Node 24, pnpm 10.18.0); enforced by the participant portal quality workflow |
+| Participant portal typecheck, unit tests, build | Ready (hardened) | `pnpm check`, `pnpm test` (164 tests), and `pnpm build` pass with dead template code removed and previously flagged HIGH CVEs eliminated (`mysql2@3.27.0`, unused `streamdown`/`dompurify`/`parse5` removed) |
 | Portal assessment stale-run recovery and operator controls | Ready | `server/portal/assessmentRecovery.ts`, recovery/cancel procedures and admin UI controls; `assessmentRecovery.test.ts`; exact activation steps below |
-| Isolated Opengrep/Gitleaks candidate pass | Ready (workflow) | `.github/workflows/candidate-static-assessment.yml` `deep-pattern-scan` job; pinned Opengrep `2.2.0` with trusted `.github/assessment/opengrep-rules.yml`, checksum-verified Gitleaks `8.30.1`, no callback secret, sanitized findings only |
+| Isolated Opengrep/Gitleaks candidate pass | Ready (workflow) | `.github/workflows/candidate-static-assessment.yml` `deep-pattern-scan` job; SHA-256-verified Opengrep `2.2.0` and Gitleaks `8.30.1` with trusted `.github/assessment/opengrep-rules.yml`, candidate ignore-file deletion, no callback secret, sanitized findings only |
 | Portal API rate limiting (in-process defence-in-depth) | Ready (code) | `server/_core/rateLimit.ts` covers every `/api/` surface with bounded sliding windows; unit and HTTP tests; persistent edge/gateway limit is owner-only below |
-| Dependency, secret and configuration scanning | Ready | `security.yml`, Trivy `vuln,secret,misconfig` for all three trees, HIGH/CRITICAL, `ignore-unfixed` |
+| Dependency, secret and configuration scanning | Ready | `security.yml`, Trivy `vuln,secret,misconfig` for all six trees (`root`, `frontend`, `backend`, `participant-portal`, `intake`, `scripts`), HIGH/CRITICAL, `ignore-unfixed` |
 | Repository secret and forbidden-path scan (tracked, history, credential shapes) | Ready | `security.yml` `secret-scan` job runs `scripts/scan-secrets.mjs` over full git history and its tests |
-| Intake service (forms and careers) | Deployed; mirror inactive | Production site `ovanite-intake-gn5iks.freebuff.site` with `DB`, `FILES`, `INTAKE_ADMIN_TOKEN`, `RATE_SALT`. `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are not set yet; see "Intake Supabase mirror secrets" below |
-| SBOM | Ready | CycloneDX artefacts for all three trees, weekly rescan |
+| Intake service (forms and careers) | Hardened; mirror inactive in prod | 176/176 tests pass, 18/18 `sites.deploy.json` parity. Dedicated `ADMIN_TOTP_SECRET` required unless `ALLOW_TOKEN_DERIVED_TOTP=1`. Production site `ovanite-intake-gn5iks.freebuff.site` reports `mirror: not_configured` until `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are set |
+| SBOM | Ready | CycloneDX artefacts for all six trees (plus Mops SBOM for `backend`), weekly rescan |
 | Structured error tracking | Ready (code) | `server/_core/errorTracking.ts`; needs `RELEASE` and optionally `ERROR_WEBHOOK_URL` |
 | Metrics | Ready (code) | `/api/metrics` with bearer token; hidden without `METRICS_TOKEN` |
 | Browser E2E smoke | Ready | `src/frontend/e2e/smoke.spec.ts` against `vite preview` |
-| Load test harness | Ready (harness only) | `scripts/load-test.mjs`; no target has been measured |
-| Backup and retention | Tooling ready; scheduled backups not armed | `scripts/portal-backup.mjs` dump/verify + `portal-backup.test.mjs`; opt-in `.github/workflows/portal-backup.yml`; procedure in `docs/operations/backup-and-retention.md`. No production dump or destination exists yet |
-| Alerting | Code and workflow ready; not armed | `scripts/check-portal-alerts.mjs` + `check-portal-alerts.test.mjs`; scheduled `.github/workflows/portal-alerting.yml`; thresholds in `docs/operations/observability.md`. Owner must set variables/secrets below and provision a portal to monitor |
+| Load test harness | Ready (harness only) | `scripts/load-test.mjs` blocks private/loopback/metadata IPs (including IPv4-mapped/hex/octal/decimal encodings); no target has been measured |
+| Backup and retention | Tooling ready; scheduled backups skipped/unarmed | `scripts/portal-backup.mjs` dump/verify + `portal-backup.test.mjs`; opt-in `.github/workflows/portal-backup.yml` (workflow currently reports `success` with both backup jobs skipped until secrets/vars are configured) |
+| Alerting | Code and workflow ready; skipped/unarmed | `scripts/check-portal-alerts.mjs` + `check-portal-alerts.test.mjs`; scheduled `.github/workflows/portal-alerting.yml` (skipped until variables/secrets and a live portal exist) |
 | Legal copy | **Not done** | `privacyBody` / `termsBody` still seed `null` |
-| Branch protection, secret scanning at the org level, owner-only approvals | **Not done** | Repository settings, not code |
+| Branch protection, Dependabot, stale workflows & legacy branches | **Not done** | Repository settings/history (outside code): enable `main` protection and Dependabot, delete 3 stale active workflows (`motoko-backend-quality.yml`, `ovanite-frontend-quality.yml`, `participant-portal-dependency-refresh.yml`), and prune 38 legacy branches containing `ovanite_repository_audit.pdf` |
 | Production deployment | **Not done** | Blocked on owner inputs below |
 
 ## Gates and what they refuse

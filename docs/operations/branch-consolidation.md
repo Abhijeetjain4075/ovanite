@@ -21,7 +21,10 @@ with evidence instead of intuition:
 
 A branch is disposable when it is `noop`, when its ratio is `1.00`, or when the
 commits it holds are ancestors of `main`. Anything else needs a human read of the
-listed misses — the audit prints them.
+listed misses — the audit prints them. Branches sharing no merge-base with
+`HEAD` (unrelated histories, such as the legacy export root `37aae2fd` carrying
+`ovanite_repository_audit.pdf` and `.old/src/backend/dist/backend.most`) are
+handled safely and flagged for owner review rather than aborting the script.
 
 ## Audit — 2026-11-25
 
@@ -47,7 +50,8 @@ Spot-checks for the mid-ratio branches, because a ratio alone is not proof:
   now validates every URL field with `field # " must use HTTPS"`, and
   `src/frontend/src/lib/productImageUrl.ts` exists.
 - `feature/participant-portal-integration` (0.88) — `/participants/submit` is a
-  real route rendering `SubmitProject`, whose intake is live; the branch predates
+  real route rendering `SubmitProject` (which submits to the intake service when
+  configured, and otherwise stays closed with policy copy); the branch predates
   the intake service and its placeholder copy is gone on purpose.
 - `fix/vercel-spa-routing-and-backend-gate` (0.09) — `src/frontend/vercel.json`
   already exists and its rewrite is stricter: it excludes `assets/`,
@@ -73,8 +77,8 @@ set is green:
 node scripts/audit-branches.mjs            # re-confirm nothing is unique first
 ```
 
-Then remove the branches the audit prints as `noop` or `1.00` (18 of them, listed
-here so the command is copy-pasteable; the audit is still the authority):
+Then remove the branches the audit prints as `noop` or `1.00` (17 listed below;
+re-run the audit to confirm current branches before deleting):
 
 ```bash
 git push origin --delete \
@@ -97,11 +101,12 @@ git push origin --delete \
   test/owner-bootstrap-negative-path-regressions
 ```
 
-The remaining 18 branches sit at ratios between 0.69 and 0.99. Read the misses
-the audit prints for each one before deleting it: when every miss is a line
-`main` rewrote (for example `useInternetIdentity()` becoming `useIdentity()` under
-the backend capability gate), the branch is history and can go; the three
-decision branches and `freebuff/*` (the active working branch) stay regardless.
+The remaining branches sit below `1.00`. Read the misses the audit prints for
+each one before deleting it: when every miss is a line `main` rewrote (for
+example `useInternetIdentity()` becoming `useIdentity()` under the backend
+capability gate), the branch is history and can go; the three decision branches
+and any active working branch (such as `fix-ovanite-antigravity-2026-12-28` or
+`freebuff/*` if still in use) stay regardless.
 
 ## Keeping it clean
 

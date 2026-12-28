@@ -3,13 +3,16 @@ name: Portal and intake backups
 # Scheduled logical backups are opt-in because they need production credentials
 # and an owner-supplied private destination. Set repository variables:
 #   OVANITE_PORTAL_BACKUP_ENABLED=true, OVANITE_INTAKE_BACKUP_ENABLED=true
-#   OVANITE_BACKUP_S3_BUCKET, OVANITE_BACKUP_S3_PREFIX (default ovanite-backups)
-#   OVANITE_BACKUP_AWS_REGION
+#   OVANITE_BACKUP_S3_BUCKET, OVANITE_BACKUP_S3_PREFIX (base prefix, default ovanite-backups; appends /portal and /intake)
+#   OVANITE_BACKUP_AWS_REGION, optional OVANITE_BACKUP_SSE_KMS_KEY_ID
 # and secrets:
 #   OVANITE_PORTAL_DATABASE_URL, INTAKE_ADMIN_TOKEN (only if enabled)
 #   OVANITE_BACKUP_AWS_ACCESS_KEY_ID, OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY
-# The S3 bucket must be private, encrypted, versioned, and have a 90-day
-# lifecycle rule. No backup archive is uploaded as a GitHub artifact.
+# The S3 bucket must be private, encrypted (defaults to SSE-S3 AES256; set
+# OVANITE_BACKUP_SSE_KMS_KEY_ID to use SSE-KMS with a dedicated CMK, and
+# optionally add client-side age/gpg encryption before upload if your threat model
+# requires zero-trust bucket storage), versioned, and have a 90-day lifecycle
+# rule. No backup archive is uploaded as a GitHub artifact.
 #
 # Scheduled workflows are disabled after 60 days without a commit in a public
 # repository; re-enable from the Actions tab if that ever happens.
@@ -42,6 +45,17 @@ jobs:
           node-version: 22
       - name: Run backup and alert script tests
         run: node --test scripts/portal-backup.test.mjs scripts/check-portal-alerts.test.mjs
+      - name: Warn when scheduled backups are disabled
+        env:
+          PORTAL_ENABLED: ${{ vars.OVANITE_PORTAL_BACKUP_ENABLED }}
+          INTAKE_ENABLED: ${{ vars.OVANITE_INTAKE_BACKUP_ENABLED }}
+        run: |
+          if [ "${PORTAL_ENABLED:-}" != "true" ]; then
+            echo "::warning title=Portal backup disabled::OVANITE_PORTAL_BACKUP_ENABLED is not 'true'; no live portal MySQL backup ran."
+          fi
+          if [ "${INTAKE_ENABLED:-}" != "true" ]; then
+            echo "::warning title=Intake backup disabled::OVANITE_INTAKE_BACKUP_ENABLED is not 'true'; no live intake export backup ran."
+          fi
 
   portal-logical-backup:
     name: Dump and upload portal MySQL backup
@@ -50,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      OVANITE_BACKUP_S3_PREFIX: ${{ vars.OVANITE_BACKUP_S3_PREFIX || 'ovanite-backups/portal' }}
+      RAW_BACKUP_S3_PREFIX: ${{ vars.OVANITE_BACKUP_S3_PREFIX || 'ovanite-backups' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,13 +95,28 @@ jobs:
         run: |
           set -euo pipefail
           : "${BACKUP_BUCKET:?Set repository variable OVANITE_BACKUP_S3_BUCKET}"
+          : "${AWS_DEFAULT_REGION:?Set repository variable OVANITE_BACKUP_AWS_REGION}"
           : "${AWS_ACCESS_KEY_ID:?Set repository secret OVANITE_BACKUP_AWS_ACCESS_KEY_ID}"
           : "${AWS_SECRET_ACCESS_KEY:?Set repository secret OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY}"
+          base_prefix="${RAW_BACKUP_S3_PREFIX%/}"
+          case "$base_prefix" in
+            ""|.|/*|*..*|*//*|./*|*/./*|*/.|*[[:space:]]*|*[[:cntrl:]]*)
+              echo "Invalid OVANITE_BACKUP_S3_PREFIX: must be relative, non-empty, and contain no '.', '..', '//', whitespace, or control chars." >&2
+              exit 1
+              ;;
+          esac
+          prefix="${base_prefix}/portal"
           name="$(basename "$BACKUP_FILE")"
-          key="$OVANITE_BACKUP_S3_PREFIX/$name"
+          key="${prefix}/${name}"
           expected="$(sha256sum "$BACKUP_FILE" | cut -d' ' -f1)"
-          aws s3 cp "$BACKUP_FILE" "s3://$BACKUP_BUCKET/$key" --sse AES256 --only-show-errors
-          aws s3 cp "$BACKUP_FILE.sha256" "s3://$BACKUP_BUCKET/$key.sha256" --sse AES256 --only-show-errors
+          sse_args=(--sse AES256)
+          if [ -n "${OVANITE_BACKUP_SSE_KMS_KEY_ID:-}" ]; then
+            sse_args=(--sse aws:kms --sse-kms-key-id "$OVANITE_BACKUP_SSE_KMS_KEY_ID")
+          fi
+          # Optional client-side encryption hook: encrypt BACKUP_FILE with age/gpg before upload
+          # if your compliance regime requires zero-trust object storage beyond SSE-KMS/SSE-S3.
+          aws s3 cp "$BACKUP_FILE" "s3://$BACKUP_BUCKET/$key" "${sse_args[@]}" --only-show-errors
+          aws s3 cp "$BACKUP_FILE.sha256" "s3://$BACKUP_BUCKET/$key.sha256" "${sse_args[@]}" --only-show-errors
           remote="$(aws s3 cp "s3://$BACKUP_BUCKET/$key" - | sha256sum | cut -d' ' -f1)"
           if [ "$remote" != "$expected" ]; then
             echo "Uploaded backup checksum mismatch" >&2
@@ -105,7 +134,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      OVANITE_BACKUP_S3_PREFIX: ${{ vars.OVANITE_BACKUP_S3_PREFIX || 'ovanite-backups/intake' }}
+      RAW_BACKUP_S3_PREFIX: ${{ vars.OVANITE_BACKUP_S3_PREFIX || 'ovanite-backups' }}
+      OVANITE_BACKUP_SSE_KMS_KEY_ID: ${{ vars.OVANITE_BACKUP_SSE_KMS_KEY_ID }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,13 +168,28 @@ jobs:
         run: |
           set -euo pipefail
           : "${BACKUP_BUCKET:?Set repository variable OVANITE_BACKUP_S3_BUCKET}"
+          : "${AWS_DEFAULT_REGION:?Set repository variable OVANITE_BACKUP_AWS_REGION}"
           : "${AWS_ACCESS_KEY_ID:?Set repository secret OVANITE_BACKUP_AWS_ACCESS_KEY_ID}"
           : "${AWS_SECRET_ACCESS_KEY:?Set repository secret OVANITE_BACKUP_AWS_SECRET_ACCESS_KEY}"
+          base_prefix="${RAW_BACKUP_S3_PREFIX%/}"
+          case "$base_prefix" in
+            ""|.|/*|*..*|*//*|./*|*/./*|*/.|*[[:space:]]*|*[[:cntrl:]]*)
+              echo "Invalid OVANITE_BACKUP_S3_PREFIX: must be relative, non-empty, and contain no '.', '..', '//', whitespace, or control chars." >&2
+              exit 1
+              ;;
+          esac
+          prefix="${base_prefix}/intake"
           name="$(basename "$INTAKE_ARCHIVE")"
-          key="$OVANITE_BACKUP_S3_PREFIX/$name"
+          key="${prefix}/${name}"
           expected="$(sha256sum "$INTAKE_ARCHIVE" | cut -d' ' -f1)"
-          aws s3 cp "$INTAKE_ARCHIVE" "s3://$BACKUP_BUCKET/$key" --sse AES256 --only-show-errors
-          aws s3 cp "$INTAKE_ARCHIVE.sha256" "s3://$BACKUP_BUCKET/$key.sha256" --sse AES256 --only-show-errors
+          sse_args=(--sse AES256)
+          if [ -n "${OVANITE_BACKUP_SSE_KMS_KEY_ID:-}" ]; then
+            sse_args=(--sse aws:kms --sse-kms-key-id "$OVANITE_BACKUP_SSE_KMS_KEY_ID")
+          fi
+          # Optional client-side encryption hook: encrypt INTAKE_ARCHIVE with age/gpg before upload
+          # if your compliance regime requires zero-trust object storage beyond SSE-KMS/SSE-S3.
+          aws s3 cp "$INTAKE_ARCHIVE" "s3://$BACKUP_BUCKET/$key" "${sse_args[@]}" --only-show-errors
+          aws s3 cp "$INTAKE_ARCHIVE.sha256" "s3://$BACKUP_BUCKET/$key.sha256" "${sse_args[@]}" --only-show-errors
           remote="$(aws s3 cp "s3://$BACKUP_BUCKET/$key" - | sha256sum | cut -d' ' -f1)"
           if [ "$remote" != "$expected" ]; then
             echo "Uploaded intake backup checksum mismatch" >&2
@@ -154,3 +199,4 @@ jobs:
       - name: Remove local personal data
         if: always()
         run: rm -rf "$RUNNER_TEMP/intake-export" "$RUNNER_TEMP"/intake-export-*.tar.gz "$RUNNER_TEMP"/intake-export-*.tar.gz.sha256
+

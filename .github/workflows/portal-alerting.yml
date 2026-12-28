@@ -43,3 +43,14 @@ jobs:
           PORTAL_METRICS_TOKEN: ${{ secrets.OVANITE_PORTAL_METRICS_TOKEN }}
           ALERT_WEBHOOK_URL: ${{ secrets.OVANITE_ALERT_WEBHOOK_URL }}
         run: node scripts/check-portal-alerts.mjs
+
+  misconfigured:
+    name: Flag missing portal alerting URL
+    if: vars.OVANITE_PORTAL_ALERTING_ENABLED == 'true' && vars.OVANITE_PORTAL_BASE_URL == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Fail on missing OVANITE_PORTAL_BASE_URL
+        run: |
+          echo "OVANITE_PORTAL_ALERTING_ENABLED is true but OVANITE_PORTAL_BASE_URL is empty." >&2
+          exit 1

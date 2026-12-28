@@ -1,5 +1,7 @@
 # Participant Portal Native Integration Plan
 
+> **Status note (2026-12-28):** `apps/participant-portal/` remains in the repository as an actively hardened reference/deployment candidate (dead template files removed, known HIGH dependency vulnerabilities resolved, client/server controls tightened). Architectural consolidation into a single Motoko canister vs. separate Express/MySQL deployment remains an open product decision; see [`docs/production-readiness.md`](./production-readiness.md).
+
 Status: engineering design. This pull request adds a public overview page and a native-integration plan only; the participant submission runtime is not implemented or open.
 
 ## Decision
