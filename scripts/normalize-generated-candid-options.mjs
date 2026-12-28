@@ -20,7 +20,7 @@ const STRICT_NULL_OPT_CHECK =
   /\breturn value === null \? candid_none\(\) : candid_some\(/g;
 const SUBMISSION_STATUS_NEW_MEMBER = /\bSubmissionStatus\.new\b/g;
 const SUBMISSION_STATUS_HELPER =
-  /(function to_candid_variant_[A-Za-z0-9_]*\([^)]*\bvalue\s*:\s*SubmissionStatus\b[^)]*\)[^{]*\{[\s\S]*?\}\s*\{)([\s\S]*?)(\n\})/g;
+  /(function to_candid_variant_[A-Za-z0-9_]*\((?:[^()]|\([^()]*\))*\bvalue\s*:\s*SubmissionStatus\b(?:[^()]|\([^()]*\))*\)\s*:\s*\{[^}]*\}(?:\s*\|\s*\{[^}]*\})*\s*\{)([\s\S]*?)(\n\})/g;
 
 function findMatchingParen(source, openParenIndex) {
   let depth = 0;

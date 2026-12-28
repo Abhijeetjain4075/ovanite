@@ -98,3 +98,28 @@ test("normalization is idempotent", () => {
   assert.equal(twice.replacements, 0);
   assert.equal(twice.content, once.content);
 });
+
+test("matches real bindgen signatures containing nested callback parentheses", () => {
+  const source = [
+    "function to_candid_variant_n61(_uploadFile: (file: ExternalBlob) => Promise<Uint8Array>, _downloadFile: (file: Uint8Array) => Promise<ExternalBlob>, value: SubmissionStatus): {",
+    "    new: null;",
+    "} | {",
+    "    handled: null;",
+    "} | {",
+    "    read: null;",
+    "} {",
+    "    return value == SubmissionStatus.new_ ? {",
+    "        new_: null",
+    "    } : value == SubmissionStatus.handled ? {",
+    "        handled: null",
+    "    } : value == SubmissionStatus.read ? {",
+    "        read: null",
+    "    } : value;",
+    "}",
+  ].join("\n");
+  const result = normalizeOptionalCandidValues(source);
+
+  assert.equal(result.replacements, 1);
+  assert.match(result.content, /\{\s*new: null\s*\}/);
+  assert.ok(!result.content.includes("new_: null"));
+});
