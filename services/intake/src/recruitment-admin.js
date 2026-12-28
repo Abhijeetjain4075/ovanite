@@ -16,19 +16,23 @@
  *   - every consequential action appends a hash-chained audit event.
  */
 import { SESSION_COOKIE } from "./admin.js";
-import { readBoundedJson } from "./body.js";
+import { mediaTypeOf, readBoundedJson } from "./body.js";
 import { constantTimeEqual } from "./core.js";
 import {
+  clientAddressFrom,
   recordRateFailure,
   releaseRateSlot,
   reserveRateSlot,
   retryAfterSeconds,
 } from "./rate-limit.js";
 import {
+  ADJUDICATION_OUTCOMES,
+  ADJUDICATION_PERMITTING_OUTCOMES,
   APPLICATION_STATUSES,
   APPLICATION_TRANSITIONS,
   ASSESSMENT_ROUTES,
   GATE_STATUSES,
+  GATE_TRANSITIONS,
   RUN_TRANSITIONS,
   STAGE_LABELS,
   TRANSITION_PERMISSIONS,
@@ -121,12 +125,10 @@ function sessionCookie(token, maxAgeSeconds) {
   return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeSeconds}`;
 }
 
-function requestAddress(request) {
-  return (
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown"
-  );
+function requestAddress(request, deps) {
+  return clientAddressFrom(request, {
+    trustForwardedFor: deps?.trustForwardedFor === true,
+  });
 }
 
 function requireAdminOrigin(request) {
@@ -142,8 +144,7 @@ function requireAdminOrigin(request) {
 }
 
 async function readJsonBody(request, maxBytes = MAX_JSON_BYTES) {
-  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  if (!contentType.includes("application/json")) {
+  if (mediaTypeOf(request.headers.get("content-type")) !== "application/json") {
     return { error: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
   const bounded = await readBoundedJson(request, maxBytes);
@@ -301,6 +302,9 @@ function validateVacancyBody(body) {
   text("compensationNote", 0, 500, false);
   values.compensationNote = values.compensationNote ?? null;
   values.compensationConfirmed = body.compensationConfirmed === true;
+  if (values.compensationConfirmed && values.compensationAmount === null) {
+    fields.compensationAmount = "Set a compensation amount before confirming compensation.";
+  }
 
   for (const [name, max] of [
     ["employmentType", 100],
@@ -341,6 +345,9 @@ function slugify(title) {
 function findFreshAdjudication({ adjudications, cards, gates }) {
   if (!Array.isArray(adjudications) || adjudications.length === 0) return null;
   const activeIds = new Set(cards.map((card) => card.id));
+  const unresolvedGateIds = new Set(
+    gates.filter((gate) => gate.status === "confirmed" || gate.status === "open").map((gate) => gate.id),
+  );
   const evidenceTimes = [
     ...cards.map((card) => Date.parse(card.createdAt ?? card.submittedAt ?? "")),
     ...gates.map((gate) => Date.parse(gate.updatedAt ?? gate.createdAt ?? "")),
@@ -351,14 +358,34 @@ function findFreshAdjudication({ adjudications, cards, gates }) {
   );
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const adjudication = ordered[index];
+    const outcome = String(adjudication.outcome ?? "").toLowerCase();
+    // Only permitting outcomes can clear confirmed/open gates or flags for hire/offer decisions.
+    if (!ADJUDICATION_PERMITTING_OUTCOMES.has(outcome)) continue;
     const createdAt = Date.parse(adjudication.createdAt);
-    if (!Number.isFinite(createdAt) || createdAt <= latestEvidenceAt) break;
-    const resolved = new Set(adjudication.resolvedScorecardIds ?? []);
+    const hasGateList = Array.isArray(adjudication.resolvedGateIds);
+    // Allow same-millisecond adjudications only when explicit gate IDs are recorded.
+    if (
+      !Number.isFinite(createdAt) ||
+      createdAt < latestEvidenceAt ||
+      (createdAt === latestEvidenceAt && !hasGateList)
+    ) {
+      break;
+    }
+    const resolvedCards = new Set(adjudication.resolvedScorecardIds ?? []);
     let coversAll = true;
     for (const id of activeIds) {
-      if (!resolved.has(id)) {
+      if (!resolvedCards.has(id)) {
         coversAll = false;
         break;
+      }
+    }
+    if (coversAll && unresolvedGateIds.size > 0 && hasGateList) {
+      const resolvedGates = new Set(adjudication.resolvedGateIds);
+      for (const id of unresolvedGateIds) {
+        if (!resolvedGates.has(id)) {
+          coversAll = false;
+          break;
+        }
       }
     }
     if (coversAll) return adjudication;
@@ -375,6 +402,7 @@ async function evaluateApplicationRuns(rec, applicationId) {
   const runs = await rec.listRunsByApplication(applicationId);
   let primary = null;
   const unresolvedConfirmed = [];
+  const unresolvedOpen = [];
   const unresolvedRunFlags = [];
   for (const run of runs) {
     if (run.status === "cancelled") continue;
@@ -382,9 +410,20 @@ async function evaluateApplicationRuns(rec, applicationId) {
     const gates = await rec.listGates(run.id);
     const adjudications = await rec.listAdjudications(run.id);
     const confirmed = gates.filter((gate) => gate.status === "confirmed");
+    const open = gates.filter((gate) => gate.status === "open");
     const adjudication = findFreshAdjudication({ adjudications, cards, gates });
     if (confirmed.length > 0 && !adjudication) {
       unresolvedConfirmed.push(...confirmed);
+    }
+    if (open.length > 0 && !adjudication) {
+      unresolvedOpen.push(...open);
+      for (const gate of open) {
+        unresolvedRunFlags.push({
+          code: "open_critical_gate",
+          gate: gate.code,
+          detail: `Critical gate ${gate.code} is still open and must be resolved before hiring decisions.`,
+        });
+      }
     }
     if (cards.length === 0) continue;
     const rubric = await rec.findRubricById(run.rubricVersionId);
@@ -401,13 +440,14 @@ async function evaluateApplicationRuns(rec, applicationId) {
     }
   }
   if (!primary) {
-    if (unresolvedConfirmed.length > 0) {
+    if (unresolvedConfirmed.length > 0 || unresolvedOpen.length > 0) {
       return {
         run: null,
         cards: [],
-        gates: unresolvedConfirmed,
+        gates: [...unresolvedConfirmed, ...unresolvedOpen],
         confirmed: unresolvedConfirmed,
         unresolvedConfirmed,
+        unresolvedOpen,
         unresolvedRunFlags,
         summary: { requiresAdjudication: true, flags: unresolvedRunFlags },
         adjudication: null,
@@ -418,6 +458,7 @@ async function evaluateApplicationRuns(rec, applicationId) {
   return {
     ...primary,
     unresolvedConfirmed,
+    unresolvedOpen,
     unresolvedRunFlags,
   };
 }
@@ -432,6 +473,16 @@ function decisionBlock(evaluated) {
           ok: false,
           error: "critical_gate_confirmed",
           gates: evaluated.unresolvedConfirmed.map((gate) => gate.code),
+        },
+      };
+    }
+    if (evaluated?.unresolvedRunFlags?.length > 0) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: "adjudication_required",
+          flags: evaluated.unresolvedRunFlags.map((flag) => flag.code),
         },
       };
     }
@@ -995,8 +1046,8 @@ async function handleApplications(request, deps, url, segments) {
       return json(400, { ok: false, error: "invalid_vacancy" });
     }
     const q = cleanString(url.searchParams.get("q")).slice(0, 100);
-    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
-    const offset = Math.min(1_000_000, Math.max(0, Number(url.searchParams.get("offset") ?? 0) || 0));
+    const limit = Math.min(200, Math.max(1, Math.trunc(Number(url.searchParams.get("limit") ?? 50) || 50)));
+    const offset = Math.min(1_000_000, Math.max(0, Math.trunc(Number(url.searchParams.get("offset") ?? 0) || 0)));
     const listed = await deps.rec.listApplications({
       status: status || undefined,
       vacancyId: vacancyId || undefined,
@@ -1071,7 +1122,13 @@ async function handleApplications(request, deps, url, segments) {
         allowed,
       });
     }
-    const needed = TRANSITION_PERMISSIONS[target] ?? "application:transition";
+    if (["offer", "offer_accepted", "offer_declined"].includes(target)) {
+      return json(409, { ok: false, error: "use_offers_endpoint" });
+    }
+    const needed =
+      application.status === "hold" && target !== "withdrawn"
+        ? "application:decision"
+        : (TRANSITION_PERMISSIONS[target] ?? "application:transition");
     if (!hasPermission(auth.actor.role, needed)) {
       return json(403, { ok: false, error: "forbidden" });
     }
@@ -1313,7 +1370,7 @@ async function handleApplications(request, deps, url, segments) {
     });
     await audit(deps, auth.actor, "decision_recorded", "application", application.reference, {
       recommendation,
-      runId: evaluated.run.id,
+      runId: evaluated.run?.id ?? null,
     });
     return json(201, {
       ok: true,
@@ -1516,6 +1573,20 @@ async function handleRuns(request, deps, segments) {
         from: run.status,
         allowed: RUN_TRANSITIONS[run.status] ?? [],
       });
+    }
+    if (target === "cancelled") {
+      const gates = await deps.rec.listGates(runId);
+      const activeGates = gates.filter((g) => g.status === "open" || g.status === "confirmed");
+      if (activeGates.length > 0 && !auth.actor.isOwner) {
+        return json(403, { ok: false, error: "forbidden" });
+      }
+      if (activeGates.length > 0) {
+        return json(409, {
+          ok: false,
+          error: "active_gates_present",
+          gates: activeGates.map((g) => g.code),
+        });
+      }
     }
     const nowIso = new Date(deps.now).toISOString();
     const fields = { status: target };
@@ -1769,23 +1840,13 @@ async function handleRuns(request, deps, segments) {
         return json(400, { ok: false, error: "invalid_adjudicator" });
       }
     }
-    const allowedOutcomes = new Set([
-      "reviewed",
-      "proceed",
-      "progress_with_conditions",
-      "advance",
-      "hold",
-      "re_evaluate",
-      "remand",
-      "reject",
-      "no_hire",
-      "hire",
-    ]);
+    const allowedOutcomes = new Set(ADJUDICATION_OUTCOMES);
     const outcome = cleanString(read.body.outcome).toLowerCase();
     if (!allowedOutcomes.has(outcome)) {
       return json(400, { ok: false, error: "invalid_outcome" });
     }
     const active = await deps.rec.listScorecards(runId, { activeOnly: true });
+    const runGates = await deps.rec.listGates(runId);
     // Independence: someone who scored this run cannot adjudicate it.
     if (active.some((card) => card.reviewerEmail === adjudicatorEmail)) {
       return json(409, { ok: false, error: "adjudicator_conflict" });
@@ -1811,6 +1872,7 @@ async function handleRuns(request, deps, segments) {
       adjudicatorEmail,
       rationale,
       resolvedScorecardIds: active.map((card) => card.id),
+      resolvedGateIds: runGates.filter((g) => g.status === "open" || g.status === "confirmed").map((g) => g.id),
       outcome,
       finalScore,
       createdAt: nowIso,
@@ -1854,14 +1916,21 @@ async function handleGatesUpdate(request, deps, gateId) {
   if (!validateGateStatus(status)) {
     return json(400, { ok: false, error: "invalid_status" });
   }
-  if (
-    !auth.actor.isOwner &&
-    ((gate.status === "confirmed" && (status === "cleared" || status === "dismissed")) ||
-      (gate.status === "cleared" && status === "confirmed"))
-  ) {
+  if (status !== gate.status && !(GATE_TRANSITIONS[gate.status] ?? []).includes(status)) {
+    return json(409, {
+      ok: false,
+      error: "invalid_transition",
+      from: gate.status,
+      allowed: GATE_TRANSITIONS[gate.status] ?? [],
+    });
+  }
+  if (!auth.actor.isOwner && gate.status !== "open" && status !== gate.status) {
     return json(403, { ok: false, error: "forbidden" });
   }
-  const resolutionNote = cleanString(read.body.resolutionNote).slice(0, 2000);
+  const hasResolutionNote = Object.hasOwn(read.body, "resolutionNote");
+  const resolutionNote = hasResolutionNote
+    ? cleanString(read.body.resolutionNote).slice(0, 2000)
+    : cleanString(gate.resolutionNote ?? "").slice(0, 2000);
   if ((status === "cleared" || status === "dismissed") && resolutionNote.length < 10) {
     return json(400, {
       ok: false,
@@ -1870,7 +1939,9 @@ async function handleGatesUpdate(request, deps, gateId) {
     });
   }
   const adjudicationNote = auth.actor.isOwner
-    ? cleanString(read.body.adjudicationNote).slice(0, 2000) || null
+    ? (Object.hasOwn(read.body, "adjudicationNote")
+        ? cleanString(read.body.adjudicationNote).slice(0, 2000) || null
+        : (gate.adjudicationNote ?? null))
     : (gate.adjudicationNote ?? null);
   const nowIso = new Date(deps.now).toISOString();
   const updated = await deps.rec.updateGate(
@@ -2243,7 +2314,7 @@ async function handleReviewerExchange(request, deps) {
   const now = deps.now;
   const windowStart = Math.floor(now / EXCHANGE_LIMIT.windowMs) * EXCHANGE_LIMIT.windowMs;
   const fingerprint = await sha256Hex(
-    `${deps.rateSalt ?? "ovanite-intake"}:reviewer-exchange:${requestAddress(request)}`,
+    `${deps.rateSalt ?? "ovanite-intake"}:reviewer-exchange:${requestAddress(request, deps)}`,
   );
   const bucket = `${fingerprint}:${windowStart}`;
   // Atomic reservation before the token check; released only after a session
@@ -2316,8 +2387,8 @@ async function handleAuditList(request, deps, url) {
   }
   const auth = await authorize(request, deps, "audit:read");
   if (auth.denied) return auth.denied;
-  const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100));
-  const offset = Math.min(1_000_000, Math.max(0, Number(url.searchParams.get("offset") ?? 0) || 0));
+  const limit = Math.min(500, Math.max(1, Math.trunc(Number(url.searchParams.get("limit") ?? 100) || 100)));
+  const offset = Math.min(1_000_000, Math.max(0, Math.trunc(Number(url.searchParams.get("offset") ?? 0) || 0)));
   const events = await deps.rec.listAudit(limit, offset);
   const body = { ok: true, count: events.length, events };
   if (url.searchParams.get("verify") === "1" && typeof deps.rec.verifyAudit === "function") {

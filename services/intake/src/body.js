@@ -55,9 +55,9 @@ export async function readBoundedBytes(request, maxBytes) {
   return { ok: true, bytes };
 }
 
-/** Decodes bytes as UTF-8. */
+/** Decodes bytes as strict UTF-8. */
 export function decodeUtf8(bytes) {
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 /** Reads a bounded JSON body. Returns `{ ok: true, value }` or `{ ok: false, reason }`. */
@@ -71,11 +71,51 @@ export async function readBoundedJson(request, maxBytes) {
   }
 }
 
+function extractMultipartBoundary(contentType) {
+  const match = /boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(String(contentType ?? ""));
+  const value = (match?.[1] ?? match?.[2] ?? "").trim();
+  if (!value || value.length > 200) return null;
+  return `--${value}`;
+}
+
+function countSubarrayOccurrences(haystack, needle, stopAt) {
+  if (needle.length === 0 || haystack.length < needle.length) return 0;
+  let count = 0;
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle[0], pos);
+    if (idx === -1 || idx > haystack.length - needle.length) break;
+    let matched = true;
+    for (let j = 1; j < needle.length; j += 1) {
+      if (haystack[idx + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      count += 1;
+      if (count >= stopAt) return count;
+      pos = idx + needle.length;
+    } else {
+      pos = idx + 1;
+    }
+  }
+  return count;
+}
+
 /**
  * Parses a bounded multipart body without reading the request stream again.
- * Returns `null` when the bytes are not valid form data.
+ * Pre-scans boundary occurrences to bound part count before invoking `formData()`.
+ * Returns `null` when the bytes are not valid form data or exceed `maxParts`.
  */
-export async function parseBoundedFormData(bytes, contentType) {
+export async function parseBoundedFormData(bytes, contentType, { maxParts = 20 } = {}) {
+  const boundary = extractMultipartBoundary(contentType);
+  if (!boundary) return null;
+  const boundaryBytes = new TextEncoder().encode(boundary);
+  // Closing boundary adds one delimiter occurrence.
+  if (countSubarrayOccurrences(bytes, boundaryBytes, maxParts + 2) > maxParts + 1) {
+    return null;
+  }
   try {
     return await new Response(bytes, {
       headers: { "content-type": contentType },

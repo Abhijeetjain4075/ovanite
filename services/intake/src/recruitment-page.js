@@ -966,7 +966,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     });
     if (can("application:decision") && detail.summary.requiresAdjudication) {
       var adjEmail = textInput("adjudicatorEmail", "", "email");
-      var outcome = selectInput("outcome", "reviewed", ["reviewed", "proceed", "progress_with_conditions", "advance", "hold", "re_evaluate", "remand", "reject", "no_hire", "hire"].map(function (v) { return { value: v, label: v }; }));
+      var outcome = selectInput("outcome", "reviewed", ["reviewed", "progress", "progress_with_conditions", "hold", "decline"].map(function (v) { return { value: v, label: v }; }));
       var rationale = textArea("rationale", "", 2);
       var recordAdj = h("button", { type: "button", className: "small", text: "Record adjudication" });
       recordAdj.addEventListener("click", function () {

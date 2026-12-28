@@ -240,6 +240,13 @@ export const CRITICAL_GATE_CODES = [
 
 export const GATE_STATUSES = ["open", "confirmed", "cleared", "dismissed"];
 
+export const GATE_TRANSITIONS = {
+  open: ["confirmed", "cleared", "dismissed"],
+  confirmed: ["cleared", "dismissed"],
+  cleared: ["open", "confirmed"],
+  dismissed: ["open", "confirmed"],
+};
+
 export const ADJUDICATION_OUTCOMES = [
   "reviewed",
   "progress",
@@ -247,6 +254,11 @@ export const ADJUDICATION_OUTCOMES = [
   "hold",
   "decline",
 ];
+
+export const ADJUDICATION_PERMITTING_OUTCOMES = new Set([
+  "progress",
+  "progress_with_conditions",
+]);
 
 /** Which status changes produce a candidate-facing message. */
 export const COMMUNICATION_TEMPLATES = {

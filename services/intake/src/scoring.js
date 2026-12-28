@@ -339,6 +339,13 @@ export function summarizeRun({ scorecards = [], gates = [], rubric = null } = {}
 
   const confirmedGates = gates.filter((gate) => gate.status === "confirmed");
   const openGates = gates.filter((gate) => gate.status === "open");
+  for (const gate of openGates) {
+    flags.push({
+      code: "open_critical_gate",
+      gate: gate.code,
+      detail: `Critical gate ${gate.code} is still open and must be resolved before hiring decisions.`,
+    });
+  }
   const requiresAdjudication = flags.length > 0 || confirmedGates.length > 0 || openGates.length > 0;
 
   return {

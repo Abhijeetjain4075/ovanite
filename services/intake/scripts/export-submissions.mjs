@@ -16,7 +16,7 @@
  * Everything is written mode 0600 inside 0700 folders because submissions are
  * personal data; `intake-export/` is ignored by git and must never be served.
  */
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -64,8 +64,11 @@ export function safeFileName(name) {
     .trim()
     .replace(/[. ]+$/g, "");
   if (!cleaned || cleaned === "." || cleaned === "..") return "attachment";
+  if (cleaned.length > 120) {
+    cleaned = cleaned.slice(cleaned.length - 120).replace(/[. ]+$/g, "") || "attachment";
+  }
   if (WINDOWS_RESERVED_NAME.test(cleaned)) cleaned = `_${cleaned}`;
-  return cleaned.length > 120 ? cleaned.slice(cleaned.length - 120).replace(/[. ]+$/g, "") || "attachment" : cleaned;
+  return cleaned;
 }
 
 function disambiguateFileName(name, usedLower) {
@@ -336,9 +339,25 @@ export async function syncMirror({
 }
 
 async function writePrivateFile(path, data) {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, data, { mode: 0o600 });
-  await chmod(path, 0o600);
+  const parent = dirname(path);
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  const parentInfo = await lstat(parent);
+  if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink()) {
+    throw new Error(`Refusing to write inside non-directory or symlink: "${parent}".`);
+  }
+  const existing = await lstat(path).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error)));
+  if (existing?.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink: "${path}".`);
+  }
+  const tempPath = `${path}.${process.pid}.${Date.now()}.partial`;
+  try {
+    await writeFile(tempPath, data, { mode: 0o600, flag: "wx" });
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, path);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -441,6 +460,11 @@ export async function exportSubmissions({
 
   const root = resolve(outDir);
   await mkdir(root, { recursive: true, mode: 0o700 });
+  const rootInfo = await lstat(root);
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) {
+    throw new Error(`Refusing to export into non-directory or symlink: "${root}".`);
+  }
+  await chmod(root, 0o700);
   const submissionsPath = resolveInsideRoot(root, "submissions.json");
   await writePrivateFile(
     submissionsPath,
@@ -663,11 +687,16 @@ async function main() {
     return;
   }
 
+  const allowLocalHttp = argv.includes("--allow-local-http");
+
   if (argv.includes("--status")) {
+    const safeOrigin = normalizeOrigin(origin, { allowLocalHttp });
+    requireToken(token);
     const status = await readJson(
-      await fetch(`${new URL(origin).origin}/api/status`, {
+      await fetch(`${safeOrigin}/api/status`, {
         headers: { authorization: `Bearer ${token}` },
         cache: "no-store",
+        redirect: "error",
       }),
       "the service status",
     );

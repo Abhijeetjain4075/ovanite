@@ -253,20 +253,21 @@ async function readApplicationRequest(request) {
     if (!form) {
       return { error: json(400, { ok: false, error: "invalid_payload" }) };
     }
-    const payload = form.get("payload");
-    if (typeof payload !== "string" || utf8ByteLength(payload) > MAX_BODY_BYTES) {
+    const payloads = form.getAll("payload");
+    if (payloads.length !== 1 || typeof payloads[0] !== "string" || utf8ByteLength(payloads[0]) > MAX_BODY_BYTES) {
       return { error: json(400, { ok: false, error: "invalid_payload" }) };
     }
     let body;
     try {
-      body = JSON.parse(payload);
+      body = JSON.parse(payloads[0]);
     } catch {
       return { error: json(400, { ok: false, error: "invalid_json" }) };
     }
-    const files = form
-      .getAll("files")
-      .filter((entry) => typeof entry === "object" && entry !== null);
-    return { body, files };
+    const rawFiles = form.getAll("files");
+    if (rawFiles.some((entry) => typeof entry !== "object" || entry === null || typeof entry.arrayBuffer !== "function")) {
+      return { error: json(400, { ok: false, error: "invalid_payload" }) };
+    }
+    return { body, files: rawFiles };
   }
   if (mediaType !== "application/json") {
     return { error: json(415, { ok: false, error: "unsupported_media_type" }) };

@@ -232,20 +232,21 @@ async function readSubmission(request, contentType) {
     if (!form) {
       return { errorResponse: json(400, { ok: false, error: "invalid_payload" }) };
     }
-    const payload = form.get("payload");
-    if (typeof payload !== "string" || utf8ByteLength(payload) > MAX_BODY_BYTES) {
+    const payloads = form.getAll("payload");
+    if (payloads.length !== 1 || typeof payloads[0] !== "string" || utf8ByteLength(payloads[0]) > MAX_BODY_BYTES) {
       return { errorResponse: json(400, { ok: false, error: "invalid_payload" }) };
     }
     let body;
     try {
-      body = JSON.parse(payload);
+      body = JSON.parse(payloads[0]);
     } catch {
       return { errorResponse: json(400, { ok: false, error: "invalid_json" }) };
     }
-    const files = form
-      .getAll("files")
-      .filter((entry) => typeof entry === "object" && entry !== null);
-    return { body, files };
+    const rawFiles = form.getAll("files");
+    if (rawFiles.some((entry) => typeof entry !== "object" || entry === null || typeof entry.arrayBuffer !== "function")) {
+      return { errorResponse: json(400, { ok: false, error: "invalid_payload" }) };
+    }
+    return { body, files: rawFiles };
   }
 
   if (mediaTypeOf(contentType) !== "application/json") {

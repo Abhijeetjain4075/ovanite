@@ -425,9 +425,10 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
       pending.path ?? globalPath ?? (prefix ? `${prefix}/${headerName}` : headerName);
     const effectiveLinkPath = pending.linkPath ?? globalLinkPath;
 
+    const MAX_TAR_META_BYTES = 1024 * 1024;
     if (typeflag === "L" || typeflag === "K") {
-      if (size > limits.maxEntryBytes) {
-        throw new Error(`"${effectiveName}" is larger than the per-file limit.`);
+      if (size > Math.min(MAX_TAR_META_BYTES, limits.maxEntryBytes)) {
+        throw new Error(`"${effectiveName}" metadata exceeds the safety limit.`);
       }
       const value = readTarString(buffer, dataStart, size);
       if (!value) {
@@ -443,13 +444,16 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
     }
 
     if (typeflag === "x" || typeflag === "g") {
-      if (size > limits.maxEntryBytes) {
-        throw new Error(`"${effectiveName}" is larger than the per-file limit.`);
+      if (size > Math.min(MAX_TAR_META_BYTES, limits.maxEntryBytes)) {
+        throw new Error(`"${effectiveName}" metadata exceeds the safety limit.`);
       }
       const records = parsePaxRecords(
         buffer.subarray(dataStart, dataEnd),
         effectiveName,
       );
+      if (records.size > 128) {
+        throw new Error(`"${effectiveName}" has too many PAX header keys.`);
+      }
       for (const key of records.keys()) {
         if (key.startsWith("GNU.sparse")) {
           throw new Error(
@@ -461,7 +465,12 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
         parseStrictPaxSize(records.get("size"), effectiveName);
       }
       if (typeflag === "g") {
-        for (const [key, value] of records) globalPax.set(key, value);
+        for (const [key, value] of records) {
+          if (!globalPax.has(key) && globalPax.size >= 128) {
+            throw new Error(`"${effectiveName}" exceeds global PAX key limit.`);
+          }
+          globalPax.set(key, value);
+        }
         continue;
       }
       const merged = new Map([...globalPax, ...records]);
@@ -541,9 +550,9 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
   return entries;
 }
 
-function safeGunzip(buffer, limits) {
+function safeGunzip(buffer, limits, maxBytes = limits.maxTotalBytes) {
   try {
-    return gunzipSync(buffer, { maxOutputLength: limits.maxTotalBytes + 1 });
+    return gunzipSync(buffer, { maxOutputLength: maxBytes + 1 });
   } catch (error) {
     if (error?.code === "ERR_BUFFER_TOO_LARGE") {
       throw new Error("The archive is larger than the total extraction limit.");
@@ -571,7 +580,7 @@ export function extractArchive(name, bytes, limits = DEFAULT_LIMITS) {
     };
   }
   if (lower.endsWith(".gz")) {
-    const inner = safeGunzip(buffer, limits);
+    const inner = safeGunzip(buffer, limits, limits.maxEntryBytes);
     const entries = [
       {
         path: safeEntryPath(lower.replace(/\.gz$/, "")) ?? "content",

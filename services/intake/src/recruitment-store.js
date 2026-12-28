@@ -564,12 +564,14 @@ export function createRecruitmentStore(db) {
         `SELECT COUNT(*) AS total FROM rec_application ${clause}`,
         ...params,
       );
+      const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+      const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
       const rows = await all(
         `SELECT ${APPLICATION_COLUMNS} FROM rec_application ${clause}
           ORDER BY created_at DESC LIMIT ? OFFSET ?`,
         ...params,
-        Math.min(200, Math.max(1, Number(limit) || 50)),
-        Math.max(0, Number(offset) || 0),
+        safeLimit,
+        safeOffset,
       );
       return { rows: rows.map(applicationFromRow), total: Number(totalRow?.total ?? 0) };
     },
@@ -1050,13 +1052,14 @@ export function createRecruitmentStore(db) {
       await run(
         `INSERT INTO rec_adjudication
           (id, run_id, adjudicator_email, rationale, resolved_scorecard_ids,
-           outcome, final_score, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           resolved_gate_ids, outcome, final_score, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         record.id,
         record.runId,
         record.adjudicatorEmail,
         record.rationale,
         JSON.stringify(record.resolvedScorecardIds ?? []),
+        JSON.stringify(record.resolvedGateIds ?? []),
         record.outcome,
         record.finalScore ?? null,
         record.createdAt,
@@ -1073,6 +1076,7 @@ export function createRecruitmentStore(db) {
         adjudicatorEmail: row.adjudicator_email,
         rationale: row.rationale,
         resolvedScorecardIds: parseJson(row.resolved_scorecard_ids, []),
+        resolvedGateIds: parseJson(row.resolved_gate_ids, []),
         outcome: row.outcome,
         finalScore: row.final_score === null ? null : Number(row.final_score),
         createdAt: row.created_at,
@@ -1454,10 +1458,12 @@ export function createRecruitmentStore(db) {
       throw new Error("audit_append_conflict");
     },
     async listAudit(limit = 100, offset = 0) {
+      const safeLimit = Math.min(500, Math.max(1, Math.trunc(Number(limit) || 100)));
+      const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
       const rows = await all(
         "SELECT * FROM rec_audit_event ORDER BY seq DESC LIMIT ? OFFSET ?",
-        Math.min(500, Math.max(1, Number(limit) || 100)),
-        Math.max(0, Number(offset) || 0),
+        safeLimit,
+        safeOffset,
       );
       return rows.map(auditFromRow);
     },

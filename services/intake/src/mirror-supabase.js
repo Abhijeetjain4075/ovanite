@@ -347,11 +347,8 @@ export function createSupabaseMirror({
           used = null;
         }
       }
-      if (files.length > 0) {
-        await client.upsertFiles(files.map(toFileRow));
-      }
-
       const skipped = [];
+      const uploadedKeys = new Set();
       let uploaded = 0;
       let bytes = 0;
       if (objects.length > 0) {
@@ -367,6 +364,7 @@ export function createSupabaseMirror({
           );
           uploaded += 1;
           bytes += object.bytes.length;
+          uploadedKeys.add(object.key);
           if (used !== null) used += object.bytes.length;
           log({
             event: "intake_mirror_object_stored",
@@ -374,6 +372,13 @@ export function createSupabaseMirror({
             bytes: object.bytes.length,
           });
         }
+      }
+      const filesToRecord =
+        objects.length > 0
+          ? files.filter((file) => uploadedKeys.has(file.objectKey ?? file.object_key ?? file.key))
+          : files;
+      if (filesToRecord.length > 0) {
+        await client.upsertFiles(filesToRecord.map(toFileRow));
       }
       return { uploaded, bytes, skipped };
     },

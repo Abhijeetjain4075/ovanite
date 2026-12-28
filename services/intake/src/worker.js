@@ -119,16 +119,16 @@ function resolveRateSalt(env) {
   const isTest =
     typeof globalThis.process !== "undefined" &&
     globalThis.process?.env?.NODE_ENV === "test";
-  if (!isTest && !warnedMissingRateSalt) {
-    warnedMissingRateSalt = true;
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        event: "intake_rate_salt_unset",
-      }),
-    );
+  if (isTest || env.ALLOW_DEFAULT_RATE_SALT === "1") {
+    if (!isTest && !warnedMissingRateSalt) {
+      warnedMissingRateSalt = true;
+      console.warn(JSON.stringify({ level: "warn", event: "intake_rate_salt_unset" }));
+    }
+    return "ovanite-intake";
   }
-  return "ovanite-intake";
+  const error = new Error("RATE_SALT is required in production.");
+  error.code = "rate_salt_missing";
+  throw error;
 }
 
 function applyCors(response, cors, refusal, allowlisted) {
