@@ -262,7 +262,7 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$generic_role_assignment"
-          grep -Fq "Unauthorized: Only admins can assign user roles" <<<"$generic_role_assignment"
+          grep -Fq "Unauthorized: generic access-control roles are disabled" <<<"$generic_role_assignment"
           # The generic role system must not grant Ovanite-specific administration.
 
           # This verifies the signed-in, but unconfigured, owner-bootstrap path
@@ -425,7 +425,7 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$credentialed_image_url"
-          grep -Fq 'Product image URL must include a host and must not include credentials' <<<"$credentialed_image_url"
+          grep -Fq 'Product image URL must include a valid host without credentials' <<<"$credentialed_image_url"
 
           if whitespace_image_url="$(icp canister call backend createProduct '(record { name = "Whitespace image URL test"; description = "Whitespace in URLs must be rejected"; link = null; imageKey = null; imageUrl = opt "https://cdn.example.com/logo image.webp"; sortOrder = 105 : nat })' --identity ci-editor 2>&1)"; then
             echo "SECURITY FAILURE: a whitespace-containing product image URL was accepted." >&2
