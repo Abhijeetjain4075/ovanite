@@ -1,3 +1,4 @@
+import Array "mo:core/Array";
 import Char "mo:core/Char";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
@@ -22,15 +23,22 @@ module {
   let maxRawNoteBytes : Nat = 2_048;
   let maxNoteBytes : Nat = 1_500;
 
-  func isBidiControl(c : Char) : Bool {
+  func isBidiOrInvisible(c : Char) : Bool {
     let code = c.toNat32();
-    (code >= 0x202a and code <= 0x202e) or (code >= 0x2066 and code <= 0x2069);
+    code == 0x00ad or
+    code == 0x061c or
+    (code >= 0x200b and code <= 0x200f) or
+    (code >= 0x202a and code <= 0x202e) or
+    code == 0x2060 or
+    (code >= 0x2066 and code <= 0x2069) or
+    code == 0xfeff;
   };
 
   func isDisallowedControl(c : Char, allowLineBreaks : Bool) : Bool {
     let code = c.toNat32();
-    if (isBidiControl(c)) { return true };
-    if (code == 0x7f) { return true };
+    if (isBidiOrInvisible(c)) { return true };
+    if (code == 0x7f or (code >= 0x80 and code <= 0x9f)) { return true };
+    if (not allowLineBreaks and (code == 0x2028 or code == 0x2029)) { return true };
     if (code < 0x20) {
       if (allowLineBreaks and (code == 0x09 or code == 0x0a or code == 0x0d)) {
         return false;
@@ -63,13 +71,34 @@ module {
   };
 
   func requireRawBytes(value : Text, maximumBytes : Nat, message : Text) {
-    if (value.encodeUtf8().size() > maximumBytes) {
+    if (value.size() > maximumBytes or value.encodeUtf8().size() > maximumBytes) {
       Runtime.trap(message);
     };
   };
 
+  func isAsciiAlpha(c : Char) : Bool {
+    let code = c.toNat32();
+    (code >= 0x41 and code <= 0x5a) or (code >= 0x61 and code <= 0x7a);
+  };
+
+  func isAsciiAlphaNum(c : Char) : Bool {
+    let code = c.toNat32();
+    (code >= 0x30 and code <= 0x39) or isAsciiAlpha(c);
+  };
+
+  func isAllowedLocalEmailChar(c : Char) : Bool {
+    let code = c.toNat32();
+    if (code < 0x21 or code > 0x7e) { return false };
+    isAsciiAlphaNum(c) or
+    c == '.' or c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or
+    c == '*' or c == '+' or c == '-' or c == '/' or c == '=' or c == '?' or
+    c == '^' or c == '_' or c == '{' or c == '|' or c == '}' or c == '~';
+  };
+
   func isForbiddenEmailChar(c : Char) : Bool {
     let code = c.toNat32();
+    code < 0x21 or
+    code > 0x7e or
     c.isWhitespace() or
     isDisallowedControl(c, false) or
     c == '?' or
@@ -77,12 +106,41 @@ module {
     c == '#' or
     c == '<' or
     c == '>' or
+    c == '/' or
+    c == ':' or
+    c == '(' or
+    c == ')' or
+    c == '[' or
+    c == ']' or
+    code == 0x60 or // `
     code == 0x22 or // "
     code == 0x27 or // '
     c == '%' or
     c == ',' or
     c == ';' or
     code == 0x5c; // \
+  };
+
+  func isValidDomainSegment(segment : Text) : Bool {
+    let len = segment.size();
+    if (len == 0 or len > 63) { return false };
+    if (segment.startsWith(#char '-') or segment.endsWith(#char '-')) { return false };
+    for (c in segment.chars()) {
+      if (not (isAsciiAlphaNum(c) or c == '-')) { return false };
+    };
+    true;
+  };
+
+  func isValidTld(segment : Text) : Bool {
+    if (segment.size() < 2) { return false };
+    let lower = segment.toLower();
+    if (lower.startsWith(#text "xn--")) {
+      return segment.size() >= 6;
+    };
+    for (c in segment.chars()) {
+      if (not isAsciiAlpha(c)) { return false };
+    };
+    true;
   };
 
   func normalizePublicEmail(value : Text) : Text {
@@ -96,11 +154,8 @@ module {
     var atCount : Nat = 0;
     var localLen : Nat = 0;
     var domainLen : Nat = 0;
-    var domainHasDot = false;
     var previousDot = false;
     var localEndsDot = false;
-    var domainStartsBad = false;
-    var domainEndsBad = false;
     for (c in email.chars()) {
       if (isForbiddenEmailChar(c)) {
         Runtime.trap("Email contains invalid characters");
@@ -112,6 +167,9 @@ module {
           previousDot := false;
         };
       } else if (atCount == 0) {
+        if (not isAllowedLocalEmailChar(c)) {
+          Runtime.trap("Email contains invalid characters");
+        };
         if (localLen == 0 and c == '.') {
           Runtime.trap("Email format is invalid");
         };
@@ -123,23 +181,35 @@ module {
         };
         localLen += 1;
       } else if (atCount == 1) {
-        if (domainLen == 0 and (c == '.' or c == '-')) {
-          domainStartsBad := true;
-        };
-        if (c == '.') {
-          if (previousDot) { Runtime.trap("Email format is invalid") };
-          domainHasDot := true;
-          previousDot := true;
-        } else {
-          previousDot := false;
-        };
-        domainEndsBad := (c == '.' or c == '-');
         domainLen += 1;
       };
     };
 
-    if (atCount != 1 or localLen == 0 or localLen > 64 or localEndsDot or
-        domainLen < 3 or not domainHasDot or domainStartsBad or domainEndsBad) {
+    if (atCount != 1 or localLen == 0 or localLen > 64 or localEndsDot or domainLen < 3 or domainLen > 253) {
+      Runtime.trap("Email format is invalid");
+    };
+
+    let parts = email.split(#char '@').toArray();
+    if (parts.size() != 2) {
+      Runtime.trap("Email format is invalid");
+    };
+    if (parts[0].encodeUtf8().size() > 64) {
+      Runtime.trap("Email format is invalid");
+    };
+    let domain = parts[1];
+    if (domain.startsWith(#char '.') or domain.endsWith(#char '.')) {
+      Runtime.trap("Email format is invalid");
+    };
+    let segments = domain.split(#char '.').toArray();
+    if (segments.size() < 2) {
+      Runtime.trap("Email format is invalid");
+    };
+    for (segment in segments.values()) {
+      if (not isValidDomainSegment(segment)) {
+        Runtime.trap("Email format is invalid");
+      };
+    };
+    if (not isValidTld(segments[segments.size() - 1])) {
       Runtime.trap("Email format is invalid");
     };
     email;
@@ -216,13 +286,49 @@ module {
     };
   };
 
+  /// Collision-free composite dedupe key (null byte cannot appear in validated
+  /// email or message payloads, and the presence tag separates `null` from `""`).
+  public func dedupeKey(
+    kind : Types.SubmissionKind,
+    email : Text,
+    message : ?Text,
+  ) : Text {
+    let kindTag = switch (kind) {
+      case (#contact) { "c" };
+      case (#waitlist) { "w" };
+    };
+    let normEmail = normalizeEmail(email);
+    let normMessage = normalizeMessage(message);
+    let msgPart = switch (normMessage) {
+      case null { "0" };
+      case (?text) { "1\u{00}" # text };
+    };
+    kindTag # "\u{00}" # normEmail # "\u{00}" # msgPart;
+  };
+
+  func ensureDedupeIndex(
+    submissions : Map.Map<Nat, Types.Submission>,
+    index : Map.Map<Text, Nat>,
+    ready : { var value : Bool },
+  ) {
+    if (ready.value) { return };
+    index.clear();
+    for (s in submissions.values()) {
+      let key = dedupeKey(s.kind, s.email, s.message);
+      if (index.get(key) == null) {
+        index.add(key, s.id);
+      };
+    };
+    ready.value := true;
+  };
+
   /// Duplicate receipts deliberately omit stored contact data so a public
   /// caller cannot recover another person's name/email by replaying a known
   /// email/message pair.
-  func duplicateReceipt(existing : Types.Submission) : Types.Submission {
+  func duplicateReceipt(kind : Types.SubmissionKind) : Types.Submission {
     {
       id = 0;
-      kind = existing.kind;
+      kind;
       name = "";
       email = "";
       message = null;
@@ -232,27 +338,35 @@ module {
     };
   };
 
-  /// Returns the first stored submission of `kind` whose normalized email and
-  /// normalized message/note both match, or `null` when none does.
-  func findDuplicate(
+  func findDuplicateIndexed(
     submissions : Map.Map<Nat, Types.Submission>,
+    index : Map.Map<Text, Nat>,
+    ready : { var value : Bool },
     kind : Types.SubmissionKind,
     email : Text,
     message : ?Text,
-  ) : ?Types.Submission {
-    let normalizedEmail = normalizeEmail(email);
-    let normalizedMessage = normalizeMessage(message);
-    submissions.values().find(func(s) {
-      s.kind == kind and
-      normalizeEmail(s.email) == normalizedEmail and
-      normalizeMessage(s.message) == normalizedMessage;
-    });
+  ) : ?Text {
+    ensureDedupeIndex(submissions, index, ready);
+    let key = dedupeKey(kind, email, message);
+    switch (index.get(key)) {
+      case null { null };
+      case (?id) {
+        switch (submissions.get(id)) {
+          case (?_) { ?key };
+          case null {
+            index.remove(key);
+            null;
+          };
+        };
+      };
+    };
   };
 
-  /// Stores a Contact submission, or reports a redacted duplicate receipt. A
-  /// duplicate is the same normalized email with the same normalized message.
-  public func createContact(
+  /// Stores a Contact submission, or reports a redacted duplicate receipt.
+  public func createContactIndexed(
     submissions : Map.Map<Nat, Types.Submission>,
+    index : Map.Map<Text, Nat>,
+    ready : { var value : Bool },
     nextId : { var value : Nat },
     input : Types.ContactInput,
     now : Nat,
@@ -263,8 +377,8 @@ module {
     let name = normalizePublicName(input.name);
     let email = normalizePublicEmail(input.email);
     let message = normalizeContactMessage(input.message);
-    switch (findDuplicate(submissions, #contact, email, ?message)) {
-      case (?existing) { #duplicate(duplicateReceipt(existing)) };
+    switch (findDuplicateIndexed(submissions, index, ready, #contact, email, ?message)) {
+      case (?_) { #duplicate(duplicateReceipt(#contact)) };
       case null {
         let id = nextId.value;
         nextId.value := id + 1;
@@ -279,16 +393,17 @@ module {
           updatedAt = now;
         };
         submissions.add(id, submission);
+        index.add(dedupeKey(#contact, email, ?message), id);
         #created(submission);
       };
     };
   };
 
-  /// Stores a Waitlist submission, or reports a redacted duplicate receipt. A
-  /// duplicate is the same normalized email with the same normalized note; an
-  /// absent or empty note is distinct from a non-empty note.
-  public func createWaitlist(
+  /// Stores a Waitlist submission, or reports a redacted duplicate receipt.
+  public func createWaitlistIndexed(
     submissions : Map.Map<Nat, Types.Submission>,
+    index : Map.Map<Text, Nat>,
+    ready : { var value : Bool },
     nextId : { var value : Nat },
     input : Types.WaitlistInput,
     now : Nat,
@@ -299,8 +414,8 @@ module {
     let name = normalizePublicName(input.name);
     let email = normalizePublicEmail(input.email);
     let note = normalizeWaitlistNote(input.note);
-    switch (findDuplicate(submissions, #waitlist, email, note)) {
-      case (?existing) { #duplicate(duplicateReceipt(existing)) };
+    switch (findDuplicateIndexed(submissions, index, ready, #waitlist, email, note)) {
+      case (?_) { #duplicate(duplicateReceipt(#waitlist)) };
       case null {
         let id = nextId.value;
         nextId.value := id + 1;
@@ -315,19 +430,25 @@ module {
           updatedAt = now;
         };
         submissions.add(id, submission);
+        index.add(dedupeKey(#waitlist, email, note), id);
         #created(submission);
       };
     };
   };
 
+  /// Returns `true` if `a` should precede `b` (newest `createdAt`, then highest `id`).
+  func isNewer(a : Types.Submission, b : Types.Submission) : Bool {
+    if (a.createdAt != b.createdAt) { a.createdAt > b.createdAt } else { a.id > b.id };
+  };
+
   /// Returns up to `maxListSubmissionsLimit` submissions matching `filter`,
-  /// newest first. Keeping a defensive slice preserves Candid compatibility;
-  /// cursor-based pagination should replace this before large-volume intake.
+  /// newest first, keeping at most `maxListSubmissionsLimit` items in memory.
   public func listSubmissions(
     submissions : Map.Map<Nat, Types.Submission>,
     filter : Types.SubmissionFilter,
   ) : [Types.Submission] {
-    let filtered = submissions.values().toArray().filter(func(s) {
+    var top : [Types.Submission] = [];
+    for (s in submissions.values()) {
       let kindOk = switch (filter.kind) {
         case null { true };
         case (?k) { s.kind == k };
@@ -336,18 +457,30 @@ module {
         case null { true };
         case (?st) { s.status == st };
       };
-      kindOk and statusOk;
-    });
-    let sorted = filtered.sort(func(a, b) {
-      if (a.createdAt > b.createdAt) { #less }
-      else if (a.createdAt < b.createdAt) { #greater }
-      else if (a.id > b.id) { #less }
-      else if (a.id < b.id) { #greater }
-      else { #equal };
-    });
-    if (sorted.size() <= maxListSubmissionsLimit) { sorted } else {
-      sorted.sliceToArray(0, maxListSubmissionsLimit.toInt());
+      if (kindOk and statusOk) {
+        let len = top.size();
+        if (len == maxListSubmissionsLimit and not isNewer(s, top[len - 1])) {
+          // Older than every element currently in the bounded top-100 window.
+        } else {
+          let newLen = if (len < maxListSubmissionsLimit) { len + 1 } else { maxListSubmissionsLimit };
+          var inserted = false;
+          var nextIdx : Nat = 0;
+          let rebuilt = Array.tabulate(newLen, func(_i) {
+            if (not inserted) {
+              if (nextIdx >= len or isNewer(s, top[nextIdx])) {
+                inserted := true;
+                return s;
+              };
+            };
+            let item = top[nextIdx];
+            nextIdx += 1;
+            item;
+          });
+          top := rebuilt;
+        };
+      };
     };
+    top;
   };
 
   /// Returns a single submission by id.
@@ -384,15 +517,23 @@ module {
     };
   };
 
-  /// Deletes a submission. Returns whether a record was removed.
-  public func deleteSubmission(
+  /// Deletes a submission and removes its transient dedupe index entry.
+  public func deleteSubmissionIndexed(
     submissions : Map.Map<Nat, Types.Submission>,
+    index : Map.Map<Text, Nat>,
+    ready : { var value : Bool },
     id : Nat,
   ) : Bool {
     switch (submissions.get(id)) {
       case null { false };
-      case (?_) {
+      case (?existing) {
         submissions.remove(id);
+        if (ready.value) {
+          let key = dedupeKey(existing.kind, existing.email, existing.message);
+          if (index.get(key) == ?id) {
+            index.remove(key);
+          };
+        };
         true;
       };
     };

@@ -57,9 +57,11 @@ const BACKEND_WASM_RELATIVE_PATH = path.join("src", "backend", "dist", "backend.
  * a draft, so a baseline landing here cannot reach the user's committed files.
  */
 const LEGACY_BASELINE_REF_RELATIVE_PATH = path.join(".platform", "em-legacy-baseline.json");
-const LEGACY_BASELINE_CACHE_DIRECTORY = "caffeine-backend-lane-baseline";
+const CACHE_UID_SUFFIX = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+const LEGACY_BASELINE_CACHE_DIRECTORY = `caffeine-backend-lane-baseline${CACHE_UID_SUFFIX}`;
 const LEGACY_BASELINE_FETCH_TIMEOUT_MS = 30_000;
 const MAX_LEGACY_BASELINE_BYTES = 20 * 1024 * 1024;
+const MAX_SIDECAR_JSON_BYTES = 1024 * 1024;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const MAX_CAPTURED_STDERR_BYTES = 8 * 1024;
 /** The orchestrator mirrors the previous revision's whole source tree here. */
@@ -92,7 +94,7 @@ const PREVIOUS_DECLARATIONS_RELATIVE_PATH = path.join(
  * intent costs nothing and turns a silent trap into a working test.
  */
 const UPGRADE_TEST_GLOB = "**/*upgrade*";
-const UPGRADE_TEST_NAME = /upgrade/u;
+const UPGRADE_TEST_NAME = /upgrade/iu;
 /** The name the skill teaches. Anything else works, and is reported so it can be fixed. */
 const UPGRADE_TEST_CONVENTION = /\.upgrade\.test\./u;
 /**
@@ -103,7 +105,7 @@ const UPGRADE_TEST_CONVENTION = /\.upgrade\.test\./u;
  */
 const PREVIOUS_BUILD_TIMEOUT_MS = 90_000;
 const SIDECAR_TIMEOUT_MS = 10_000;
-const PREVIOUS_BUILD_CACHE_DIRECTORY = "caffeine-backend-lane-previous";
+const PREVIOUS_BUILD_CACHE_DIRECTORY = `caffeine-backend-lane-previous${CACHE_UID_SUFFIX}`;
 const DECLARATIONS_RELATIVE_PATH = path.join("src", "frontend", "src", "declarations", "backend.did.js");
 const BACKEND_SOURCE_RELATIVE_PATH = path.join("src", "backend");
 /** `dist` holds the artifact under test; `.old` mirrors the previous revision's sources. */
@@ -237,7 +239,12 @@ async function migrationsChainDirectory(projectRoot) {
     if (inMigrationsSection) {
       const chainMatch = /^chain\s*=\s*"([^"]+)"$/u.exec(trimmed);
       if (chainMatch !== null) {
-        return chainMatch[1];
+        const candidate = path.resolve(projectRoot, chainMatch[1]);
+        const rel = path.relative(projectRoot, candidate);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) {
+          return DEFAULT_MIGRATIONS_CHAIN_DIR;
+        }
+        return rel || DEFAULT_MIGRATIONS_CHAIN_DIR;
       }
     }
   }
@@ -284,6 +291,13 @@ function oldActorIsEmptyRecord(code) {
  */
 async function ensurePrivateDirectory(directory) {
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const info = await fs.lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new Error(`Cache path is not a real directory: ${directory}`);
+  }
+  if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
+    throw new Error(`Cache directory is owned by another user: ${directory}`);
+  }
   await fs.chmod(directory, 0o700);
 }
 
@@ -362,7 +376,7 @@ export async function resolveLegacyBaseline(projectRoot, fetchImpl = globalThis.
 
   let body;
   try {
-    const response = await fetchImpl(parsedUrl.href, { signal: AbortSignal.timeout(LEGACY_BASELINE_FETCH_TIMEOUT_MS) });
+    const response = await fetchImpl(parsedUrl.href, { redirect: "error", signal: AbortSignal.timeout(LEGACY_BASELINE_FETCH_TIMEOUT_MS) });
     if (!response.ok) {
       return { reason: "legacy_baseline_unreachable" };
     }
@@ -375,14 +389,21 @@ export async function resolveLegacyBaseline(projectRoot, fetchImpl = globalThis.
   }
 
   const digest = createHash("sha256").update(body).digest("hex");
+  if (typeof ref.size === "number" && (!Number.isSafeInteger(ref.size) || ref.size < 0 || body.byteLength !== ref.size)) {
+    return { reason: "legacy_baseline_digest_mismatch" };
+  }
   if (digest !== ref.sha256) {
     return { reason: "legacy_baseline_digest_mismatch" };
   }
 
-  const staging = `${cached}.${process.pid}.partial`;
-  await fs.writeFile(staging, body, { mode: 0o600 });
-  // Publish through a rename so a concurrent reader never sees a partial file.
-  await fs.rename(staging, cached);
+  const stagingDir = await fs.mkdtemp(path.join(cacheDirectory, "stage-"));
+  const staging = path.join(stagingDir, "baseline.wasm");
+  try {
+    await fs.writeFile(staging, body, { mode: 0o600, flag: "wx" });
+    await fs.rename(staging, cached);
+  } finally {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
   return { wasm: cached, cached: false };
 }
 
@@ -562,7 +583,13 @@ export async function resolveSidecarServerUrl(env, fetchJson = fetchJsonWithTime
   }
   try {
     const parsedConfigured = new URL(configured);
-    if (parsedConfigured.protocol !== "http:" && parsedConfigured.protocol !== "https:") {
+    if (
+      (parsedConfigured.protocol !== "http:" && parsedConfigured.protocol !== "https:") ||
+      parsedConfigured.username !== "" ||
+      parsedConfigured.password !== "" ||
+      parsedConfigured.search !== "" ||
+      parsedConfigured.hash !== ""
+    ) {
       return { skip: "pocketic_sidecar_unreachable" };
     }
     const health = await fetchJson(`${configured}/healthz`);
@@ -593,8 +620,11 @@ async function fetchJsonWithTimeout(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SIDECAR_TIMEOUT_MS);
   try {
-    const response = await fetch(url, { signal: controller.signal });
-    return response.ok ? await response.json() : undefined;
+    const response = await fetch(url, { redirect: "error", signal: controller.signal });
+    if (!response.ok) return undefined;
+    const buf = await readBoundedResponseBuffer(response, MAX_SIDECAR_JSON_BYTES);
+    if (buf === null) return undefined;
+    return JSON.parse(buf.toString("utf8"));
   } finally {
     clearTimeout(timer);
   }
@@ -715,8 +745,9 @@ async function previousTreeDigest(previousRoot) {
       if (entry.isDirectory()) {
         await walk(entryPath, entryRelative);
       } else if (entry.isFile()) {
-        hash.update(entryRelative);
-        hash.update(await fs.readFile(entryPath));
+        const content = await fs.readFile(entryPath);
+        hash.update(`${entryRelative.length}:${entryRelative}:${content.byteLength}:`);
+        hash.update(content);
       }
     }
   };
@@ -751,7 +782,8 @@ export async function buildPreviousBackend(projectRoot, runner = runCommand) {
   const cacheDirectory = path.join(os.tmpdir(), PREVIOUS_BUILD_CACHE_DIRECTORY);
   await ensurePrivateDirectory(cacheDirectory);
   const cached = path.join(cacheDirectory, `${await previousTreeDigest(previousRoot)}.wasm`);
-  if (await pathExists(cached)) {
+  const cachedStat = await fs.lstat(cached).catch(() => undefined);
+  if (cachedStat?.isFile() && !cachedStat.isSymbolicLink() && cachedStat.size > 0 && cachedStat.size <= MAX_LEGACY_BASELINE_BYTES) {
     return { wasm: cached, cached: true };
   }
 
@@ -773,10 +805,14 @@ export async function buildPreviousBackend(projectRoot, runner = runCommand) {
       return { reason: "previous_backend_build_failed", scratch };
     }
     // Publish through a rename so a concurrent reader never sees a partial file.
-    const staged = `${cached}.${String(process.pid)}`;
-    await fs.copyFile(wasm, staged);
-    await fs.chmod(staged, 0o600);
-    await fs.rename(staged, cached);
+    const stageDir = await fs.mkdtemp(path.join(cacheDirectory, "stage-"));
+    const staged = path.join(stageDir, "previous.wasm");
+    try {
+      await fs.writeFile(staged, await fs.readFile(wasm), { mode: 0o600, flag: "wx" });
+      await fs.rename(staged, cached);
+    } finally {
+      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
     return { wasm: cached, scratch };
   } catch (error) {
     return { reason: `previous_backend_build_failed (${describeError(error)})`, scratch };

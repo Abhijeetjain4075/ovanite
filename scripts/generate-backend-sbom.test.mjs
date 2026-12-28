@@ -53,7 +53,7 @@ test("is deterministic for an unchanged lockfile and changes when a hash changes
   assert.notEqual(first.serialNumber, third.serialNumber);
 });
 
-test("deduplicates normalized package keys", () => {
+test("rejects duplicate normalized package keys, malformed hashes, and unresolved edges", () => {
   const duplicateFixture = JSON.stringify({
     deps: {},
     graph: {
@@ -61,8 +61,23 @@ test("deduplicates normalized package keys", () => {
       " core@2.6.2 ": {},
     },
   });
-  const sbom = buildBackendSbom(duplicateFixture, { timestamp: "2026-01-01T00:00:00.000Z" });
-  assert.equal(sbom.components.length, 1);
+  assert.throws(
+    () => buildBackendSbom(duplicateFixture, { timestamp: "2026-01-01T00:00:00.000Z" }),
+    /Duplicate normalized dependency key/,
+  );
+
+  const badHashFixture = JSON.stringify({
+    deps: {},
+    graph: { "core@2.6.2": {} },
+    hashes: { "core@2.6.2": { "src/a.mo": "not-a-sha256" } },
+  });
+  assert.throws(() => buildBackendSbom(badHashFixture), /malformed SHA-256 hash/);
+
+  const badEdgeFixture = JSON.stringify({
+    deps: { missing: "1.0.0" },
+    graph: { "core@2.6.2": {} },
+  });
+  assert.throws(() => buildBackendSbom(badEdgeFixture), /Unresolved root dependency edge/);
 });
 
 test("validates --output arguments cleanly", () => {

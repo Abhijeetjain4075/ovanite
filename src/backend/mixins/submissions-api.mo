@@ -10,10 +10,12 @@ import AdminLib "../lib/admin";
 import SubmissionPolicy "../lib/submission-policy";
 
 mixin (
-  accessControlState : AccessControl.AccessControlState,
+  _accessControlState : AccessControl.AccessControlState,
   admins : Map.Map<Principal, AdminTypes.Admin>,
   submissions : Map.Map<Nat, Types.Submission>,
   nextSubmissionId : { var value : Nat },
+  dedupeIndex : Map.Map<Text, Nat>,
+  dedupeReady : { var value : Bool },
 ) {
   /// Traps unless the caller is a registered admin.
   func requireSubmissionAdmin(caller : Principal) {
@@ -44,14 +46,14 @@ mixin (
   /// deliberately enabled after production anti-abuse and privacy controls pass.
   public shared func submitContact(input : Types.ContactInput) : async Types.SubmitResult {
     requirePublicSubmissionWritesEnabled();
-    SubmissionLib.createContact(submissions, nextSubmissionId, input, Time.now().toNat());
+    SubmissionLib.createContactIndexed(submissions, dedupeIndex, dedupeReady, nextSubmissionId, input, Time.now().toNat());
   };
 
   /// Waitlist writes remain unavailable until the backend release policy is
   /// deliberately enabled after production anti-abuse and privacy controls pass.
   public shared func submitWaitlist(input : Types.WaitlistInput) : async Types.SubmitResult {
     requirePublicSubmissionWritesEnabled();
-    SubmissionLib.createWaitlist(submissions, nextSubmissionId, input, Time.now().toNat());
+    SubmissionLib.createWaitlistIndexed(submissions, dedupeIndex, dedupeReady, nextSubmissionId, input, Time.now().toNat());
   };
 
   // ---- Admin reads --------------------------------------------------------
@@ -79,6 +81,6 @@ mixin (
   /// Deletes a submission. Editor or owner only.
   public shared ({ caller }) func deleteSubmission(id : Nat) : async Bool {
     requireSubmissionEditor(caller);
-    SubmissionLib.deleteSubmission(submissions, id);
+    SubmissionLib.deleteSubmissionIndexed(submissions, dedupeIndex, dedupeReady, id);
   };
 };

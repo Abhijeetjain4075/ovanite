@@ -72,6 +72,131 @@ function serviceRecords(source, startIndex, pattern, label, isQuery) {
   });
 }
 
+function findMatchingBrace(source, openIndex) {
+  let depth = 0;
+  let inString = false;
+  let quote = "";
+  for (let i = openIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (ch === "\\" && i + 1 < source.length) {
+        i += 1;
+      } else if (ch === quote) {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      quote = ch;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function extractCandidVariantLabels(cleanedCandid) {
+  const labels = new Set();
+  const keywordPattern = /\bvariant\s*\{/g;
+  for (let match = keywordPattern.exec(cleanedCandid); match !== null; match = keywordPattern.exec(cleanedCandid)) {
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingBrace(cleanedCandid, openIdx);
+    if (closeIdx < 0) continue;
+    const body = cleanedCandid.slice(openIdx + 1, closeIdx);
+    let depth = 0;
+    let start = 0;
+    let inQuote = false;
+    for (let i = 0; i <= body.length; i += 1) {
+      const ch = i < body.length ? body[i] : ";";
+      if (inQuote) {
+        if (ch === "\\" && i + 1 < body.length) i += 1;
+        else if (ch === '"') inQuote = false;
+        continue;
+      }
+      if (ch === '"') inQuote = true;
+      else if (ch === "{" || ch === "(") depth += 1;
+      else if (ch === "}" || ch === ")") depth = Math.max(0, depth - 1);
+      else if (ch === ";" && depth === 0) {
+        const arm = body.slice(start, i).trim();
+        start = i + 1;
+        if (!arm) continue;
+        const labelMatch = arm.match(/^(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_]*))(?:\s*:|$)/);
+        if (labelMatch) {
+          labels.add(labelMatch[1] ?? labelMatch[2] ?? labelMatch[3]);
+        }
+      }
+    }
+  }
+  return labels;
+}
+
+function extractToCandidVariantBodies(cleanedWrapper) {
+  const bodies = [];
+  const fnPattern = /\bfunction\s+(to_candid_variant_[A-Za-z0-9_]*)\s*\(/g;
+  for (let match = fnPattern.exec(cleanedWrapper); match !== null; match = fnPattern.exec(cleanedWrapper)) {
+    const fnName = match[1];
+    const openParen = match.index + match[0].length - 1;
+    let depth = 0;
+    let closeParen = -1;
+    for (let i = openParen; i < cleanedWrapper.length; i += 1) {
+      if (cleanedWrapper[i] === "(") depth += 1;
+      else if (cleanedWrapper[i] === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          closeParen = i;
+          break;
+        }
+      }
+    }
+    if (closeParen < 0) continue;
+    // Walk past the TypeScript return type union (`: { a: null } | { b: null }`)
+    // to locate the actual function body opening brace.
+    let cursor = closeParen + 1;
+    while (cursor < cleanedWrapper.length && /\s/.test(cleanedWrapper[cursor])) cursor += 1;
+    if (cleanedWrapper[cursor] === ":") {
+      cursor += 1;
+      while (cursor < cleanedWrapper.length) {
+        while (cursor < cleanedWrapper.length && /\s/.test(cleanedWrapper[cursor])) cursor += 1;
+        if (cleanedWrapper[cursor] === "{") {
+          const endBrace = findMatchingBrace(cleanedWrapper, cursor);
+          if (endBrace < 0) break;
+          let after = endBrace + 1;
+          while (after < cleanedWrapper.length && /\s/.test(cleanedWrapper[after])) after += 1;
+          if (cleanedWrapper[after] === "|") {
+            cursor = after + 1;
+            continue;
+          }
+          // If the next token is another `{`, the brace we just skipped was the
+          // last arm of the return-type union and the next `{` starts the body.
+          cursor = after;
+          break;
+        }
+        if (cleanedWrapper[cursor] === "|") {
+          cursor += 1;
+          continue;
+        }
+        if (/[A-Za-z0-9_$<>[\],.?]/.test(cleanedWrapper[cursor])) {
+          cursor += 1;
+          continue;
+        }
+        break;
+      }
+    }
+    while (cursor < cleanedWrapper.length && /\s/.test(cleanedWrapper[cursor])) cursor += 1;
+    if (cleanedWrapper[cursor] === "{") {
+      const bodyEnd = findMatchingBrace(cleanedWrapper, cursor);
+      if (bodyEnd > cursor) {
+        bodies.push({ fnName, body: cleanedWrapper.slice(cursor + 1, bodyEnd) });
+      }
+    }
+  }
+  return bodies;
+}
+
 function verifyWrapperEnumsAndVariants(candidSource, wrapperSource) {
   const cleanedCandid = stripComments(candidSource);
   const cleanedWrapper = stripComments(wrapperSource);
@@ -104,22 +229,23 @@ function verifyWrapperEnumsAndVariants(candidSource, wrapperSource) {
     );
   }
 
-  // Check Candid variant labels against `to_candid_variant_*` object keys so
-  // reserved-keyword mangling (e.g. `{ new_: null }` instead of `{ new: null }`) fails fast.
-  const candidVariants = new Set();
-  for (const match of cleanedCandid.matchAll(/variant\s*\{([^}]*)\}/g)) {
-    for (const field of match[1].matchAll(/(?:^|;)\s*'?([A-Za-z_][A-Za-z0-9_]*)'?\s*(?::|;|$)/g)) {
-      candidVariants.add(field[1]);
-    }
+  // Check Candid variant labels against `to_candid_variant_*` function bodies
+  // so reserved-keyword mangling (e.g. `{ new_: null }`) fails fast.
+  const candidVariants = extractCandidVariantLabels(cleanedCandid);
+  const variantBodies = extractToCandidVariantBodies(cleanedWrapper);
+  if (variantBodies.length === 0) {
+    throw new Error("Could not extract any to_candid_variant_* helper bodies from generated wrapper.");
   }
   const mangledKeys = [];
-  for (const fnMatch of cleanedWrapper.matchAll(/function to_candid_variant_[A-Za-z0-9_]*\([^)]*\)[^{]*\{([^}]*)\}/g)) {
-    for (const keyMatch of fnMatch[1].matchAll(/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*null\s*\}/g)) {
-      const emitted = keyMatch[1];
-      if (emitted.endsWith("_")) {
+  for (const { fnName, body } of variantBodies) {
+    for (const keyMatch of body.matchAll(/\{\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_]*))\s*:\s*null\s*\}/g)) {
+      const emitted = keyMatch[1] ?? keyMatch[2] ?? keyMatch[3];
+      if (!candidVariants.has(emitted)) {
+        mangledKeys.push(`${fnName}: { ${emitted}: null } (not declared in Candid variants)`);
+      } else if (emitted.endsWith("_")) {
         const unmangled = emitted.slice(0, -1);
-        if (candidVariants.has(unmangled) && !candidVariants.has(emitted)) {
-          mangledKeys.push(`{ ${emitted}: null } (Candid expects '${unmangled}')`);
+        if (candidVariants.has(unmangled)) {
+          mangledKeys.push(`${fnName}: { ${emitted}: null } (possible mangling of '${unmangled}')`);
         }
       }
     }
@@ -128,9 +254,6 @@ function verifyWrapperEnumsAndVariants(candidSource, wrapperSource) {
     throw new Error(
       `Generated wrapper emits invalid Candid variant key(s): ${[...new Set(mangledKeys)].join(", ")}`,
     );
-  }
-  if (candidVariants.has("new") && /\{\s*new_\s*:\s*null\s*\}/.test(cleanedWrapper)) {
-    throw new Error("Generated wrapper emits `{ new_: null }`, but Candid variant is `'new'`.");
   }
 }
 

@@ -16,15 +16,50 @@ import { fileURLToPath } from "node:url";
  */
 const OPTIONAL_CALL_PREFIX =
   /value\.([A-Za-z_$][\w$]*)\s*\?\s*candid_some\(/g;
+const STRICT_NULL_OPT_CHECK =
+  /\breturn value === null \? candid_none\(\) : candid_some\(/g;
 const SUBMISSION_STATUS_NEW_MEMBER = /\bSubmissionStatus\.new\b/g;
-const SUBMISSION_STATUS_NEW_VARIANT = /(\{\s*)new_(\s*:\s*null\s*\})/g;
+const SUBMISSION_STATUS_HELPER =
+  /(function to_candid_variant_[A-Za-z0-9_]*\([^)]*\bvalue\s*:\s*SubmissionStatus\b[^)]*\)[^{]*\{[\s\S]*?\}\s*\{)([\s\S]*?)(\n\})/g;
 
 function findMatchingParen(source, openParenIndex) {
   let depth = 0;
+  let inString = null;
+  let inLineComment = false;
+  let inBlockComment = false;
   for (let index = openParenIndex; index < source.length; index += 1) {
     const ch = source[index];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") {
+    const next = source[index + 1];
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (inString) {
+      if (ch === "\\" && index + 1 < source.length) {
+        index += 1;
+      } else if (ch === inString) {
+        inString = null;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      index += 1;
+    } else if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      index += 1;
+    } else if (ch === '"' || ch === "'" || ch === "`") {
+      inString = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
       depth -= 1;
       if (depth === 0) return index;
     }
@@ -64,14 +99,22 @@ export function normalizeOptionalCandidValues(source) {
 
   let content = out + source.slice(cursor);
 
+  content = content.replace(STRICT_NULL_OPT_CHECK, () => {
+    replacements += 1;
+    return "return value == null ? candid_none() : candid_some(";
+  });
+
   content = content.replace(SUBMISSION_STATUS_NEW_MEMBER, () => {
     replacements += 1;
     return "SubmissionStatus.new_";
   });
 
-  content = content.replace(SUBMISSION_STATUS_NEW_VARIANT, (_match, open, close) => {
-    replacements += 1;
-    return `${open}new${close}`;
+  content = content.replace(SUBMISSION_STATUS_HELPER, (_match, prefix, body, suffix) => {
+    const rewritten = body.replace(/(\{\s*)new_(\s*:\s*null\s*\})/g, (_m, open, close) => {
+      replacements += 1;
+      return `${open}new${close}`;
+    });
+    return `${prefix}${rewritten}${suffix}`;
   });
 
   return { content, replacements };

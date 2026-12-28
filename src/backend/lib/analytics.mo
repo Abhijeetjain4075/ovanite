@@ -14,19 +14,16 @@ module {
   /// Maximum number of distinct tracked route paths stored in canister state.
   public let maxTrackedRoutes : Nat = 1_000;
 
-  func isBidiControl(c : Char) : Bool {
+  func isAllowedPathChar(c : Char) : Bool {
     let code = c.toNat32();
-    (code >= 0x202a and code <= 0x202e) or (code >= 0x2066 and code <= 0x2069);
+    (code >= 0x30 and code <= 0x39) or // 0-9
+    (code >= 0x41 and code <= 0x5a) or // A-Z
+    (code >= 0x61 and code <= 0x7a) or // a-z
+    c == '.' or c == '_' or c == '~' or c == '-';
   };
 
   func isDisallowedChar(c : Char) : Bool {
-    let code = c.toNat32();
-    c.isWhitespace() or
-    code < 0x20 or
-    code == 0x7f or
-    isBidiControl(c) or
-    c == '%' or
-    c == '\\';
+    not isAllowedPathChar(c);
   };
 
   func asciiLower(value : Text) : Text {

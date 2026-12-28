@@ -15,10 +15,11 @@
  */
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const LOCK_PATH = "mops.lock";
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const LOCK_PATH = resolve(REPO_ROOT, "mops.lock");
 const APP_REF = "pkg:generic/ovanite-backend";
 
 function compareCodeUnits(left, right) {
@@ -64,14 +65,20 @@ function normalizedDedupKey(parsed) {
   return `${parsed.name.toLowerCase()}@${parsed.version}`;
 }
 
-function computePackageDigest(fileHashes) {
+function computePackageDigest(fileHashes, packageKey) {
+  if (fileHashes === undefined) return null;
   if (typeof fileHashes !== "object" || fileHashes === null || Array.isArray(fileHashes)) {
-    return null;
+    throw new Error(`mops.lock hashes entry for ${packageKey} must be an object.`);
   }
   const entries = Object.keys(fileHashes)
     .sort(compareCodeUnits)
-    .filter((filePath) => typeof fileHashes[filePath] === "string" && /^[0-9a-f]{64}$/i.test(fileHashes[filePath]))
-    .map((filePath) => `${filePath}:${fileHashes[filePath].toLowerCase()}`);
+    .map((filePath) => {
+      const digest = fileHashes[filePath];
+      if (typeof digest !== "string" || !/^[0-9a-f]{64}$/i.test(digest)) {
+        throw new Error(`mops.lock has a malformed SHA-256 hash for ${packageKey}:${filePath}.`);
+      }
+      return `${filePath}:${digest.toLowerCase()}`;
+    });
   if (entries.length === 0) return null;
   return createHash("sha256").update(entries.join("\n")).digest("hex");
 }
@@ -99,7 +106,10 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
     throw new Error("mops.lock has no dependency graph; run `mops install` before generating an SBOM.");
   }
 
-  const lockHashes = typeof lock?.hashes === "object" && lock.hashes !== null ? lock.hashes : {};
+  if (lock?.hashes !== undefined && (typeof lock.hashes !== "object" || lock.hashes === null || Array.isArray(lock.hashes))) {
+    throw new Error("mops.lock hashes field must be a JSON object when present.");
+  }
+  const lockHashes = lock?.hashes ?? {};
   const lockDeps = typeof lock?.deps === "object" && lock.deps !== null && !Array.isArray(lock.deps)
     ? lock.deps
     : {};
@@ -115,10 +125,12 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
       throw new Error(`Unparseable dependency key in mops.lock: ${key}`);
     }
     const dedupKey = normalizedDedupKey(parsed);
-    if (seen.has(dedupKey)) continue;
+    if (seen.has(dedupKey)) {
+      throw new Error(`Duplicate normalized dependency key in mops.lock: ${key}`);
+    }
     seen.add(dedupKey);
 
-    const bomRef = `pkg:mops/${parsed.name}@${parsed.version}`;
+    const bomRef = `pkg:mops/${encodeURIComponent(parsed.name.toLowerCase())}@${encodeURIComponent(parsed.version)}`;
     refByNormalizedKey.set(dedupKey, bomRef);
 
     const component = {
@@ -128,7 +140,7 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
       purl: bomRef,
       "bom-ref": bomRef,
     };
-    const digest = computePackageDigest(lockHashes[key]);
+    const digest = computePackageDigest(lockHashes[key], key);
     if (digest) {
       component.hashes = [{ alg: "SHA-256", content: digest }];
     }
@@ -154,8 +166,14 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
 
   const rootDependsOn = Object.entries(lockDeps)
     .filter(([, version]) => typeof version === "string" && version.length > 0)
-    .map(([name, version]) => refByNormalizedKey.get(`${name.trim().toLowerCase()}@${version.trim()}`))
-    .filter(Boolean)
+    .map(([name, version]) => {
+      const targetKey = `${name.trim().toLowerCase()}@${version.trim()}`;
+      const resolved = refByNormalizedKey.get(targetKey);
+      if (!resolved) {
+        throw new Error(`Unresolved root dependency edge in mops.lock: ${targetKey}`);
+      }
+      return resolved;
+    })
     .sort(compareCodeUnits);
 
   const dependencies = [
@@ -166,8 +184,13 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
     ...components.map((component) => {
       const ref = component["bom-ref"];
       const resolvedChildren = (rawDepsByRef.get(ref) ?? [])
-        .map((childKey) => refByNormalizedKey.get(childKey))
-        .filter(Boolean)
+        .map((childKey) => {
+          const resolved = refByNormalizedKey.get(childKey);
+          if (!resolved) {
+            throw new Error(`Unresolved transitive dependency edge in mops.lock: ${ref} -> ${childKey}`);
+          }
+          return resolved;
+        })
         .sort(compareCodeUnits);
       return {
         ref,

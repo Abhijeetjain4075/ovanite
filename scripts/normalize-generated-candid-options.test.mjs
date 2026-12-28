@@ -39,22 +39,31 @@ test("wrapped optional encoders normalize truthiness checks to != null", () => {
   );
 });
 
-test("normalizes SubmissionStatus.new and { new_: null } deterministically", () => {
+test("normalizes SubmissionStatus.new and scoped { new_: null } deterministically", () => {
   const source = [
     'return "new" in value ? SubmissionStatus.new : "read" in value ? SubmissionStatus.read : value;',
-    "return value == SubmissionStatus.new ? {",
-    "    new_: null",
-    "} : value == SubmissionStatus.new_ ? {",
-    "    new: null",
-    "} : value;",
+    "function to_candid_variant_n61(_u: unknown, _d: unknown, value: SubmissionStatus): {",
+    "    new: null;",
+    "} | {",
+    "    read: null;",
+    "} {",
+    "    return value == SubmissionStatus.new ? {",
+    "        new_: null",
+    "    } : value == SubmissionStatus.new_ ? {",
+    "        new: null",
+    "    } : value;",
+    "}",
+    "const unrelated = { new_: null };",
+    "return value === null ? candid_none() : candid_some(value);",
   ].join("\n");
   const result = normalizeOptionalCandidValues(source);
 
-  assert.equal(result.replacements, 3);
+  assert.equal(result.replacements, 4);
   assert.ok(!result.content.includes("SubmissionStatus.new "));
-  assert.ok(!result.content.includes("new_: null"));
+  assert.ok(result.content.includes("const unrelated = { new_: null };"));
   assert.match(result.content, /SubmissionStatus\.new_/);
-  assert.match(result.content, /new: null/);
+  assert.match(result.content, /return value == null \? candid_none\(\) : candid_some\(value\);/);
+  assert.equal((result.content.match(/new_: null/g) ?? []).length, 1);
 });
 
 test("normalizes multiple optional fields but leaves unrelated code intact", () => {
@@ -78,7 +87,9 @@ test("normalization is idempotent", () => {
     "link: value.link ? candid_some(value.link) : candid_none(),",
     "kind: value.kind ? candid_some(to_candid_SubmissionKind_n62(value.kind)) : candid_none(),",
     "imageUrl: value.imageUrl != null ? candid_some(value.imageUrl) : candid_none(),",
-    "return value == SubmissionStatus.new ? { new_: null } : value;",
+    "function to_candid_variant_n61(_u: unknown, _d: unknown, value: SubmissionStatus): { new: null } {",
+    "    return value == SubmissionStatus.new ? { new_: null } : value;",
+    "}",
   ].join("\n");
   const once = normalizeOptionalCandidValues(input);
   const twice = normalizeOptionalCandidValues(once.content);

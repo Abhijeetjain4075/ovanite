@@ -289,9 +289,10 @@ service : {
   isCallerAdmin: () -> (bool) query;
   /// Returns whether the caller is the owner.
   isCallerOwner: () -> (bool) query;
-  /// Returns whether owner setup is closed. This is true when an owner already
-  /// exists OR when no owner principal has been configured. It is false only
-  /// while a configured owner principal is eligible to claim an empty deployment.
+  /// Returns whether owner setup is closed. This is true when the currently
+  /// configured owner has already claimed OR when no owner principal has been
+  /// configured. It becomes false when `ownerPrincipalText` is configured or
+  /// rotated to a principal that has not claimed yet.
   isOwnerClaimed: () -> (bool) query;
   /// Every admin. Admin only.
   listAdmins: () -> (vec Admin) query;

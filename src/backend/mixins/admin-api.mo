@@ -34,11 +34,12 @@ mixin (
     AdminLib.isOwner(admins, caller);
   };
 
-  /// Returns whether owner setup is closed. This is true when an owner already
-  /// exists OR when no owner principal has been configured. It is false only
-  /// while a configured owner principal is eligible to claim an empty deployment.
+  /// Returns whether owner setup is closed. This is true when the currently
+  /// configured owner has already claimed OR when no owner principal has been
+  /// configured. It becomes false when `ownerPrincipalText` is configured or
+  /// rotated to a principal that has not claimed yet.
   public query func isOwnerClaimed() : async Bool {
-    not AdminLib.isEmpty(admins) or not AdminLib.isOwnerBootstrapConfigured();
+    not AdminLib.isOwnerBootstrapConfigured() or AdminLib.hasActiveOwner(admins);
   };
 
   /// One-time ownership bootstrap. The caller must match the owner principal
@@ -69,6 +70,9 @@ mixin (
   /// Grants admin access to `principal` with `role`. Owner only.
   public shared ({ caller }) func addAdmin(principal : Principal, role : Types.AdminRole) : async Bool {
     requireOwner(caller);
+    if (role == #owner) {
+      return false;
+    };
     if (principal.isAnonymous()) {
       Runtime.trap("Invalid admin principal: anonymous principal is not allowed");
     };

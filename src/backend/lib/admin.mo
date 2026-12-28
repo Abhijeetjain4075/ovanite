@@ -26,14 +26,43 @@ module {
   /// It is NOT an authentication factor and must never authorize ownership.
   public let ownerEmail : Text = "therealabhijeetjain@gmail.com";
 
-  /// Returns the trimmed configured owner principal text when it is non-empty
-  /// and not a reserved IC pseudo-principal, or `null` otherwise.
+  func isPrincipalTextChar(c : Char) : Bool {
+    let code = c.toNat32();
+    (code >= 0x30 and code <= 0x39) or (code >= 0x61 and code <= 0x7a) or c == '-';
+  };
+
+  func isValidPrincipalText(text : Text) : Bool {
+    let len = text.size();
+    if (len < 5 or len > 63) { return false };
+    if (text.startsWith(#char '-') or text.endsWith(#char '-')) { return false };
+    var hasDash = false;
+    var prevDash = false;
+    for (c in text.chars()) {
+      if (not isPrincipalTextChar(c)) { return false };
+      if (c == '-') {
+        if (prevDash) { return false };
+        hasDash := true;
+        prevDash := true;
+      } else {
+        prevDash := false;
+      };
+    };
+    hasDash;
+  };
+
+  /// Returns the trimmed configured owner principal text when it is valid,
+  /// non-empty, and not a reserved IC pseudo-principal, or `null` otherwise.
   func configuredOwnerPrincipalText() : ?Text {
     switch (ownerPrincipalText) {
       case null { null };
       case (?raw) {
         let trimmed = raw.trim(#predicate(Char.isWhitespace));
-        if (trimmed == "" or trimmed == managementCanisterText or trimmed == "2vxsx-fae") {
+        if (
+          trimmed == "" or
+          trimmed == managementCanisterText or
+          trimmed == "2vxsx-fae" or
+          not isValidPrincipalText(trimmed)
+        ) {
           null;
         } else {
           ?trimmed;
@@ -58,9 +87,12 @@ module {
     };
   };
 
-  /// Returns every admin, owner first then by `addedAt`, then by `principal`.
+  /// Returns every active admin (excluding stale revoked owner records),
+  /// owner first then by `addedAt`, then by `principal`.
   public func listAdmins(admins : Map.Map<Principal, Types.Admin>) : [Types.Admin] {
-    let all = admins.values().toArray();
+    let all = admins.values().toArray().filter(func(a) {
+      if (a.isOwner) { isConfiguredOwner(a.principal) } else { true };
+    });
     all.sort(func(a, b) {
       if (a.isOwner and not b.isOwner) { #less }
       else if (b.isOwner and not a.isOwner) { #greater }
@@ -70,21 +102,38 @@ module {
     });
   };
 
-  /// Returns the admin record for `principal`, if any.
+  /// Returns the active admin record for `principal`, filtering stale owner
+  /// rows after an `ownerPrincipalText` rotation.
   public func getAdmin(
     admins : Map.Map<Principal, Types.Admin>,
     principal : Principal,
   ) : ?Types.Admin {
-    admins.get(principal);
+    switch (admins.get(principal)) {
+      case null { null };
+      case (?existing) {
+        if (existing.isOwner and not isConfiguredOwner(principal)) { null } else { ?existing };
+      };
+    };
   };
 
-  /// Returns whether the `admins` map is empty (no owner has claimed yet).
+  /// Returns whether the `admins` map is empty.
   public func isEmpty(admins : Map.Map<Principal, Types.Admin>) : Bool {
     admins.size() == 0;
   };
 
+  /// Returns whether the currently configured owner principal already holds an
+  /// active owner record in `admins`.
+  public func hasActiveOwner(admins : Map.Map<Principal, Types.Admin>) : Bool {
+    for (existing in admins.values()) {
+      if (existing.isOwner and isConfiguredOwner(existing.principal)) {
+        return true;
+      };
+    };
+    false;
+  };
+
   /// Records a non-owner admin with `role`. The special `#owner` role is
-  /// reserved for the one-time owner bootstrap and can never be delegated.
+  /// reserved for the owner bootstrap/rotation and can never be delegated.
   /// Returns `false` when the principal is anonymous/management canister,
   /// already exists, `role == #owner`, or the admin roster cap is reached.
   public func addAdmin(
@@ -116,15 +165,23 @@ module {
 
   /// Records only the explicitly preconfigured owner principal. Returns false
   /// when bootstrap is unconfigured, the caller is not the configured owner,
-  /// or an owner/admin record already exists.
+  /// or the currently configured owner has already claimed. When
+  /// `ownerPrincipalText` was rotated to a new principal, atomically removes
+  /// stale `isOwner` records before installing the new owner.
   public func claimOwner(
     admins : Map.Map<Principal, Types.Admin>,
     principal : Principal,
     email : ?Text,
     now : Nat,
   ) : Bool {
-    if (not isEmpty(admins)) { return false };
     if (not isConfiguredOwner(principal)) { return false };
+    if (hasActiveOwner(admins)) { return false };
+    let staleOwners = admins.values().toArray().filter(func(a) {
+      a.isOwner and not isConfiguredOwner(a.principal);
+    });
+    for (stale in staleOwners.values()) {
+      admins.remove(stale.principal);
+    };
     admins.add(principal, {
       principal;
       email;
@@ -144,7 +201,7 @@ module {
     switch (admins.get(principal)) {
       case null { false };
       case (?existing) {
-        if (existing.isOwner) { false } else {
+        if (existing.isOwner and isConfiguredOwner(principal)) { false } else {
           admins.remove(principal);
           true;
         };

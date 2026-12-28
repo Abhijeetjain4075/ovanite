@@ -20,15 +20,22 @@ module {
   public let maxRawUrlBytes : Nat = 4_096;
   public let maxImageKeyBytes : Nat = 256;
 
-  func isBidiControl(c : Char) : Bool {
+  func isBidiOrInvisible(c : Char) : Bool {
     let code = c.toNat32();
-    (code >= 0x202a and code <= 0x202e) or (code >= 0x2066 and code <= 0x2069);
+    code == 0x00ad or
+    code == 0x061c or
+    (code >= 0x200b and code <= 0x200f) or
+    (code >= 0x202a and code <= 0x202e) or
+    code == 0x2060 or
+    (code >= 0x2066 and code <= 0x2069) or
+    code == 0xfeff;
   };
 
   func isDisallowedControl(c : Char, allowLineBreaks : Bool) : Bool {
     let code = c.toNat32();
-    if (isBidiControl(c)) { return true };
-    if (code == 0x7f) { return true };
+    if (isBidiOrInvisible(c)) { return true };
+    if (code == 0x7f or (code >= 0x80 and code <= 0x9f)) { return true };
+    if (not allowLineBreaks and (code == 0x2028 or code == 0x2029)) { return true };
     if (code < 0x20) {
       if (allowLineBreaks and (code == 0x09 or code == 0x0a or code == 0x0d)) {
         return false;
@@ -47,108 +54,127 @@ module {
     false;
   };
 
-  func isAsciiAlphaNum(c : Char) : Bool {
+  func isAsciiAlpha(c : Char) : Bool {
     let code = c.toNat32();
-    (code >= 0x30 and code <= 0x39) or
-    (code >= 0x41 and code <= 0x5a) or
-    (code >= 0x61 and code <= 0x7a);
+    (code >= 0x41 and code <= 0x5a) or (code >= 0x61 and code <= 0x7a);
   };
 
-  func isAsciiHexDigit(c : Char) : Bool {
+  func isAsciiDigit(c : Char) : Bool {
     let code = c.toNat32();
-    (code >= 0x30 and code <= 0x39) or
-    (code >= 0x41 and code <= 0x46) or
-    (code >= 0x61 and code <= 0x66);
+    code >= 0x30 and code <= 0x39;
+  };
+
+  func isAsciiAlphaNum(c : Char) : Bool {
+    isAsciiDigit(c) or isAsciiAlpha(c);
+  };
+
+  func hexVal(c : Char) : Nat {
+    let code = c.toNat32();
+    if (code >= 0x30 and code <= 0x39) { (code - 0x30).toNat() }
+    else if (code >= 0x41 and code <= 0x46) { (code - 0x41 + 10).toNat() }
+    else if (code >= 0x61 and code <= 0x66) { (code - 0x61 + 10).toNat() }
+    else { 99 };
   };
 
   func isValidPort(port : Text) : Bool {
     let len = port.size();
     if (len == 0 or len > 5) { return false };
+    if (port.startsWith(#char '0')) { return false };
     var numeric : Nat = 0;
     for (c in port.chars()) {
-      let code = c.toNat32();
-      if (code < 0x30 or code > 0x39) { return false };
-      numeric := numeric * 10 + (code - 0x30).toNat();
+      if (not isAsciiDigit(c)) { return false };
+      numeric := numeric * 10 + (c.toNat32() - 0x30).toNat();
     };
     numeric >= 1 and numeric <= 65535;
   };
 
+  func parseIpv4Octet(part : Text) : ?Nat {
+    let len = part.size();
+    if (len == 0 or len > 3) { return null };
+    if (len > 1 and part.startsWith(#char '0')) { return null };
+    var value : Nat = 0;
+    for (c in part.chars()) {
+      if (not isAsciiDigit(c)) { return null };
+      value := value * 10 + (c.toNat32() - 0x30).toNat();
+    };
+    if (value > 255) { null } else { ?value };
+  };
+
+  func isDisallowedIpv4(a : Nat, b : Nat, c : Nat) : Bool {
+    a == 0 or
+    a == 10 or
+    a == 127 or
+    (a == 100 and b >= 64 and b <= 127) or
+    (a == 169 and b == 254) or
+    (a == 172 and b >= 16 and b <= 31) or
+    (a == 192 and b == 0 and (c == 0 or c == 2)) or
+    (a == 192 and b == 88 and c == 99) or
+    (a == 192 and b == 168) or
+    (a == 198 and (b == 18 or b == 19)) or
+    (a == 198 and b == 51 and c == 100) or
+    (a == 203 and b == 0 and c == 113) or
+    a >= 224;
+  };
+
   func isValidHostname(host : Text) : Bool {
-    if (host.size() == 0) { return false };
+    let len = host.size();
+    if (len == 0 or len > 253) { return false };
+    // Reject raw IPv6 literals for public HTTPS content/image/CTA URLs.
     if (host.startsWith(#char '[') or host.endsWith(#char ']')) {
-      if (not (host.startsWith(#char '[') and host.endsWith(#char ']'))) {
-        return false;
-      };
-      var index : Nat = 0;
-      let hostLen = host.size();
-      var innerLen : Nat = 0;
-      var hasColon = false;
-      for (c in host.chars()) {
-        if (index > 0 and index + 1 < hostLen) {
-          if (not (isAsciiHexDigit(c) or c == ':' or c == '.')) {
-            return false;
-          };
-          if (c == ':') { hasColon := true };
-          innerLen += 1;
-        };
-        index += 1;
-      };
-      return innerLen > 0 and hasColon;
+      return false;
     };
     if (host == "." or host.startsWith(#char '.') or host.endsWith(#char '.')) {
       return false;
     };
-    var previousDot = false;
-    for (c in host.chars()) {
-      if (c == '.') {
-        if (previousDot) { return false };
-        previousDot := true;
-      } else if (isAsciiAlphaNum(c) or c == '-') {
-        previousDot := false;
-      } else {
-        return false;
+    let lower = host.toLower();
+    if (
+      lower == "localhost" or
+      lower.endsWith(#text ".localhost") or
+      lower.endsWith(#text ".local") or
+      lower.endsWith(#text ".internal")
+    ) {
+      return false;
+    };
+    let segments = lower.split(#char '.').toArray();
+    if (segments.size() < 2) { return false };
+    for (segment in segments.values()) {
+      let segmentLen = segment.size();
+      if (segmentLen == 0 or segmentLen > 63) { return false };
+      if (segment.startsWith(#char '-') or segment.endsWith(#char '-')) { return false };
+      for (c in segment.chars()) {
+        if (not (isAsciiAlphaNum(c) or c == '-')) { return false };
       };
+    };
+    // Check IPv4 literals and reject private/loopback/link-local/CGNAT/reserved ranges.
+    if (segments.size() == 4) {
+      switch (parseIpv4Octet(segments[0]), parseIpv4Octet(segments[1]), parseIpv4Octet(segments[2]), parseIpv4Octet(segments[3])) {
+        case (?a, ?b, ?c, ?_) {
+          return not isDisallowedIpv4(a, b, c);
+        };
+        case _ {};
+      };
+    };
+    let tld = segments[segments.size() - 1];
+    if (tld.size() < 2) { return false };
+    if (tld.startsWith(#text "xn--")) {
+      return tld.size() >= 6;
+    };
+    for (c in tld.chars()) {
+      if (not isAsciiAlpha(c)) { return false };
     };
     true;
   };
 
   func isValidAuthority(authority : Text) : Bool {
     if (authority.size() == 0) { return false };
-    if (authority.contains(#char '@') or authority.contains(#char '%') or authority.contains(#char '\\')) {
+    if (
+      authority.contains(#char '@') or
+      authority.contains(#char '%') or
+      authority.contains(#char '\\') or
+      authority.startsWith(#char '[')
+    ) {
       return false;
     };
-    if (authority.startsWith(#char '[')) {
-      let hostChars = List.empty<Char>();
-      let portChars = List.empty<Char>();
-      var inBracket = true;
-      var sawClose = false;
-      var sawColon = false;
-      for (c in authority.chars()) {
-        if (inBracket) {
-          hostChars.add(c);
-          if (c == ']') {
-            inBracket := false;
-            sawClose := true;
-          };
-        } else if (not sawColon) {
-          if (c == ':') {
-            sawColon := true;
-          } else {
-            return false;
-          };
-        } else {
-          portChars.add(c);
-        };
-      };
-      if (not sawClose) { return false };
-      let host = Text.fromIter(hostChars.values());
-      if (not isValidHostname(host)) { return false };
-      if (sawColon) {
-        return isValidPort(Text.fromIter(portChars.values()));
-      };
-      return true;
-    };
-
     let hostChars = List.empty<Char>();
     let portChars = List.empty<Char>();
     var sawColon = false;
@@ -170,6 +196,49 @@ module {
     true;
   };
 
+  func exceedsRawByteCap(value : Text, maximumBytes : Nat) : Bool {
+    value.size() > maximumBytes or value.encodeUtf8().size() > maximumBytes;
+  };
+
+  func hasDangerousHrefEncoding(value : Text) : Bool {
+    let chars = value.chars().toArray();
+    var i : Nat = 0;
+    while (i + 2 < chars.size()) {
+      if (chars[i] == '%') {
+        let hi = hexVal(chars[i + 1]);
+        let lo = hexVal(chars[i + 2]);
+        if (hi < 16 and lo < 16) {
+          let byteVal = hi * 16 + lo;
+          // Reject encoded slash (%2f), backslash (%5c), dot (%2e), DEL (%7f),
+          // and ASCII control bytes (%00-%1f).
+          if (byteVal == 0x2f or byteVal == 0x5c or byteVal == 0x2e or byteVal <= 0x1f or byteVal == 0x7f) {
+            return true;
+          };
+        };
+      };
+      i += 1;
+    };
+    false;
+  };
+
+  func hasDotSegment(path : Text) : Bool {
+    let segment = List.empty<Char>();
+    for (c in path.chars()) {
+      if (c == '?' or c == '#') {
+        break;
+      };
+      if (c == '/') {
+        let seg = Text.fromIter(segment.values());
+        if (seg == "." or seg == "..") { return true };
+        segment.clear();
+      } else {
+        segment.add(c);
+      };
+    };
+    let last = Text.fromIter(segment.values());
+    last == "." or last == "..";
+  };
+
   /// Validates and normalizes required text at the canister boundary.
   func normalizeRequiredText(
     value : Text,
@@ -178,7 +247,7 @@ module {
     allowLineBreaks : Bool,
     fieldName : Text,
   ) : Text {
-    if (value.encodeUtf8().size() > maximumBytes + 1024) {
+    if (exceedsRawByteCap(value, maximumBytes + 1024)) {
       Runtime.trap(fieldName # " exceeds maximum byte size");
     };
     let normalized = value.trim(#predicate(Char.isWhitespace));
@@ -186,7 +255,7 @@ module {
     if (length == 0 or length > maximumChars) {
       Runtime.trap(fieldName # " has an invalid length");
     };
-    if (normalized.encodeUtf8().size() > maximumBytes) {
+    if (exceedsRawByteCap(normalized, maximumBytes)) {
       Runtime.trap(fieldName # " exceeds maximum byte size");
     };
     if (hasControlOrBidi(normalized, allowLineBreaks)) {
@@ -199,10 +268,11 @@ module {
   /// Site-copy fields are bounded independently from the frontend validation.
   func mergeText(patch : ?Text, current : ?Text) : ?Text {
     switch (patch) {
-      case (?value) {
-        if (value.encodeUtf8().size() > maxSiteContentFieldBytes) {
+      case (?raw) {
+        if (exceedsRawByteCap(raw, maxSiteContentFieldBytes)) {
           Runtime.trap("Site content fields must be 12000 UTF-8 bytes or fewer");
         };
+        let value = raw.trim(#predicate(Char.isWhitespace));
         if (Text.size(value) > 10000) {
           Runtime.trap("Site content fields must be 10000 characters or fewer");
         };
@@ -220,11 +290,11 @@ module {
   /// port authority, and no credentials, backslashes, percent-encoding in the
   /// authority, control characters, bidi overrides, or whitespace.
   func normalizeHttpsUrl(raw : Text, field : Text) : Text {
-    if (raw.encodeUtf8().size() > maxRawUrlBytes) {
-      Runtime.trap(field # " must be 2048 characters or fewer");
+    if (exceedsRawByteCap(raw, maxRawUrlBytes)) {
+      Runtime.trap(field # " must be 4096 bytes or fewer");
     };
     let url = raw.trim(#predicate(Char.isWhitespace));
-    if (Text.size(url) > 2048 or url.encodeUtf8().size() > maxUrlBytes) {
+    if (Text.size(url) > 2048 or exceedsRawByteCap(url, maxUrlBytes)) {
       Runtime.trap(field # " must be 2048 characters or fewer");
     };
     if (not url.startsWith(#text "https://")) {
@@ -267,8 +337,8 @@ module {
     switch (value) {
       case null { null };
       case (?raw) {
-        if (raw.encodeUtf8().size() > maxRawUrlBytes) {
-          Runtime.trap("Product link must be 2048 characters or fewer");
+        if (exceedsRawByteCap(raw, maxRawUrlBytes)) {
+          Runtime.trap("Product link must be 4096 bytes or fewer");
         };
         let url = raw.trim(#predicate(Char.isWhitespace));
         if (url == "") { return null };
@@ -292,8 +362,8 @@ module {
     switch (value) {
       case null { null };
       case (?raw) {
-        if (raw.encodeUtf8().size() > maxRawUrlBytes) {
-          Runtime.trap("Product image URL must be 2048 characters or fewer");
+        if (exceedsRawByteCap(raw, maxRawUrlBytes)) {
+          Runtime.trap("Product image URL must be 4096 bytes or fewer");
         };
         let url = raw.trim(#predicate(Char.isWhitespace));
         if (url == "") { return null };
@@ -319,21 +389,24 @@ module {
     switch (patch) {
       case null { current };
       case (?raw) {
-        if (raw.encodeUtf8().size() > maxRawUrlBytes) {
-          Runtime.trap("Site content link must be 2048 characters or fewer");
+        if (exceedsRawByteCap(raw, maxRawUrlBytes)) {
+          Runtime.trap("Site content link must be 4096 bytes or fewer");
         };
         let value = raw.trim(#predicate(Char.isWhitespace));
         if (value == "") { return null };
         if (value.startsWith(#text "https://")) {
           return ?normalizeHttpsUrl(value, "Site content link");
         };
-        if (Text.size(value) > 2048 or value.encodeUtf8().size() > maxUrlBytes) {
+        if (Text.size(value) > 2048 or exceedsRawByteCap(value, maxUrlBytes)) {
           Runtime.trap("Site content link must be 2048 characters or fewer");
         };
         // Same-origin paths only. A protocol-relative "//host" value would send
         // the visitor to another origin, so it is rejected like any other scheme.
         if (not value.startsWith(#text "/") or value.startsWith(#text "//")) {
           Runtime.trap("Site content link must be an https URL or an internal path");
+        };
+        if (hasDangerousHrefEncoding(value) or hasDotSegment(value)) {
+          Runtime.trap("Site content link contains disallowed path traversal or encoding");
         };
         for (c in value.chars()) {
           if (c.isWhitespace() or c == '\\' or isDisallowedControl(c, false)) {
@@ -629,6 +702,27 @@ module {
     now : Nat,
   ) : Types.SiteContent {
     let current = content.value;
+    let hasChange =
+      patch.heroHeadline != null or
+      patch.heroDescription != null or
+      patch.primaryCtaLabel != null or
+      patch.primaryCtaHref != null or
+      patch.secondaryCtaLabel != null or
+      patch.secondaryCtaHref != null or
+      patch.philosophyTitle != null or
+      patch.philosophyBody != null or
+      patch.approachTitle != null or
+      patch.approachBody != null or
+      patch.aboutTitle != null or
+      patch.aboutBody != null or
+      patch.contactTitle != null or
+      patch.contactBody != null or
+      patch.waitlistTitle != null or
+      patch.waitlistBody != null or
+      patch.privacyBody != null or
+      patch.termsBody != null or
+      patch.footerText != null;
+    if (not hasChange) { return current };
     let updated : Types.SiteContent = {
       heroHeadline = mergeText(patch.heroHeadline, current.heroHeadline);
       heroDescription = mergeText(patch.heroDescription, current.heroDescription);
