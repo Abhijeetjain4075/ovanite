@@ -28,6 +28,40 @@ test("deployed Vercel builds default to the official ICP API host but do not inv
   );
 });
 
+test("Vercel preview and generic NODE_ENV=production fail closed for intake_api_origin unless explicitly set", () => {
+  const preview = buildRuntimeConfig({ VERCEL: "1", VERCEL_ENV: "preview" });
+  assert.equal(preview.intake_api_origin, "undefined");
+
+  const nodeProd = buildRuntimeConfig({ NODE_ENV: "production" });
+  assert.equal(nodeProd.intake_api_origin, "undefined");
+
+  const previewOverride = buildRuntimeConfig({
+    VERCEL: "1",
+    VERCEL_ENV: "preview",
+    OVANITE_INTAKE_API_ORIGIN: "https://intake-preview.example.test",
+  });
+  assert.equal(
+    previewOverride.intake_api_origin,
+    "https://intake-preview.example.test",
+  );
+});
+
+test("OVANITE_PUBLIC_FORMS_ENABLED=false acts as kill-switch for the default intake origin on production", () => {
+  const config = buildRuntimeConfig({
+    VERCEL: "1",
+    VERCEL_ENV: "production",
+    OVANITE_PUBLIC_FORMS_ENABLED: "false",
+  });
+  assert.equal(config.intake_api_origin, "undefined");
+
+  const configWhitespace = buildRuntimeConfig({
+    VERCEL: "1",
+    VERCEL_ENV: "production",
+    OVANITE_PUBLIC_FORMS_ENABLED: " FALSE ",
+  });
+  assert.equal(configWhitespace.intake_api_origin, "undefined");
+});
+
 test("configured public runtime values map to the required Caffeine template contract", () => {
   const config = buildRuntimeConfig({
     NODE_ENV: "production",

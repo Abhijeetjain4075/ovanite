@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useRef, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 
 import { PrimaryButton } from "@/components/shared/primitives";
 import { Input } from "@/components/ui/input";
@@ -35,6 +35,7 @@ export function WaitlistForm() {
   const navigate = useNavigate();
   const { actor, isFetching } = useBackendActor();
   const { isHealthy, isChecking } = useBackendHealth(actor, isFetching);
+  const submittingRef = useRef(false);
   const intakeOpen = isIntakeOpen();
   const publicFormsEnabled =
     intakeOpen || import.meta.env.VITE_PUBLIC_FORMS_ENABLED === "true";
@@ -64,6 +65,20 @@ export function WaitlistForm() {
       }
       navigate("/thank-you", { state: { kind: "waitlist" } });
     },
+    onError: (error) => {
+      if (error instanceof IntakeError && error.reason === "invalid") {
+        const mapped: FieldErrors<WaitlistFields> = {};
+        for (const field of Object.keys(FIELD_IDS) as WaitlistFields[]) {
+          if (typeof error.fields[field] === "string") {
+            mapped[field] = error.fields[field];
+          }
+        }
+        if (Object.keys(mapped).length > 0) setErrors(mapped);
+      }
+    },
+    onSettled: () => {
+      submittingRef.current = false;
+    },
   });
 
   function validate(): boolean {
@@ -78,9 +93,11 @@ export function WaitlistForm() {
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setAlreadyReceived(false);
     if (!validate()) return;
     if (!intakeOpen && (!actor || !isHealthy)) return;
+    submittingRef.current = true;
     const trimmedNote = note.trim();
     mutation.mutate({
       name: name.trim(),
@@ -94,7 +111,7 @@ export function WaitlistForm() {
       <output
         aria-live="polite"
         data-ocid="waitlist.disabled_state"
-        className="border border-border bg-card px-4 py-3 text-sm text-muted-foreground"
+        className="block border border-border bg-card px-4 py-3 text-sm text-muted-foreground"
       >
         Waitlist submissions are disabled until production persistence, abuse
         controls, and operational checks have been verified. No information is
@@ -109,11 +126,11 @@ export function WaitlistForm() {
         aria-live="polite"
         aria-busy={isChecking ? true : undefined}
         data-ocid="waitlist.unavailable_state"
-        className="border border-border bg-card px-4 py-3 text-sm text-muted-foreground"
+        className="block border border-border bg-card px-4 py-3 text-sm text-muted-foreground"
       >
-        The waitlist is temporarily unavailable until the submission service
-        passes its connectivity check. No information has been submitted. Please
-        check back soon.
+        {isChecking
+          ? "Checking submission service availability…"
+          : "The waitlist is temporarily unavailable until the submission service passes its connectivity check. No information has been submitted. Please check back soon."}
       </output>
     );
   }
@@ -209,6 +226,14 @@ export function WaitlistForm() {
           </p>
         ) : null}
       </div>
+
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        Read our{" "}
+        <Link to="/privacy" className="underline hover:text-foreground">
+          privacy notice
+        </Link>{" "}
+        for how waitlist registrations are stored, retained, and deleted.
+      </p>
 
       {alreadyReceived ? (
         <output

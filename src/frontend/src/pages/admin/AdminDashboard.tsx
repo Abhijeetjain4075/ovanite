@@ -5,13 +5,12 @@ import { SubmissionStatus } from "@/backend";
 
 import { AdminLayout } from "@/components/admin/AdminLayout";
 import { PageMeta } from "@/components/layout/PageMeta";
-import { SurfaceCard } from "@/components/shared/primitives";
+import { SecondaryButton, SurfaceCard } from "@/components/shared/primitives";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAdminFaqs } from "@/hooks/useAdminFaqs";
 import { useAdminProducts } from "@/hooks/useAdminProducts";
 import { useAdminSubmissions } from "@/hooks/useAdminSubmissions";
 import { useAdminTeam } from "@/hooks/useAdminTeam";
-import { useSiteContent } from "@/hooks/useSiteContent";
 import { formatDateTime } from "@/lib/format";
 
 const SKELETON_IDS = Array.from(
@@ -34,6 +33,7 @@ type StatCard = {
   detail: string;
   to: string;
   ocid: string;
+  isError: boolean;
 };
 
 export default function AdminDashboard() {
@@ -41,14 +41,15 @@ export default function AdminDashboard() {
   const faqs = useAdminFaqs();
   const submissions = useAdminSubmissions({});
   const team = useAdminTeam();
-  const siteContent = useSiteContent();
 
   const isLoading =
     products.isLoading ||
     faqs.isLoading ||
     submissions.isLoading ||
-    team.isLoading ||
-    siteContent.isLoading;
+    team.isLoading;
+
+  const hasError =
+    products.isError || faqs.isError || submissions.isError || team.isError;
 
   const productList = products.data ?? [];
   const faqList = faqs.data ?? [];
@@ -68,31 +69,39 @@ export default function AdminDashboard() {
   const stats: StatCard[] = [
     {
       label: "Products",
-      value: String(productList.length),
-      detail: `${publishedProducts} published`,
+      value: products.isError ? "—" : String(productList.length),
+      detail: products.isError
+        ? "Failed to load"
+        : `${publishedProducts} published`,
       to: "/admin/products",
       ocid: "admin.dashboard.products_card",
+      isError: products.isError,
     },
     {
       label: "FAQs",
-      value: String(faqList.length),
-      detail: `${publishedFaqs} published`,
+      value: faqs.isError ? "—" : String(faqList.length),
+      detail: faqs.isError ? "Failed to load" : `${publishedFaqs} published`,
       to: "/admin/faqs",
       ocid: "admin.dashboard.faqs_card",
+      isError: faqs.isError,
     },
     {
       label: "Submissions",
-      value: String(submissionList.length),
-      detail: `${unreadSubmissions} unread`,
+      value: submissions.isError ? "—" : String(submissionList.length),
+      detail: submissions.isError
+        ? "Failed to load"
+        : `${unreadSubmissions} unread`,
       to: "/admin/submissions",
       ocid: "admin.dashboard.submissions_card",
+      isError: submissions.isError,
     },
     {
       label: "Team",
-      value: String(teamList.length),
-      detail: "Admins with access",
+      value: team.isError ? "—" : String(teamList.length),
+      detail: team.isError ? "Failed to load" : "Admins with access",
       to: "/admin/team",
       ocid: "admin.dashboard.team_card",
+      isError: team.isError,
     },
   ];
 
@@ -103,6 +112,7 @@ export default function AdminDashboard() {
       <PageMeta
         title="Admin"
         description="Manage Ovanite products, FAQs, site copy, submissions, and team access."
+        noIndex
       />
       <AdminLayout
         title="Dashboard"
@@ -119,6 +129,28 @@ export default function AdminDashboard() {
           </div>
         ) : (
           <div className="space-y-10">
+            {hasError ? (
+              <div
+                role="alert"
+                data-ocid="admin.dashboard.error_state"
+                className="flex flex-wrap items-center justify-between gap-4 border border-destructive/40 bg-destructive/5 px-5 py-4 text-sm text-destructive"
+              >
+                <p>One or more dashboard summaries failed to load.</p>
+                <SecondaryButton
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    if (products.isError) void products.refetch();
+                    if (faqs.isError) void faqs.refetch();
+                    if (submissions.isError) void submissions.refetch();
+                    if (team.isError) void team.refetch();
+                  }}
+                >
+                  Retry failed
+                </SecondaryButton>
+              </div>
+            ) : null}
+
             <div className="grid gap-4 sm:grid-cols-2">
               {stats.map((stat) => (
                 <SurfaceCard
@@ -136,7 +168,13 @@ export default function AdminDashboard() {
                       <p className="mt-3 font-display text-4xl font-bold tracking-tight">
                         {stat.value}
                       </p>
-                      <p className="mt-2 text-sm text-muted-foreground">
+                      <p
+                        className={
+                          stat.isError
+                            ? "mt-2 text-sm text-destructive"
+                            : "mt-2 text-sm text-muted-foreground"
+                        }
+                      >
                         {stat.detail}
                       </p>
                     </div>
@@ -163,7 +201,14 @@ export default function AdminDashboard() {
                 </Link>
               </div>
 
-              {recent.length === 0 ? (
+              {submissions.isError ? (
+                <div
+                  role="alert"
+                  className="px-6 py-10 text-sm text-destructive"
+                >
+                  Could not load recent submissions.
+                </div>
+              ) : recent.length === 0 ? (
                 <div
                   data-ocid="admin.dashboard.submissions_empty_state"
                   className="px-6 py-10 text-sm text-muted-foreground"

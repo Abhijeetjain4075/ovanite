@@ -56,20 +56,35 @@ async function start(): Promise<void> {
 
   let config: RuntimeConfig = {};
   let problems: string[];
+  let loadFailed = false;
   try {
     config = await loadRuntimeConfig();
     problems = findRuntimeConfigProblems(config);
   } catch (error) {
+    loadFailed = true;
     problems = [
       error instanceof Error
         ? error.message
         : `${RUNTIME_CONFIG_PATH} could not be loaded.`,
     ];
   }
-  setRuntimeConfig(config);
-
   if (problems.length > 0) {
-    markRuntimeConfigDegraded(problems, { local });
+    const sanitized: RuntimeConfig = Object.create(null) as RuntimeConfig;
+    for (const [key, value] of Object.entries(config)) {
+      if (key === "backend_host" || key === "backend_canister_id") continue;
+      sanitized[key] = value;
+    }
+    const backendHasProblem =
+      loadFailed ||
+      problems.some(
+        (problem) =>
+          problem.startsWith("backend_host") ||
+          problem.startsWith("backend_canister_id"),
+      );
+    setRuntimeConfig(backendHasProblem ? sanitized : config);
+    markRuntimeConfigDegraded(problems, { local, fatal: loadFailed });
+  } else {
+    setRuntimeConfig(config);
   }
 
   renderApplication(root);

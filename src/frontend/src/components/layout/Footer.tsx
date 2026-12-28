@@ -3,6 +3,9 @@ import { Link } from "react-router-dom";
 import { OvaniteWordmark } from "@/components/brand/OvaniteMark";
 import { Container } from "@/components/layout/Container";
 import { useSiteContent } from "@/hooks/useSiteContent";
+import { ANALYTICS_COLLECTION_ENABLED } from "@/lib/consent";
+import { isIntakeOpen } from "@/lib/intake";
+import { resolveSiteCopy } from "@/lib/siteCopy";
 
 const FOOTER_NAV = [
   { label: "Products", to: "/products" },
@@ -23,9 +26,8 @@ const LEGAL_NAV = [
 export function Footer() {
   const { data: content } = useSiteContent();
   const year = new Date().getFullYear();
-  const footerText =
-    content?.footerText ??
-    "Ovanite builds software products designed to matter — precise, durable, and made for the long term.";
+  const { footerText } = resolveSiteCopy(content);
+  const intakeOpen = isIntakeOpen();
 
   return (
     <footer className="border-t border-border bg-ink text-ink-foreground">
@@ -42,7 +44,9 @@ export function Footer() {
           </div>
 
           <nav aria-label="Footer" className="md:col-span-3">
-            <h2 className="eyebrow text-ink-foreground/60">Navigate</h2>
+            <h2 className="font-mono text-xs font-medium uppercase tracking-[0.22em] text-ink-foreground/75">
+              Navigate
+            </h2>
             <ul className="mt-5 space-y-3">
               {FOOTER_NAV.map((link) => (
                 <li key={link.to}>
@@ -59,7 +63,9 @@ export function Footer() {
           </nav>
 
           <nav aria-label="Legal" className="md:col-span-2">
-            <h2 className="eyebrow text-ink-foreground/60">Legal</h2>
+            <h2 className="font-mono text-xs font-medium uppercase tracking-[0.22em] text-ink-foreground/75">
+              Legal
+            </h2>
             <ul className="mt-5 space-y-3">
               {LEGAL_NAV.map((link) => (
                 <li key={link.to}>
@@ -76,10 +82,13 @@ export function Footer() {
           </nav>
 
           <div className="md:col-span-2">
-            <h2 className="eyebrow text-ink-foreground/60">Availability</h2>
+            <h2 className="font-mono text-xs font-medium uppercase tracking-[0.22em] text-ink-foreground/75">
+              Availability
+            </h2>
             <p className="mt-5 max-w-xs text-sm leading-relaxed text-ink-foreground/70">
-              Contact and waitlist submissions are currently closed while the
-              production systems are being verified.
+              {intakeOpen
+                ? "Contact, waitlist, participant, and careers intake are open."
+                : "Contact and waitlist submissions are currently closed while the production systems are being verified."}
             </p>
           </div>
         </div>
@@ -88,7 +97,11 @@ export function Footer() {
           <p className="font-mono uppercase tracking-[0.16em]">
             © {year} Ovanite. All rights reserved.
           </p>
-          <p>Page-view analytics is currently disabled.</p>
+          <p>
+            {ANALYTICS_COLLECTION_ENABLED
+              ? "Optional page-view analytics requires consent."
+              : "Page-view analytics is currently disabled."}
+          </p>
         </div>
       </Container>
     </footer>

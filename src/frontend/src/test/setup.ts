@@ -8,7 +8,10 @@ import { setRuntimeConfig } from "@/lib/runtimeConfigStore";
 // Caffeine actor when the runtime contract names a canister. Seeding a canonical
 // principal keeps every existing `useActor` mock on the connected code path; the
 // disconnected gate itself is covered directly in `runtimeConfigStore.test.ts`.
-setRuntimeConfig({ backend_canister_id: "ryjl3-tyaaa-aaaaa-aaaba-cai" });
+setRuntimeConfig({
+  backend_host: "https://icp-api.io",
+  backend_canister_id: "ryjl3-tyaaa-aaaaa-aaaba-cai",
+});
 
 // Generated components expose stable `data-ocid` hooks; use them only when no
 // semantic query (role, label, text) can express the assertion.

@@ -95,13 +95,18 @@ export function buildRuntimeConfig(env = process.env) {
       })
     : PLACEHOLDER;
 
+  const isProductionVercel = env.VERCEL_ENV === "production";
+  const publicFormsExplicitlyDisabled =
+    typeof env.OVANITE_PUBLIC_FORMS_ENABLED === "string" &&
+    env.OVANITE_PUBLIC_FORMS_ENABLED.trim().toLowerCase() === "false";
+
   const intakeOriginRaw = clean(env.OVANITE_INTAKE_API_ORIGIN);
   const intakeApiOrigin = intakeOriginRaw
     ? validateHttpsUrl(intakeOriginRaw, "OVANITE_INTAKE_API_ORIGIN", {
         originOnly: true,
         allowLocalHttp: !isDeployedBuild,
       })
-    : isDeployedBuild
+    : isProductionVercel && !publicFormsExplicitlyDisabled
       ? DEFAULT_INTAKE_ORIGIN
       : PLACEHOLDER;
 

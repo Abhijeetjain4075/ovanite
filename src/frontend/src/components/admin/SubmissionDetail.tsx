@@ -1,4 +1,5 @@
 import { Check, Inbox, Loader2, Mail, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import { SubmissionStatus as Status } from "@/backend";
 import {
@@ -9,6 +10,7 @@ import {
 } from "@/components/shared/primitives";
 import { formatDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { isValidEmail } from "@/lib/validation";
 import type { Submission, SubmissionStatus } from "@/types/content";
 
 type SubmissionDetailProps = {
@@ -22,6 +24,7 @@ type SubmissionDetailProps = {
   isUpdating: boolean;
   isDeleting: boolean;
   actionError: string | null;
+  canEdit?: boolean;
 };
 
 const STATUS_LABEL: Record<SubmissionStatus, string> = {
@@ -31,14 +34,37 @@ const STATUS_LABEL: Record<SubmissionStatus, string> = {
 };
 
 function kindLabel(kind: Submission["kind"]): string {
-  return kind === "waitlist" ? "Waitlist" : "Contact";
+  if (kind === "waitlist") return "Waitlist";
+  if (kind === "contact") return "Contact";
+  return String(kind);
 }
 
-function Field({ label, value }: { label: string; value: string }) {
+function safeMailtoHref(email: string): string | null {
+  const trimmed = email.trim();
+  if (!isValidEmail(trimmed)) return null;
+  return `mailto:${trimmed}`;
+}
+
+function Field({
+  label,
+  value,
+  valueClassName,
+}: {
+  label: string;
+  value: string;
+  valueClassName?: string;
+}) {
   return (
     <div className="border-t border-border py-4">
       <dt className="eyebrow">{label}</dt>
-      <dd className="mt-2 break-words text-sm text-foreground">{value}</dd>
+      <dd
+        className={cn(
+          "mt-2 break-words text-sm text-foreground",
+          valueClassName,
+        )}
+      >
+        {value}
+      </dd>
     </div>
   );
 }
@@ -58,7 +84,16 @@ export function SubmissionDetail({
   isUpdating,
   isDeleting,
   actionError,
+  canEdit = true,
 }: SubmissionDetailProps) {
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const currentId = submission?.id ?? null;
+
+  useEffect(() => {
+    void currentId;
+    setConfirmingDelete(false);
+  }, [currentId]);
+
   if (isLoading) {
     return (
       <div
@@ -115,6 +150,7 @@ export function SubmissionDetail({
 
   const isUnread = submission.status === Status.new_;
   const isHandled = submission.status === Status.handled;
+  const mailto = safeMailtoHref(submission.email);
 
   return (
     <article
@@ -141,18 +177,26 @@ export function SubmissionDetail({
         </h2>
         <p className="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
           <Mail aria-hidden="true" className="h-4 w-4 shrink-0" />
-          <a
-            href={`mailto:${submission.email}`}
-            className="break-all underline-offset-4 hover:text-foreground hover:underline"
-          >
-            {submission.email}
-          </a>
+          {mailto ? (
+            <a
+              href={mailto}
+              className="break-all underline-offset-4 hover:text-foreground hover:underline"
+            >
+              {submission.email}
+            </a>
+          ) : (
+            <span className="break-all">{submission.email}</span>
+          )}
         </p>
       </header>
 
       <div className="p-6">
         <dl>
-          <Field label="Message" value={submission.message ?? "—"} />
+          <Field
+            label="Message"
+            value={submission.message ?? "—"}
+            valueClassName="whitespace-pre-wrap"
+          />
           <Field
             label="Received"
             value={formatDateTime(submission.createdAt)}
@@ -174,50 +218,81 @@ export function SubmissionDetail({
           </p>
         ) : null}
 
-        <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-border pt-6">
-          <PrimaryButton
-            type="button"
-            data-ocid="admin.submission_detail.mark_read_button"
-            onClick={onMarkRead}
-            disabled={isUpdating || !isUnread}
-          >
-            {isUpdating ? (
-              <Loader2
-                aria-hidden="true"
-                className="mr-2 h-4 w-4 animate-spin"
-              />
-            ) : (
+        {canEdit ? (
+          <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-border pt-6">
+            <PrimaryButton
+              type="button"
+              data-ocid="admin.submission_detail.mark_read_button"
+              onClick={onMarkRead}
+              disabled={isUpdating || !isUnread}
+            >
+              {isUpdating ? (
+                <Loader2
+                  aria-hidden="true"
+                  className="mr-2 h-4 w-4 animate-spin"
+                />
+              ) : (
+                <Check aria-hidden="true" className="mr-2 h-4 w-4" />
+              )}
+              Mark as read
+            </PrimaryButton>
+            <SecondaryButton
+              type="button"
+              data-ocid="admin.submission_detail.mark_handled_button"
+              onClick={onMarkHandled}
+              disabled={isUpdating || isHandled}
+            >
               <Check aria-hidden="true" className="mr-2 h-4 w-4" />
-            )}
-            Mark as read
-          </PrimaryButton>
-          <SecondaryButton
-            type="button"
-            data-ocid="admin.submission_detail.mark_handled_button"
-            onClick={onMarkHandled}
-            disabled={isUpdating || isHandled}
-          >
-            <Check aria-hidden="true" className="mr-2 h-4 w-4" />
-            Mark as handled
-          </SecondaryButton>
-          <SecondaryButton
-            type="button"
-            className="ml-auto border-destructive/40 text-destructive hover:bg-destructive/5 hover:text-destructive"
-            data-ocid="admin.submission_detail.delete_button"
-            onClick={onDelete}
-            disabled={isDeleting}
-          >
-            {isDeleting ? (
-              <Loader2
-                aria-hidden="true"
-                className="mr-2 h-4 w-4 animate-spin"
-              />
+              Mark as handled
+            </SecondaryButton>
+            {confirmingDelete ? (
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <SecondaryButton
+                  type="button"
+                  className="border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  data-ocid="admin.submission_detail.confirm_delete_button"
+                  onClick={() => {
+                    setConfirmingDelete(false);
+                    onDelete();
+                  }}
+                  disabled={isDeleting}
+                >
+                  {isDeleting ? (
+                    <Loader2
+                      aria-hidden="true"
+                      className="mr-2 h-4 w-4 animate-spin"
+                    />
+                  ) : null}
+                  Confirm delete
+                </SecondaryButton>
+                <SecondaryButton
+                  type="button"
+                  data-ocid="admin.submission_detail.cancel_delete_button"
+                  onClick={() => setConfirmingDelete(false)}
+                  disabled={isDeleting}
+                >
+                  Cancel
+                </SecondaryButton>
+              </div>
             ) : (
-              <Trash2 aria-hidden="true" className="mr-2 h-4 w-4" />
+              <SecondaryButton
+                type="button"
+                className="ml-auto border-destructive/40 text-destructive hover:bg-destructive/5 hover:text-destructive"
+                data-ocid="admin.submission_detail.delete_button"
+                onClick={() => setConfirmingDelete(true)}
+                disabled={isDeleting}
+              >
+                <Trash2 aria-hidden="true" className="mr-2 h-4 w-4" />
+                Delete
+              </SecondaryButton>
             )}
-            Delete
-          </SecondaryButton>
-        </div>
+          </div>
+        ) : (
+          <p className="mt-6 border-t border-border pt-4 text-xs text-muted-foreground">
+            Read-only viewer access. Status changes and deletion require editor
+            or owner permissions.
+          </p>
+        )}
       </div>
     </article>
   );

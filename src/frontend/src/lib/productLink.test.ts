@@ -23,6 +23,10 @@ describe("safeProductLink", () => {
     expect(safeProductLink("javascript:alert(1)")).toBeNull();
     expect(safeProductLink("data:text/html,<script>")).toBeNull();
     expect(safeProductLink("https://user:pass@example.com")).toBeNull();
+    expect(safeProductLink("https://example.com/\nfoo")).toBeNull();
+    expect(
+      safeProductLink(`https://example.com/${"a".repeat(2048)}`),
+    ).toBeNull();
     expect(safeProductLink("not-a-url")).toBeNull();
   });
 });

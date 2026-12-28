@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { Breadcrumbs } from "@/components/layout/Breadcrumbs";
@@ -23,6 +23,8 @@ import {
 import {
   ACCEPT_ATTRIBUTE,
   MAX_FILES,
+  MAX_FILE_BYTES,
+  MAX_TOTAL_BYTES,
   formatBytes,
   validateAttachmentSet,
 } from "@/lib/uploads";
@@ -33,7 +35,14 @@ import {
   validateNote,
 } from "@/lib/validation";
 
-type Field = "name" | "email" | "project" | "message" | "stack" | "repository";
+type Field =
+  | "name"
+  | "email"
+  | "project"
+  | "message"
+  | "stack"
+  | "repository"
+  | "status";
 
 const FIELD_IDS: Record<Field, string> = {
   name: "intake-name",
@@ -42,6 +51,7 @@ const FIELD_IDS: Record<Field, string> = {
   message: "intake-message",
   stack: "intake-stack",
   repository: "intake-repository",
+  status: "intake-status",
 };
 
 const STATUS_OPTIONS = [
@@ -57,6 +67,9 @@ function validateRepository(value: string): string | undefined {
   try {
     const parsed = new URL(value.trim());
     if (parsed.protocol !== "https:") return "Use an https:// link.";
+    if (parsed.username || parsed.password) {
+      return "Do not include credentials in the link.";
+    }
   } catch {
     return "Enter a valid https:// link.";
   }
@@ -73,6 +86,7 @@ function validateRepository(value: string): string | undefined {
  */
 export default function SubmitProject() {
   const open = isIntakeOpen();
+  const submittingRef = useRef(false);
 
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -109,37 +123,33 @@ export default function SubmitProject() {
 
   function applyServerErrors(fields: IntakeFieldErrors): void {
     if (typeof fields.files === "string") setFileError(fields.files);
-    const mapped: Partial<Record<Field, string>> = {};
+    const mapped: Partial<Record<Field | "consent", string>> = {};
     for (const field of Object.keys(FIELD_IDS) as Field[]) {
-      const message = fields[field];
-      if (typeof message === "string") mapped[field] = message;
+      const msg = fields[field];
+      if (typeof msg === "string") mapped[field] = msg;
     }
+    if (typeof fields.consent === "string") mapped.consent = fields.consent;
     if (Object.keys(mapped).length > 0) setErrors(mapped);
   }
 
-  /**
-   * Merges a new pick into the current selection so replacing one file does not
-   * silently drop the others. The first problem is shown once, before upload.
-   */
   function handleFiles(event: React.ChangeEvent<HTMLInputElement>): void {
     const picked = Array.from(event.target.files ?? []);
     if (picked.length === 0) return;
 
     const merged = [...files];
     for (const file of picked) {
-      const duplicate = merged.some(
+      const isDup = merged.some(
         (existing) =>
           existing.name === file.name &&
           existing.size === file.size &&
           existing.lastModified === file.lastModified,
       );
-      if (!duplicate) merged.push(file);
+      if (!isDup) merged.push(file);
     }
 
     const problem = validateAttachmentSet(merged);
     setFileError(problem ?? null);
     if (!problem) setFiles(merged);
-    // Let the same file be picked again after it was removed.
     event.target.value = "";
   }
 
@@ -151,6 +161,7 @@ export default function SubmitProject() {
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setFailure(null);
     setDuplicate(false);
     if (!validate()) return;
@@ -160,7 +171,9 @@ export default function SubmitProject() {
       setFileError(attachmentProblem);
       return;
     }
+    setFileError(null);
 
+    submittingRef.current = true;
     setPending(true);
     try {
       const outcome = await submitIntake(
@@ -195,6 +208,7 @@ export default function SubmitProject() {
         );
       }
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }
@@ -205,6 +219,7 @@ export default function SubmitProject() {
         <PageMeta
           title="Participant submission"
           description="Participant submission intake is not open on this deployment."
+          noIndex
         />
         <Breadcrumbs
           items={[
@@ -284,7 +299,11 @@ export default function SubmitProject() {
           <div className="lg:col-span-7">
             <SurfaceCard className="p-6 md:p-8">
               {received !== null ? (
-                <output aria-live="polite" data-ocid="intake.received_state">
+                <output
+                  aria-live="polite"
+                  data-ocid="intake.received_state"
+                  className="block"
+                >
                   <h2 className="font-display text-2xl font-semibold">
                     Submission received.
                   </h2>
@@ -293,7 +312,7 @@ export default function SubmitProject() {
                     published rubric. No further action is needed.
                   </p>
                   {received ? (
-                    <p className="mt-4 font-mono text-xs text-muted-foreground">
+                    <p className="mt-4 break-all font-mono text-xs text-muted-foreground">
                       Reference: {received}
                     </p>
                   ) : null}
@@ -305,15 +324,17 @@ export default function SubmitProject() {
                     </p>
                   ) : null}
                   <div className="mt-6 flex flex-wrap gap-3">
-                    <SecondaryButton asChild>
-                      <Link
-                        to="/participants/status"
-                        state={{ reference: received }}
-                        data-ocid="intake.status_link"
-                      >
-                        Check review status
-                      </Link>
-                    </SecondaryButton>
+                    {received ? (
+                      <SecondaryButton asChild>
+                        <Link
+                          to="/participants/status"
+                          state={{ reference: received }}
+                          data-ocid="intake.status_link"
+                        >
+                          Check review status
+                        </Link>
+                      </SecondaryButton>
+                    ) : null}
                     <SecondaryButton asChild>
                       <Link to="/participants">Back to participants</Link>
                     </SecondaryButton>
@@ -489,14 +510,20 @@ export default function SubmitProject() {
                     </div>
 
                     <div>
-                      <Label htmlFor="intake-status" className="mb-2">
+                      <Label htmlFor={FIELD_IDS.status} className="mb-2">
                         Stage
                       </Label>
                       <select
-                        id="intake-status"
+                        id={FIELD_IDS.status}
                         name="status"
                         value={status}
                         onChange={(event) => setStatus(event.target.value)}
+                        aria-invalid={errors.status ? true : undefined}
+                        aria-describedby={
+                          errors.status
+                            ? `${FIELD_IDS.status}-error`
+                            : undefined
+                        }
                         data-ocid="intake.status_input"
                         className="h-11 w-full rounded-sm border border-input bg-background px-3 text-sm"
                       >
@@ -506,6 +533,15 @@ export default function SubmitProject() {
                           </option>
                         ))}
                       </select>
+                      {errors.status ? (
+                        <p
+                          id={`${FIELD_IDS.status}-error`}
+                          role="alert"
+                          className="mt-2 text-sm text-destructive"
+                        >
+                          {errors.status}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
@@ -552,7 +588,11 @@ export default function SubmitProject() {
                       accept={ACCEPT_ATTRIBUTE}
                       onChange={handleFiles}
                       data-ocid="intake.files_input"
-                      aria-describedby="intake-files-hint"
+                      aria-describedby={
+                        fileError
+                          ? "intake-files-hint intake-files-error"
+                          : "intake-files-hint"
+                      }
                       aria-invalid={fileError ? true : undefined}
                       className="block w-full cursor-pointer rounded-sm border border-input bg-background px-3 py-2 text-sm file:mr-3 file:rounded-sm file:border-0 file:bg-secondary file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-secondary-foreground"
                     />
@@ -561,11 +601,14 @@ export default function SubmitProject() {
                       className="mt-2 text-xs text-muted-foreground"
                     >
                       A zip or tarball of your source, a PDF, or a single source
-                      file. Up to {MAX_FILES} files, 20 MB each and 25 MB in
-                      total. Files are reviewed privately and never published.
+                      file. Up to {MAX_FILES} files,{" "}
+                      {formatBytes(MAX_FILE_BYTES)} each and{" "}
+                      {formatBytes(MAX_TOTAL_BYTES)} in total. Files are
+                      reviewed privately and never published.
                     </p>
                     {fileError ? (
                       <p
+                        id="intake-files-error"
                         role="alert"
                         data-ocid="intake.files_error"
                         className="mt-2 text-sm text-destructive"
@@ -611,6 +654,9 @@ export default function SubmitProject() {
                         checked={consent}
                         onChange={(event) => setConsent(event.target.checked)}
                         aria-invalid={errors.consent ? true : undefined}
+                        aria-describedby={
+                          errors.consent ? "intake-consent-error" : undefined
+                        }
                         data-ocid="intake.consent_checkbox"
                         className="mt-1 h-4 w-4 rounded-sm border border-input"
                       />
@@ -626,7 +672,11 @@ export default function SubmitProject() {
                       </span>
                     </label>
                     {errors.consent ? (
-                      <p role="alert" className="mt-2 text-sm text-destructive">
+                      <p
+                        id="intake-consent-error"
+                        role="alert"
+                        className="mt-2 text-sm text-destructive"
+                      >
                         {errors.consent}
                       </p>
                     ) : null}

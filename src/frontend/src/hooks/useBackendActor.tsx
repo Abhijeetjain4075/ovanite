@@ -1,5 +1,11 @@
 import { useActor } from "@caffeineai/core-infrastructure";
-import { Component, type ReactNode, createContext, useContext } from "react";
+import {
+  Component,
+  type ReactNode,
+  createContext,
+  useContext,
+  useMemo,
+} from "react";
 
 import { type Backend, createActor } from "@/backend";
 import { isBackendConfigured } from "@/lib/runtimeConfigStore";
@@ -12,12 +18,6 @@ import { isBackendConfigured } from "@/lib/runtimeConfigStore";
  * it mounts. A deployment that intentionally runs without a canister therefore
  * produced that diagnostic on every page, which is noise in visitor consoles and
  * in browser-error telemetry.
- *
- * The fix is structural rather than cosmetic: the actor-owning component is only
- * rendered when the runtime contract actually names a canonical canister
- * principal. Rendering (not calling) a hook conditionally is legal, so the hook
- * order inside the connected provider stays stable, and a real canister
- * deployment takes exactly the previous code path.
  */
 export type BackendActorState = {
   actor: Backend | null;
@@ -30,10 +30,14 @@ const BackendActorContext = createContext<BackendActorState>(DISCONNECTED);
 
 function ConnectedBackendActorProvider({ children }: { children: ReactNode }) {
   const { actor, isFetching } = useActor(createActor);
+  const resolvedActor = actor ?? null;
+  const resolvedFetching = Boolean(isFetching);
+  const value = useMemo<BackendActorState>(
+    () => ({ actor: resolvedActor, isFetching: resolvedFetching }),
+    [resolvedActor, resolvedFetching],
+  );
   return (
-    <BackendActorContext.Provider
-      value={{ actor: actor ?? null, isFetching: Boolean(isFetching) }}
-    >
+    <BackendActorContext.Provider value={value}>
       {children}
     </BackendActorContext.Provider>
   );
@@ -54,9 +58,10 @@ class ActorFailureBoundary extends Component<
     return { failed: true };
   }
 
-  componentDidCatch(): void {
-    console.debug(
+  componentDidCatch(error: unknown): void {
+    console.warn(
       "[backend] actor unavailable; continuing without backend features.",
+      error,
     );
   }
 

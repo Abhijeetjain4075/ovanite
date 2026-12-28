@@ -21,12 +21,16 @@ test("serves the runtime configuration contract as JSON", async ({ request }) =>
   }
 });
 
+test("serves crawl and brand assets", async ({ request }) => {
+  for (const path of ["/robots.txt", "/sitemap.xml", "/llms.txt", "/assets/images/ovanite-social.png"]) {
+    const response = await request.get(path);
+    expect(response.status(), path).toBe(200);
+  }
+});
+
 test("home page renders the application instead of a configuration failure", async ({
   page,
 }) => {
-  // Uncaught exceptions are always a failure. Console errors are checked
-  // separately: an unconfigured local build legitimately reports the missing
-  // Caffeine actor id, and the smoke lane deliberately runs without a backend.
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(String(error)));
@@ -36,9 +40,11 @@ test("home page renders the application instead of a configuration failure", asy
 
   await page.goto("/");
   await expect(page.locator("main").first()).toBeVisible();
-  await expect(
-    page.locator("[data-ocid='runtime-config-error']"),
-  ).toHaveCount(0);
+  await expect(page.locator("[data-ocid='startup-failure']")).toHaveCount(0);
+  const configErrorAttr = await page.evaluate(
+    () => document.documentElement.dataset.runtimeConfigError,
+  );
+  expect(configErrorAttr).toBeUndefined();
   await expect(page).toHaveTitle(/\S/);
 
   expect(pageErrors, pageErrors.join("\n")).toEqual([]);
@@ -59,6 +65,15 @@ test("client-side navigation reaches the products page", async ({ page }) => {
   await expect(
     page.getByRole("heading", { name: "Products in the field." }),
   ).toBeVisible();
+});
+
+test("key public routes render cleanly", async ({ page }) => {
+  for (const route of ["/about", "/contact", "/waitlist", "/participants", "/careers", "/terms", "/privacy"]) {
+    const response = await page.goto(route);
+    expect(response?.status(), route).toBe(200);
+    await expect(page.locator("main").first()).toBeVisible();
+    await expect(page.locator("[data-ocid='startup-failure']")).toHaveCount(0);
+  }
 });
 
 test("a deep link is served the SPA shell", async ({ page }) => {

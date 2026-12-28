@@ -3,9 +3,12 @@ import { Link } from "react-router-dom";
 
 import { Container } from "@/components/layout/Container";
 import { PrimaryButton, SecondaryButton } from "@/components/shared/primitives";
+import { isIntakeOpen } from "@/lib/intake";
 
-/** Closing call to action with links to available informational pages. */
+/** Closing call to action with links tailored to current intake status. */
 export function ContactCta() {
+  const intakeOpen = isIntakeOpen();
+
   return (
     <section
       data-ocid="home.contact_cta_section"
@@ -29,9 +32,9 @@ export function ContactCta() {
 
           <div className="flex flex-col justify-end md:col-span-5">
             <p className="max-w-md text-pretty text-lg leading-relaxed text-ink-foreground/70">
-              Contact and waitlist intake are currently closed while production
-              systems are being verified. Explore our approach and products in
-              development in the meantime.
+              {intakeOpen
+                ? "Contact and waitlist intake are open. Reach out directly, or explore our approach and products in development."
+                : "Contact and waitlist intake are currently closed while production systems are being verified. Explore our approach and products in development in the meantime."}
             </p>
             <div className="mt-9 flex flex-wrap gap-3">
               <PrimaryButton asChild size="lg">
@@ -45,8 +48,11 @@ export function ContactCta() {
                 size="lg"
                 className="border-ink-foreground/25 bg-transparent text-ink-foreground hover:bg-ink-foreground/10 hover:text-ink-foreground"
               >
-                <Link to="/about" data-ocid="home.about_cta_button">
-                  Learn about Ovanite
+                <Link
+                  to={intakeOpen ? "/contact" : "/about"}
+                  data-ocid="home.about_cta_button"
+                >
+                  {intakeOpen ? "Contact Ovanite" : "Learn about Ovanite"}
                 </Link>
               </SecondaryButton>
             </div>

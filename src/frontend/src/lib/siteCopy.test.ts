@@ -38,7 +38,7 @@ describe("resolveSiteCopy", () => {
 
     expect(copy.heroHeadline).toBe("Custom headline");
     expect(copy.primaryCtaLabel).toBe("See the work");
-    expect(copy.primaryCtaHref).toBe("https://example.com");
+    expect(copy.primaryCtaHref).toBe("https://example.com/");
     expect(copy.footerText).toBe("Custom footer");
     // Unset fields still fall back.
     expect(copy.philosophyTitle).toBe("Built with purpose.");
@@ -59,17 +59,22 @@ describe("resolveSiteCopy", () => {
 });
 
 describe("safeHref", () => {
-  it("keeps absolute http(s) URLs and same-origin paths", () => {
+  it("keeps normalized HTTPS URLs and same-origin paths", () => {
     expect(safeHref("https://example.com/pricing", "/products")).toBe(
       "https://example.com/pricing",
-    );
-    expect(safeHref("http://example.com", "/products")).toBe(
-      "http://example.com",
     );
     expect(safeHref("/waitlist", "/products")).toBe("/waitlist");
   });
 
-  it("falls back for blank, scheme-relative and script URLs", () => {
+  it("rejects insecure HTTP, control chars, credentials, blank, scheme-relative and script URLs", () => {
+    expect(safeHref("http://example.com", "/products")).toBe("/products");
+    expect(safeHref("https://user:pass@example.com", "/products")).toBe(
+      "/products",
+    );
+    expect(safeHref("https://example.com/\nfoo", "/products")).toBe(
+      "/products",
+    );
+    expect(safeHref("/wait\tlist", "/products")).toBe("/products");
     expect(safeHref(undefined, "/products")).toBe("/products");
     expect(safeHref("   ", "/products")).toBe("/products");
     expect(safeHref("//evil.example", "/products")).toBe("/products");
@@ -93,9 +98,11 @@ describe("safeHref", () => {
 });
 
 describe("isAbsoluteUrl", () => {
-  it("recognises http and https URLs and rejects internal paths", () => {
+  it("recognises clean HTTPS URLs and rejects HTTP, control chars, credentials, and internal paths", () => {
     expect(isAbsoluteUrl("https://example.com")).toBe(true);
-    expect(isAbsoluteUrl("http://example.com")).toBe(true);
+    expect(isAbsoluteUrl("http://example.com")).toBe(false);
+    expect(isAbsoluteUrl("https://user:pass@example.com")).toBe(false);
+    expect(isAbsoluteUrl("https://example.com/\x00")).toBe(false);
     expect(isAbsoluteUrl("/products")).toBe(false);
     expect(isAbsoluteUrl("products")).toBe(false);
   });

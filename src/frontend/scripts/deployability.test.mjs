@@ -42,11 +42,17 @@ test("a placeholder canister ID is refused even when the host is configured", ()
 test("optional settings are reported as warnings, never as blocking problems", () => {
   const config = buildRuntimeConfig(deployed);
   const warnings = describeDeployabilityWarnings(config);
-  assert.equal(warnings.length, 3);
+  assert.equal(warnings.length, 4);
   assert.match(warnings.join("\n"), /ii_derivation_origin is unset/);
   assert.match(warnings.join("\n"), /storage_gateway_url is unset/);
   assert.match(warnings.join("\n"), /project_id is unset/);
-  assert.doesNotMatch(warnings.join("\n"), /intake_api_origin is unset/);
+  assert.match(warnings.join("\n"), /intake_api_origin is unset/);
+
+  const vercelProdWarnings = describeDeployabilityWarnings(
+    buildRuntimeConfig({ ...deployed, VERCEL_ENV: "production" }),
+  );
+  assert.equal(vercelProdWarnings.length, 3);
+  assert.doesNotMatch(vercelProdWarnings.join("\n"), /intake_api_origin is unset/);
 });
 
 test("an unconfigured development build reports the closed intake", () => {

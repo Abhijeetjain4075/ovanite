@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { AdminNav } from "@/components/admin/AdminNav";
+import { ROLE_LABELS } from "@/components/admin/AdminTeamList";
 import { Container } from "@/components/layout/Container";
 import { useAdmin } from "@/hooks/useAdmin";
 
@@ -44,7 +45,7 @@ export function AdminLayout({
           <AdminNav />
           {admin ? (
             <p className="mt-4 hidden break-all px-4 font-mono text-[0.6875rem] leading-relaxed text-muted-foreground md:block">
-              {admin.isOwner ? "Owner" : "Admin"} · {admin.principal.toText()}
+              {ROLE_LABELS[admin.role]} · {admin.principal.toText()}
             </p>
           ) : null}
         </div>

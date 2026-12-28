@@ -11,6 +11,8 @@ import {
   SurfaceCard,
 } from "@/components/shared/primitives";
 import { type PublicVacancy, fetchVacancy, isCareersOpen } from "@/lib/careers";
+import { sectionIndex } from "@/lib/format";
+import { formatCompensation } from "@/pages/Careers";
 
 type RoleState =
   | { status: "loading" }
@@ -72,14 +74,14 @@ export default function CareerRole() {
       setState({ status: "not_found" });
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     setState({ status: "loading" });
-    fetchVacancy({ slug })
+    fetchVacancy({ slug, signal: controller.signal })
       .then((vacancy) => {
-        if (!cancelled) setState({ status: "ready", vacancy });
+        if (!controller.signal.aborted) setState({ status: "ready", vacancy });
       })
       .catch((error: unknown) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         if (
           error instanceof Error &&
           "reason" in error &&
@@ -97,14 +99,14 @@ export default function CareerRole() {
         });
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [open, slug]);
 
   if (state.status === "loading") {
     return (
       <>
-        <PageMeta title="Role" description="Open role at Ovanite." />
+        <PageMeta title="Role" description="Open role at Ovanite." noIndex />
         <Breadcrumbs
           items={[
             { label: "Home", to: "/" },
@@ -127,6 +129,7 @@ export default function CareerRole() {
         <PageMeta
           title="Role"
           description="This vacancy is not open at Ovanite."
+          noIndex
         />
         <Breadcrumbs
           items={[
@@ -158,6 +161,51 @@ export default function CareerRole() {
   }
 
   const { vacancy } = state;
+  const sections: {
+    label: string;
+    title: string;
+    content: React.ReactNode;
+  }[] = [
+    {
+      label: "Responsibilities",
+      title: "What you will own",
+      content: <BulletList items={vacancy.responsibilities} />,
+    },
+    {
+      label: "Required",
+      title: "Required skills",
+      content: <BulletList items={vacancy.requiredSkills} />,
+    },
+    ...(vacancy.preferredSkills.length > 0
+      ? [
+          {
+            label: "Preferred",
+            title: "Preferred skills",
+            content: <BulletList items={vacancy.preferredSkills} />,
+          },
+        ]
+      : []),
+    {
+      label: "Evidence",
+      title: "Evidence we expect",
+      content: <BulletList items={vacancy.evidenceExpectations} />,
+    },
+    {
+      label: "Criteria",
+      title: "Qualification criteria",
+      content: <BulletList items={vacancy.qualificationCriteria} />,
+    },
+    {
+      label: "Assessment",
+      title: "Assessment expectations",
+      content: (
+        <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">
+          {vacancy.assessmentExpectations}
+        </p>
+      ),
+    },
+  ];
+
   return (
     <>
       <PageMeta title={vacancy.title} description={vacancy.summary} />
@@ -184,9 +232,7 @@ export default function CareerRole() {
               ) : null}
               {vacancy.compensation ? (
                 <MicroBadge>
-                  {vacancy.compensation.currency}{" "}
-                  {vacancy.compensation.amount.toLocaleString("en-IN")} per
-                  month
+                  {formatCompensation(vacancy.compensation)}
                 </MicroBadge>
               ) : null}
             </div>
@@ -196,7 +242,7 @@ export default function CareerRole() {
             <p className="mt-6 text-lg leading-relaxed text-muted-foreground">
               {vacancy.summary}
             </p>
-            <p className="mt-4 text-sm leading-relaxed">
+            <p className="mt-4 whitespace-pre-wrap text-sm leading-relaxed">
               {vacancy.rolePurpose}
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
@@ -221,7 +267,7 @@ export default function CareerRole() {
                   <dt className="font-medium">Compensation</dt>
                   <dd className="text-muted-foreground">
                     {vacancy.compensation
-                      ? `${vacancy.compensation.currency} ${vacancy.compensation.amount.toLocaleString("en-IN")} per month`
+                      ? formatCompensation(vacancy.compensation)
                       : "Not yet confirmed for public display."}
                   </dd>
                 </div>
@@ -256,36 +302,16 @@ export default function CareerRole() {
       <section className="border-y border-border bg-muted/40">
         <Container className="py-16 md:py-20">
           <div className="grid gap-10 lg:grid-cols-2">
-            <Section
-              index="01"
-              label="Responsibilities"
-              title="What you will own"
-            >
-              <BulletList items={vacancy.responsibilities} />
-            </Section>
-            <Section index="02" label="Required" title="Required skills">
-              <BulletList items={vacancy.requiredSkills} />
-            </Section>
-            {vacancy.preferredSkills.length > 0 ? (
-              <Section index="03" label="Preferred" title="Preferred skills">
-                <BulletList items={vacancy.preferredSkills} />
+            {sections.map((section, idx) => (
+              <Section
+                key={section.label}
+                index={sectionIndex(idx + 1)}
+                label={section.label}
+                title={section.title}
+              >
+                {section.content}
               </Section>
-            ) : null}
-            <Section index="04" label="Evidence" title="Evidence we expect">
-              <BulletList items={vacancy.evidenceExpectations} />
-            </Section>
-            <Section index="05" label="Criteria" title="Qualification criteria">
-              <BulletList items={vacancy.qualificationCriteria} />
-            </Section>
-            <Section
-              index="06"
-              label="Assessment"
-              title="Assessment expectations"
-            >
-              <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-                {vacancy.assessmentExpectations}
-              </p>
-            </Section>
+            ))}
           </div>
         </Container>
       </section>

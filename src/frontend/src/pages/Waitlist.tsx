@@ -15,7 +15,11 @@ export default function Waitlist() {
     <>
       <PageMeta
         title="Waitlist"
-        description="Ovanite waitlist registration is currently closed. No information is collected on this page."
+        description={
+          intakeOpen
+            ? "Join the Ovanite waitlist to hear when new software products launch."
+            : "Ovanite waitlist registration is currently closed. No information is collected on this page."
+        }
       />
       <Breadcrumbs
         items={[{ label: "Home", to: "/" }, { label: "Waitlist" }]}

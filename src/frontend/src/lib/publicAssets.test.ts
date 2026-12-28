@@ -33,7 +33,7 @@ describe("sitemap.xml", () => {
     const sitemap = readPublic("sitemap.xml");
 
     for (const route of PUBLIC_ROUTES) {
-      expect(sitemap).toContain(`__PUBLIC_ORIGIN__${route}`);
+      expect(sitemap).toContain(`<loc>__PUBLIC_ORIGIN__${route}</loc>`);
     }
   });
 

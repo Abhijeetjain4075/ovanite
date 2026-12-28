@@ -51,7 +51,7 @@ export function Hero({ copy }: HeroProps) {
                 {primaryExternal ? (
                   <a
                     href={copy.primaryCtaHref}
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     target="_blank"
                     data-ocid="home.primary_cta_button"
                   >
@@ -72,7 +72,7 @@ export function Hero({ copy }: HeroProps) {
                 {secondaryExternal ? (
                   <a
                     href={copy.secondaryCtaHref}
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     target="_blank"
                     data-ocid="home.secondary_cta_button"
                   >

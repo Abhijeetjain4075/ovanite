@@ -1,4 +1,6 @@
 import { intakeApiOrigin } from "./runtimeConfigStore";
+import { currentPublicOrigin } from "./seo";
+import { validateAttachmentSet } from "./uploads";
 
 /**
  * Browser client for the Ovanite intake service.
@@ -61,10 +63,45 @@ export class IntakeError extends Error {
 const REQUEST_TIMEOUT_MS = 20_000;
 /**
  * An attachment submission can carry 25 MB, which a mobile uplink may need
- * minutes to send. The old fixed 15 s budget aborted these uploads and reported
- * them as an unreachable service.
+ * minutes to send.
  */
 const UPLOAD_TIMEOUT_MS = 180_000;
+
+/** Safely extract string field error entries into a null-prototype map. */
+export function sanitizeFieldErrors(raw: unknown): IntakeFieldErrors {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const result: IntakeFieldErrors = Object.create(null) as IntakeFieldErrors;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+      continue;
+    }
+    if (typeof value === "string") {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+/** Safely validate `{ name, size }` attachment metadata arrays from JSON. */
+export function sanitizeAttachments(
+  raw: unknown,
+): { name: string; size: number }[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" && item !== null,
+    )
+    .map((item) => ({
+      name: typeof item.name === "string" ? item.name : "attachment",
+      size:
+        typeof item.size === "number" &&
+        Number.isFinite(item.size) &&
+        item.size >= 0
+          ? item.size
+          : 0,
+    }));
+}
 
 /** True when this build has a configured intake endpoint. */
 export function isIntakeOpen(): boolean {
@@ -80,16 +117,11 @@ export function isDuplicateIntakeResult(result: unknown): boolean {
 }
 
 /**
- * Submits one record. Resolves only for a stored or duplicate record; every
- * other path throws an `IntakeError` the caller renders to the visitor.
- */
-/**
  * Submits one record, optionally with attachments.
  *
  * A JSON body is used when there is nothing attached; attachments switch the
  * request to `multipart/form-data` so the record and its files arrive together
- * and the service can store them atomically. The browser sets the multipart
- * boundary itself, so no `content-type` header is sent here.
+ * and the service can store them atomically.
  */
 export async function submitIntake(
   kind: IntakeKind,
@@ -108,22 +140,48 @@ export async function submitIntake(
     );
   }
 
+  if (options.signal?.aborted) {
+    throw new IntakeError(
+      "unavailable",
+      "The submission was cancelled. Nothing was submitted.",
+    );
+  }
+
   const fetcher = options.fetcher ?? fetch;
   const files = options.files ?? [];
+  if (files.length > 0) {
+    const fileProblem = validateAttachmentSet(files);
+    if (fileProblem) {
+      throw new IntakeError("invalid", fileProblem, { files: fileProblem });
+    }
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(
     () => controller.abort(),
     files.length > 0 ? UPLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
   );
+  const onCallerAbort = () => controller.abort();
   if (options.signal) {
-    options.signal.addEventListener("abort", () => controller.abort(), {
-      once: true,
-    });
+    options.signal.addEventListener("abort", onCallerAbort, { once: true });
   }
-  const form = new FormData();
-  form.set("payload", JSON.stringify({ kind, ...payload }));
-  for (const file of files) {
-    form.append("files", file, file.name);
+
+  let bodyPayload: BodyInit;
+  let headers: Record<string, string>;
+  if (files.length > 0) {
+    const form = new FormData();
+    form.set("payload", JSON.stringify({ kind, ...payload }));
+    for (const file of files) {
+      form.append("files", file, file.name);
+    }
+    bodyPayload = form;
+    headers = { accept: "application/json" };
+  } else {
+    bodyPayload = JSON.stringify({ kind, ...payload });
+    headers = {
+      "content-type": "application/json",
+      accept: "application/json",
+    };
   }
 
   let response: Response;
@@ -133,18 +191,11 @@ export async function submitIntake(
       mode: "cors",
       credentials: "omit",
       cache: "no-store",
-      headers:
-        files.length > 0
-          ? { accept: "application/json" }
-          : {
-              "content-type": "application/json",
-              accept: "application/json",
-            },
-      body: files.length > 0 ? form : JSON.stringify({ kind, ...payload }),
+      headers,
+      body: bodyPayload,
       signal: controller.signal,
     });
   } catch {
-    // The caller's own cancellation is not a service failure.
     if (options.signal?.aborted) {
       throw new IntakeError(
         "unavailable",
@@ -163,6 +214,9 @@ export async function submitIntake(
     );
   } finally {
     clearTimeout(timeout);
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   let body: unknown = null;
@@ -184,9 +238,7 @@ export async function submitIntake(
       status: "received",
       reference:
         typeof record.reference === "string" ? record.reference : undefined,
-      attachments: Array.isArray(record.attachments)
-        ? (record.attachments as { name: string; size: number }[])
-        : undefined,
+      attachments: sanitizeAttachments(record.attachments),
     };
   }
 
@@ -198,7 +250,7 @@ export async function submitIntake(
     throw new IntakeError(
       "invalid",
       "Please check the highlighted fields.",
-      record.fields as IntakeFieldErrors,
+      sanitizeFieldErrors(record.fields),
     );
   }
 
@@ -209,12 +261,10 @@ export async function submitIntake(
     );
   }
 
-  // The service now answers a refused origin readably instead of letting the
-  // browser turn it into an opaque network failure.
   if (response.status === 403 && record.error === "origin_not_allowed") {
     throw new IntakeError(
       "not_allowed",
-      "This website address is not authorised to send submissions, so nothing was submitted. Send it from https://ovanite.vercel.app instead.",
+      `This website address is not authorised to send submissions, so nothing was submitted. Send it from ${currentPublicOrigin()} instead.`,
     );
   }
 
@@ -266,6 +316,7 @@ export async function fetchSubmissionStatus(input: {
   reference: string;
   email: string;
   fetcher?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<SubmissionStatus> {
   const origin = intakeApiOrigin();
   if (!origin) {
@@ -274,9 +325,16 @@ export async function fetchSubmissionStatus(input: {
       "Submission status is not available on this deployment.",
     );
   }
+  if (input.signal?.aborted) {
+    throw new IntakeError("unavailable", "The status check was cancelled.");
+  }
   const fetcher = input.fetcher ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const onCallerAbort = () => controller.abort();
+  if (input.signal) {
+    input.signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
 
   let response: Response;
   try {
@@ -296,6 +354,9 @@ export async function fetchSubmissionStatus(input: {
       signal: controller.signal,
     });
   } catch {
+    if (input.signal?.aborted) {
+      throw new IntakeError("unavailable", "The status check was cancelled.");
+    }
     throw new IntakeError(
       controller.signal.aborted ? "timeout" : "unavailable",
       controller.signal.aborted
@@ -304,6 +365,9 @@ export async function fetchSubmissionStatus(input: {
     );
   } finally {
     clearTimeout(timeout);
+    if (input.signal) {
+      input.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   let body: unknown = null;
@@ -316,13 +380,23 @@ export async function fetchSubmissionStatus(input: {
 
   if (response.status === 200 && record.ok === true) {
     const files = Array.isArray(record.files)
-      ? (record.files as Record<string, unknown>[]).map((file) => ({
-          name: typeof file.name === "string" ? file.name : "attachment",
-          size: typeof file.size === "number" ? file.size : 0,
-          reviewStatus: normalizeReviewStatus(file.reviewStatus),
-          reviewedAt:
-            typeof file.reviewedAt === "string" ? file.reviewedAt : null,
-        }))
+      ? record.files
+          .filter(
+            (file): file is Record<string, unknown> =>
+              typeof file === "object" && file !== null,
+          )
+          .map((file) => ({
+            name: typeof file.name === "string" ? file.name : "attachment",
+            size:
+              typeof file.size === "number" &&
+              Number.isFinite(file.size) &&
+              file.size >= 0
+                ? file.size
+                : 0,
+            reviewStatus: normalizeReviewStatus(file.reviewStatus),
+            reviewedAt:
+              typeof file.reviewedAt === "string" ? file.reviewedAt : null,
+          }))
       : [];
     return {
       reference: typeof record.reference === "string" ? record.reference : "",

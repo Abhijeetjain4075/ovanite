@@ -3,7 +3,8 @@ import { useEffect } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 import { Container } from "@/components/layout/Container";
-import { absolutePublicUrl } from "@/lib/seo";
+import { serializeJsonLd } from "@/lib/faqJsonLd";
+import { absolutePublicUrl, isPrivateRoute } from "@/lib/seo";
 import { cn } from "@/lib/utils";
 
 export type Crumb = {
@@ -19,23 +20,26 @@ type BreadcrumbsProps = {
 
 /**
  * Breadcrumb trail reflecting the page hierarchy. The final crumb is the
- * current page and is not a link.
+ * current page and is not a link. JSON-LD is skipped on private routes.
  */
 export function Breadcrumbs({ items, className }: BreadcrumbsProps) {
   const location = useLocation();
-  const breadcrumbJsonLd = JSON.stringify({
-    "@context": "https://schema.org",
-    "@type": "BreadcrumbList",
-    itemListElement: items.map((item, index) => ({
-      "@type": "ListItem",
-      position: index + 1,
-      name: item.label,
-      item: absolutePublicUrl(item.to ?? location.pathname),
-    })),
-  });
+  const emitJsonLd = items.length > 0 && !isPrivateRoute(location.pathname);
+  const breadcrumbJsonLd = emitJsonLd
+    ? serializeJsonLd({
+        "@context": "https://schema.org",
+        "@type": "BreadcrumbList",
+        itemListElement: items.map((item, index) => ({
+          "@type": "ListItem",
+          position: index + 1,
+          name: item.label,
+          item: absolutePublicUrl(item.to ?? location.pathname),
+        })),
+      })
+    : null;
 
   useEffect(() => {
-    if (items.length === 0) return;
+    if (!breadcrumbJsonLd) return;
     const script = document.createElement("script");
     script.type = "application/ld+json";
     script.id = "breadcrumb-jsonld";
@@ -44,7 +48,7 @@ export function Breadcrumbs({ items, className }: BreadcrumbsProps) {
     return () => {
       script.remove();
     };
-  }, [breadcrumbJsonLd, items.length]);
+  }, [breadcrumbJsonLd]);
 
   if (items.length === 0) return null;
 

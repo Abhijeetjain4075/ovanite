@@ -14,7 +14,7 @@ function metaContent(selector: string): string | null {
 afterEach(() => {
   cleanup();
   for (const element of document.head.querySelectorAll(
-    'meta[property="og:image"], meta[property="og:image:alt"], meta[name="twitter:image"], meta[name="robots"], meta[property="og:url"], link[rel="canonical"]',
+    'meta[property="og:image"], meta[property="og:image:alt"], meta[property="og:image:type"], meta[property="og:image:width"], meta[property="og:image:height"], meta[name="twitter:image"], meta[name="twitter:image:alt"], meta[name="twitter:card"], meta[name="twitter:title"], meta[name="twitter:description"], meta[name="robots"], meta[name="description"], meta[name="author"], meta[name="application-name"], meta[property="og:site_name"], meta[property="og:locale"], meta[property="og:title"], meta[property="og:description"], meta[property="og:type"], meta[property="og:url"], link[rel="canonical"]',
   )) {
     element.remove();
   }
@@ -41,8 +41,10 @@ describe("PageMeta", () => {
       "https://ovanite.vercel.app/assets/images/ovanite-social.png",
     );
     expect(metaContent('meta[property="og:image:alt"]')).toBe(
-      "About — Ovanite — About Ovanite.",
+      "About — Ovanite: About Ovanite.",
     );
+    expect(metaContent('meta[property="og:image:width"]')).toBe("1200");
+    expect(metaContent('meta[property="og:image:height"]')).toBe("630");
     expect(metaContent('meta[name="twitter:image"]')).toBe(
       "https://ovanite.vercel.app/assets/images/ovanite-social.png",
     );
@@ -67,23 +69,26 @@ describe("PageMeta", () => {
     expect(metaContent('meta[name="robots"]')).toBe("noindex, nofollow");
   });
 
-  it("sets an explicitly supplied first-party social image", () => {
+  it("sets an explicitly supplied social image without hardcoding default dimensions", () => {
     render(
       <PageMeta
         title="About"
         description="About Ovanite."
-        image="https://ovanite.vercel.app/assets/ovanite-social.png"
+        image="https://ovanite.vercel.app/assets/images/custom-social.png"
       />,
     );
 
     expect(metaContent('meta[property="og:image"]')).toBe(
-      "https://ovanite.vercel.app/assets/ovanite-social.png",
+      "https://ovanite.vercel.app/assets/images/custom-social.png",
     );
     expect(metaContent('meta[property="og:image:alt"]')).toBe(
-      "About — Ovanite — About Ovanite.",
+      "About — Ovanite: About Ovanite.",
     );
+    expect(metaContent('meta[property="og:image:type"]')).toBeNull();
+    expect(metaContent('meta[property="og:image:width"]')).toBeNull();
+    expect(metaContent('meta[property="og:image:height"]')).toBeNull();
     expect(metaContent('meta[name="twitter:image"]')).toBe(
-      "https://ovanite.vercel.app/assets/ovanite-social.png",
+      "https://ovanite.vercel.app/assets/images/custom-social.png",
     );
     expect(metaContent('meta[name="twitter:card"]')).toBe(
       "summary_large_image",
@@ -95,11 +100,11 @@ describe("PageMeta", () => {
       <PageMeta
         title="About"
         description="About Ovanite."
-        image="https://ovanite.vercel.app/assets/ovanite-social.png"
+        image="https://ovanite.vercel.app/assets/images/custom-social.png"
       />,
     );
     expect(metaContent('meta[property="og:image"]')).toBe(
-      "https://ovanite.vercel.app/assets/ovanite-social.png",
+      "https://ovanite.vercel.app/assets/images/custom-social.png",
     );
 
     rerender(
@@ -109,6 +114,7 @@ describe("PageMeta", () => {
     expect(metaContent('meta[property="og:image"]')).toBe(
       "https://ovanite.vercel.app/assets/images/ovanite-social.png",
     );
+    expect(metaContent('meta[property="og:image:width"]')).toBe("1200");
     expect(metaContent('meta[name="twitter:image"]')).toBe(
       "https://ovanite.vercel.app/assets/images/ovanite-social.png",
     );

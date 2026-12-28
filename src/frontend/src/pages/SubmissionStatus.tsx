@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 
 import { Breadcrumbs } from "@/components/layout/Breadcrumbs";
@@ -17,6 +17,7 @@ import {
   fetchSubmissionStatus,
   isIntakeOpen,
 } from "@/lib/intake";
+import { formatBytes } from "@/lib/uploads";
 import { validateEmail } from "@/lib/validation";
 
 type LocationState = { reference?: string } | null;
@@ -29,18 +30,12 @@ function statusLabel(value: string): string {
 
 function statusClass(value: string): string {
   if (value === "approved") {
-    return "border-emerald-700/40 bg-emerald-50 text-emerald-800";
+    return "border-success/40 bg-success/10 text-success";
   }
   if (value === "rejected") {
-    return "border-destructive/40 bg-destructive/5 text-destructive";
+    return "border-destructive/40 bg-destructive/10 text-destructive";
   }
-  return "border-amber-700/40 bg-amber-50 text-amber-900";
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return "border-warning/40 bg-warning/10 text-warning";
 }
 
 function formatDate(value: string | null): string {
@@ -61,6 +56,7 @@ export default function SubmissionStatusPage() {
   const location = useLocation();
   const state = location.state as LocationState;
   const open = isIntakeOpen();
+  const submittingRef = useRef(false);
 
   const [reference, setReference] = useState(state?.reference ?? "");
   const [email, setEmail] = useState("");
@@ -72,8 +68,15 @@ export default function SubmissionStatusPage() {
   const [pending, setPending] = useState(false);
   const [record, setRecord] = useState<StatusRecord | null>(null);
 
+  useEffect(() => {
+    if (state?.reference) {
+      setReference(state.reference);
+    }
+  }, [state?.reference]);
+
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setFailure(null);
     setRecord(null);
 
@@ -85,6 +88,7 @@ export default function SubmissionStatusPage() {
     setErrors(next);
     if (Object.values(next).some((value) => value !== undefined)) return;
 
+    submittingRef.current = true;
     setPending(true);
     try {
       const result = await fetchSubmissionStatus({
@@ -99,6 +103,7 @@ export default function SubmissionStatusPage() {
           : "We could not check the status. Try again in a moment.",
       );
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }
@@ -108,6 +113,7 @@ export default function SubmissionStatusPage() {
       <PageMeta
         title="Submission status"
         description="Check the review status of an Ovanite participant submission with its reference and email."
+        noIndex
       />
       <Breadcrumbs
         items={[

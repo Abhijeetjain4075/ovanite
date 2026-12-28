@@ -1,6 +1,6 @@
 import { useBackendActor } from "@/hooks/useBackendActor";
-import type { AdminRole } from "@/types/content";
-import type { Admin } from "@/types/content";
+import { useIdentity } from "@/hooks/useIdentity";
+import type { Admin, AdminRole } from "@/types/content";
 import type { Principal } from "@icp-sdk/core/principal";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -10,13 +10,16 @@ export const ownerClaimedQueryKey = ["admin", "owner-claimed"] as const;
 /** Every admin. Admin only. */
 export function useAdminTeam() {
   const { actor, isFetching } = useBackendActor();
+  const { identity, isAuthenticated } = useIdentity();
+  const principalText = identity?.getPrincipal().toText() ?? "anonymous";
+
   return useQuery<Admin[]>({
-    queryKey: adminTeamQueryKey,
+    queryKey: [...adminTeamQueryKey, principalText],
     queryFn: async () => {
       if (!actor) return [];
       return actor.listAdmins();
     },
-    enabled: !!actor && !isFetching,
+    enabled: !!actor && !isFetching && isAuthenticated,
   });
 }
 
@@ -27,13 +30,16 @@ export function useAdminTeam() {
  */
 export function useIsOwnerClaimed() {
   const { actor, isFetching } = useBackendActor();
+  const { identity, isAuthenticated } = useIdentity();
+  const principalText = identity?.getPrincipal().toText() ?? "anonymous";
+
   return useQuery<boolean>({
-    queryKey: ownerClaimedQueryKey,
+    queryKey: [...ownerClaimedQueryKey, principalText],
     queryFn: async () => {
-      if (!actor) return false;
+      if (!actor) return true;
       return actor.isOwnerClaimed();
     },
-    enabled: !!actor && !isFetching,
+    enabled: !!actor && !isFetching && isAuthenticated,
   });
 }
 
@@ -81,6 +87,7 @@ export function useAddAdmin() {
 /** Changes a non-owner admin's role. Owner only. */
 export function useSetAdminRole() {
   const { actor } = useBackendActor();
+  const { identity } = useIdentity();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({
@@ -93,22 +100,31 @@ export function useSetAdminRole() {
       if (!actor) throw new Error("Backend is not ready");
       return actor.setAdminRole(principal, role);
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({ queryKey: adminTeamQueryKey });
+      if (variables.principal.toText() === identity?.getPrincipal().toText()) {
+        void queryClient.invalidateQueries({ queryKey: ["admin", "caller"] });
+        void queryClient.invalidateQueries({ queryKey: ["admin", "is-owner"] });
+      }
     },
   });
 }
 
 export function useRemoveAdmin() {
   const { actor } = useBackendActor();
+  const { identity } = useIdentity();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (principal: Principal) => {
       if (!actor) throw new Error("Backend is not ready");
       return actor.removeAdmin(principal);
     },
-    onSuccess: () => {
+    onSuccess: (_data, principal) => {
       void queryClient.invalidateQueries({ queryKey: adminTeamQueryKey });
+      if (principal.toText() === identity?.getPrincipal().toText()) {
+        void queryClient.invalidateQueries({ queryKey: ["admin", "caller"] });
+        void queryClient.invalidateQueries({ queryKey: ["admin", "is-owner"] });
+      }
     },
   });
 }

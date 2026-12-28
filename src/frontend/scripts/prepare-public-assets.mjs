@@ -55,8 +55,12 @@ export function replacePublicOrigin(content, origin) {
 }
 
 /** Fail the build if the generated files are not safe to publish as canonical metadata. */
-export function validatePublicAssets(robots, sitemap, origin) {
-  if (robots.includes(ORIGIN_TOKEN) || sitemap.includes(ORIGIN_TOKEN)) {
+export function validatePublicAssets(robots, sitemap, origin, llms) {
+  if (
+    robots.includes(ORIGIN_TOKEN) ||
+    sitemap.includes(ORIGIN_TOKEN) ||
+    (llms !== undefined && llms.includes(ORIGIN_TOKEN))
+  ) {
     throw new Error("Generated public metadata contains an unresolved origin token.");
   }
 
@@ -81,9 +85,86 @@ export function validatePublicAssets(robots, sitemap, origin) {
     } catch {
       throw new Error(`sitemap.xml contains an invalid URL: ${location}`);
     }
-    if (parsed.protocol !== "https:" || parsed.origin !== origin) {
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.origin !== origin ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
       throw new Error(`sitemap.xml contains a non-canonical URL: ${location}`);
     }
+  }
+
+  if (llms !== undefined) {
+    const llmsUrls = [...llms.matchAll(/https?:\/\/[^\s)>\]]+/g)].map((match) => match[0]);
+    for (const rawUrl of llmsUrls) {
+      let parsed;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        throw new Error(`llms.txt contains an invalid URL: ${rawUrl}`);
+      }
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.origin !== origin ||
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash
+      ) {
+        throw new Error(`llms.txt contains a non-canonical URL: ${rawUrl}`);
+      }
+    }
+  }
+}
+
+async function readOptionalIntakeOrigin(distDir) {
+  try {
+    const raw = await readFile(path.join(distDir, "env.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    const value = typeof parsed?.intake_api_origin === "string" ? parsed.intake_api_origin.trim() : "";
+    if (!value || value.toLowerCase() === "undefined") return null;
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.origin !== value || url.username || url.password) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+async function updateDistIndexHtml(distDir, origin) {
+  const indexPath = path.join(distDir, "index.html");
+  let html;
+  try {
+    html = await readFile(indexPath, "utf8");
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") return;
+    throw error;
+  }
+
+  let updated = html;
+  if (origin !== DEFAULT_PUBLIC_ORIGIN) {
+    updated = updated.replaceAll(DEFAULT_PUBLIC_ORIGIN, origin);
+  }
+
+  const intakeOrigin = await readOptionalIntakeOrigin(distDir);
+  if (intakeOrigin) {
+    const escaped = intakeOrigin.replaceAll('"', "&quot;");
+    const preconnectTag = `    <link rel="preconnect" href="${escaped}" crossorigin />`;
+    if (!updated.includes(`href="${escaped}"`) && updated.includes("</head>")) {
+      updated = updated.replace("</head>", `${preconnectTag}\n  </head>`);
+    }
+  }
+
+  const canonicalMatch = updated.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i);
+  if (canonicalMatch && canonicalMatch[1] !== `${origin}/`) {
+    throw new Error(`dist/index.html canonical URL (${canonicalMatch[1]}) does not match ${origin}/.`);
+  }
+
+  if (updated !== html) {
+    await writeFile(indexPath, updated, "utf8");
   }
 }
 
@@ -100,13 +181,11 @@ export async function preparePublicAssets({
     PUBLIC_FILES.map((file) => readFile(path.join(distDir, file), "utf8")),
   );
   const generated = contents.map((content) => replacePublicOrigin(content, origin));
-  validatePublicAssets(generated[0], generated[1], origin);
-  if (generated[2].includes(ORIGIN_TOKEN)) {
-    throw new Error("llms.txt contains an unresolved origin token.");
-  }
+  validatePublicAssets(generated[0], generated[1], origin, generated[2]);
   await Promise.all(
     PUBLIC_FILES.map((file, index) => writeFile(path.join(distDir, file), generated[index], "utf8")),
   );
+  await updateDistIndexHtml(distDir, origin);
 
   console.log(`Prepared robots.txt, sitemap.xml, and llms.txt for ${origin}`);
 }

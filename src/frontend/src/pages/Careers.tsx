@@ -57,15 +57,30 @@ const PROTECTIONS = [
   "We ask only for what the process needs. Do not send identity documents, passwords, bank details or confidential third-party material.",
 ];
 
+export function formatCompensation(compensation: {
+  amount: number;
+  currency: string;
+}): string {
+  const code = compensation.currency.trim().toUpperCase();
+  try {
+    const formatted = new Intl.NumberFormat(undefined, {
+      style: "currency",
+      currency: code,
+      maximumFractionDigits: 0,
+    }).format(compensation.amount);
+    return `${formatted} per month`;
+  } catch {
+    return `${code} ${compensation.amount.toLocaleString()} per month`;
+  }
+}
+
 function vacancyMeta(vacancy: PublicVacancy): string[] {
   const items: string[] = [];
   if (vacancy.employmentType) items.push(vacancy.employmentType);
   if (vacancy.location) items.push(vacancy.location);
   if (vacancy.workModel) items.push(vacancy.workModel);
   if (vacancy.compensation) {
-    items.push(
-      `${vacancy.compensation.currency} ${vacancy.compensation.amount.toLocaleString("en-IN")} per month`,
-    );
+    items.push(formatCompensation(vacancy.compensation));
   }
   return items;
 }
@@ -82,17 +97,16 @@ export default function Careers() {
 
   useEffect(() => {
     if (!open) return;
-    // `reloadKey` is the retry trigger: it re-runs this effect by design.
     void reloadKey;
-    let cancelled = false;
+    const controller = new AbortController();
     setFailure(null);
     setVacancies(null);
-    fetchVacancies()
+    fetchVacancies({ signal: controller.signal })
       .then((list) => {
-        if (!cancelled) setVacancies(list);
+        if (!controller.signal.aborted) setVacancies(list);
       })
       .catch((error: unknown) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setFailure(
           error instanceof Error
             ? error.message
@@ -100,7 +114,7 @@ export default function Careers() {
         );
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [open, reloadKey]);
 
@@ -108,7 +122,11 @@ export default function Careers() {
     <>
       <PageMeta
         title="Careers"
-        description="Ovanite builds its own software products. See open roles, how we hire, and the evidence-based assessment process."
+        description={
+          open
+            ? "Ovanite builds its own software products. See open roles, how we hire, and the evidence-based assessment process."
+            : "Learn how Ovanite hires and evaluates builders. Applications are not currently open on this deployment."
+        }
       />
       <Breadcrumbs items={[{ label: "Home", to: "/" }, { label: "Careers" }]} />
 
@@ -279,13 +297,15 @@ export default function Careers() {
               reviewers rather than replacing them. No automated model decides
               an outcome.
             </p>
-            <div className="mt-8">
-              <SecondaryButton asChild>
-                <Link to="/careers/status" data-ocid="careers.status_link">
-                  Check your application status
-                </Link>
-              </SecondaryButton>
-            </div>
+            {open ? (
+              <div className="mt-8">
+                <SecondaryButton asChild>
+                  <Link to="/careers/status" data-ocid="careers.status_link">
+                    Check your application status
+                  </Link>
+                </SecondaryButton>
+              </div>
+            ) : null}
           </div>
           <ol className="space-y-4 lg:col-span-7">
             {PROCESS_STEPS.map((step) => (

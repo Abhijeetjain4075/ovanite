@@ -1,5 +1,5 @@
 import { Fingerprint, Loader2, LogIn, ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Container } from "@/components/layout/Container";
 import { PageMeta } from "@/components/layout/PageMeta";
@@ -42,6 +42,11 @@ export default function IdentityCheck({
   const isAnonymousIdentity = principalObject?.isAnonymous() ?? false;
   // Never present the anonymous principal as a valid owner candidate.
   const principal = isAnonymousIdentity ? undefined : principalObject?.toText();
+
+  useEffect(() => {
+    void principal;
+    setCopyState("idle");
+  }, [principal]);
 
   async function copyPrincipal() {
     if (!principal || !navigator.clipboard?.writeText) {

@@ -146,13 +146,11 @@ describe("AdminGate", () => {
     );
 
     const email = await screen.findByTestId("admin.claim_owner.email_input");
-    await user.type(email, "therealabhijeetjain@gmail.com");
+    await user.type(email, "owner@example.test");
     await user.click(screen.getByTestId("admin.claim_owner.submit_button"));
 
     await waitFor(() => {
-      expect(actor.claimOwner).toHaveBeenCalledWith(
-        "therealabhijeetjain@gmail.com",
-      );
+      expect(actor.claimOwner).toHaveBeenCalledWith("owner@example.test");
     });
   });
 

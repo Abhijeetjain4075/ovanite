@@ -193,16 +193,19 @@ export default function Products() {
               </div>
             </div>
           ) : (
-            <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
-              {visible.map((product, i) => (
-                <ProductCard
-                  key={String(product.id)}
-                  product={product}
-                  position={i + 1}
-                  total={visible.length}
-                />
-              ))}
-            </div>
+            <>
+              <h2 className="sr-only">Published products</h2>
+              <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
+                {visible.map((product, i) => (
+                  <ProductCard
+                    key={String(product.id)}
+                    product={product}
+                    position={i + 1}
+                    total={visible.length}
+                  />
+                ))}
+              </div>
+            </>
           )}
         </div>
       </Container>

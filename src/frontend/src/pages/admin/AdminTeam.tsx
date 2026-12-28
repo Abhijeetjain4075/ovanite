@@ -2,8 +2,8 @@ import { Principal } from "@icp-sdk/core/principal";
 import { Loader2, ShieldCheck, UserPlus } from "lucide-react";
 import { useState } from "react";
 
+import { AdminLayout } from "@/components/admin/AdminLayout";
 import { AdminTeamList } from "@/components/admin/AdminTeamList";
-import { Container } from "@/components/layout/Container";
 import { PageMeta } from "@/components/layout/PageMeta";
 import { MicroBadge, PrimaryButton } from "@/components/shared/primitives";
 import { Input } from "@/components/ui/input";
@@ -25,6 +25,8 @@ import {
 } from "@/hooks/useAdminTeam";
 import { AdminRole } from "@/types/content";
 import type { Admin } from "@/types/content";
+
+const MANAGEMENT_CANISTER_PRINCIPAL = "aaaaa-aa";
 
 /** Turn a backend trap into a short, human message. */
 function friendlyError(error: unknown): string {
@@ -84,6 +86,20 @@ export default function AdminTeam() {
       return;
     }
 
+    if (principal.isAnonymous()) {
+      setFormError(
+        "The anonymous principal (2vxsx-fae) cannot be added as an admin.",
+      );
+      return;
+    }
+
+    if (principal.toText() === MANAGEMENT_CANISTER_PRINCIPAL) {
+      setFormError(
+        "The management canister principal (aaaaa-aa) cannot be added as an admin.",
+      );
+      return;
+    }
+
     setPrincipalInput("");
     addAdmin.mutate(
       { principal, role: newRole },
@@ -122,28 +138,17 @@ export default function AdminTeam() {
       <PageMeta
         title="Team"
         description="Manage Ovanite administrators and their access."
+        noIndex
       />
-      <div className="border-b border-border bg-card">
-        <Container className="py-10 md:py-14">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p className="eyebrow">Admin · Access</p>
-              <h1 className="mt-3 font-display text-3xl font-bold tracking-tight md:text-4xl">
-                Team
-              </h1>
-              <p className="mt-3 max-w-xl text-sm text-muted-foreground">
-                Admins can review submissions and manage site content. Every
-                admin action is authorised on the server.
-              </p>
-            </div>
-            <MicroBadge data-ocid="admin.team.count_badge">
-              {admins.length} {admins.length === 1 ? "admin" : "admins"}
-            </MicroBadge>
-          </div>
-        </Container>
-      </div>
-
-      <Container className="py-10 md:py-14">
+      <AdminLayout
+        title="Team"
+        description="Admins can review submissions and manage site content. Every admin action is authorised on the server."
+        action={
+          <MicroBadge data-ocid="admin.team.count_badge">
+            {admins.length} {admins.length === 1 ? "admin" : "admins"}
+          </MicroBadge>
+        }
+      >
         {isOwnerClaimed === false ? (
           <div
             data-ocid="admin.team.claim_owner_state"
@@ -151,9 +156,9 @@ export default function AdminTeam() {
           >
             <ShieldCheck aria-hidden="true" className="h-5 w-5 text-primary" />
             <p className="text-sm text-foreground">
-              No owner has been claimed yet. The first signed-in visitor with
-              the configured owner email can claim ownership from the admin
-              gate.
+              No owner has been claimed yet. Only the explicitly configured
+              Internet Identity principal can claim ownership from the admin
+              gate; the owner email is a secondary check.
             </p>
           </div>
         ) : null}
@@ -201,7 +206,7 @@ export default function AdminTeam() {
                   Checking permissions…
                 </p>
               ) : isOwner ? (
-                <form className="mt-5" onSubmit={handleAdd}>
+                <form noValidate className="mt-5" onSubmit={handleAdd}>
                   <Label htmlFor="admin-principal" className="eyebrow">
                     Principal
                   </Label>
@@ -210,7 +215,7 @@ export default function AdminTeam() {
                     data-ocid="admin.team.principal_input"
                     value={principalInput}
                     onChange={(event) => setPrincipalInput(event.target.value)}
-                    placeholder="aaaaa-aa…"
+                    placeholder="rrkah-fqaaa-aaaaa-aaaaq-cai"
                     autoComplete="off"
                     spellCheck={false}
                     className="mt-2 rounded-sm font-mono text-xs"
@@ -286,7 +291,7 @@ export default function AdminTeam() {
             </div>
           </aside>
         </div>
-      </Container>
+      </AdminLayout>
     </>
   );
 }

@@ -102,6 +102,16 @@ describe("findRuntimeConfigProblems", () => {
       /must contain a JSON object/,
     );
   });
+
+  it("reports type validation errors for non-string known keys", () => {
+    const problems = findRuntimeConfigProblems({
+      ...healthy,
+      backend_host: 123,
+      intake_api_origin: true,
+    });
+    expect(problems).toContain("backend_host must be a string.");
+    expect(problems).toContain("intake_api_origin must be a string.");
+  });
 });
 
 describe("loadRuntimeConfig", () => {

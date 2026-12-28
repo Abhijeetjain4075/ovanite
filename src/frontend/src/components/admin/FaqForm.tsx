@@ -15,10 +15,13 @@ type FaqFormProps = {
   errorMessage?: string;
 };
 
+const MAX_QUESTION_LENGTH = 200;
+const MAX_ANSWER_LENGTH = 2000;
+
 function parseSortOrder(value: string): bigint {
-  const parsed = Number.parseInt(value, 10);
-  if (Number.isNaN(parsed) || parsed < 0) return 0n;
-  return BigInt(parsed);
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return 0n;
+  return BigInt(trimmed);
 }
 
 /** Create/edit form for a single FAQ entry. */
@@ -32,14 +35,28 @@ export function FaqForm({
   const [question, setQuestion] = useState(faq?.question ?? "");
   const [answer, setAnswer] = useState(faq?.answer ?? "");
   const [sortOrder, setSortOrder] = useState(faq ? String(faq.sortOrder) : "0");
+  const [submitted, setSubmitted] = useState(false);
 
-  const questionError =
-    question.trim() === "" ? "A question is required." : null;
-  const answerError = answer.trim() === "" ? "An answer is required." : null;
+  const rawQuestionError =
+    question.trim() === ""
+      ? "A question is required."
+      : question.trim().length > MAX_QUESTION_LENGTH
+        ? `Question must be ${MAX_QUESTION_LENGTH} characters or fewer.`
+        : null;
+  const rawAnswerError =
+    answer.trim() === ""
+      ? "An answer is required."
+      : answer.trim().length > MAX_ANSWER_LENGTH
+        ? `Answer must be ${MAX_ANSWER_LENGTH} characters or fewer.`
+        : null;
+
+  const questionError = submitted ? rawQuestionError : null;
+  const answerError = submitted ? rawAnswerError : null;
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (questionError || answerError) return;
+    setSubmitted(true);
+    if (rawQuestionError || rawAnswerError) return;
     onSubmit({
       question: question.trim(),
       answer: answer.trim(),
@@ -60,6 +77,7 @@ export function FaqForm({
         </Label>
         <Input
           id="faq-question"
+          maxLength={MAX_QUESTION_LENGTH}
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
           aria-invalid={questionError ? true : undefined}
@@ -86,6 +104,7 @@ export function FaqForm({
         <Textarea
           id="faq-answer"
           rows={5}
+          maxLength={MAX_ANSWER_LENGTH}
           value={answer}
           onChange={(event) => setAnswer(event.target.value)}
           aria-invalid={answerError ? true : undefined}
@@ -113,6 +132,7 @@ export function FaqForm({
           id="faq-sort-order"
           type="number"
           min={0}
+          step={1}
           inputMode="numeric"
           value={sortOrder}
           onChange={(event) => setSortOrder(event.target.value)}

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && pnpm copy:env",
+    "build:prod": "vite build && node scripts/generate-runtime-config.mjs --require-deployable && node scripts/prepare-public-assets.mjs",
     "copy:env": "node scripts/generate-runtime-config.mjs && node scripts/prepare-public-assets.mjs",
     "typecheck": "tsc --noEmit",
     "check": "biome check src",

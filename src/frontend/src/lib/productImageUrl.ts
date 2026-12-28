@@ -1,11 +1,53 @@
+// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting ASCII control characters is intentional
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized.endsWith(".local") ||
+    normalized === "::1" ||
+    normalized === "::" ||
+    normalized.startsWith("fc") ||
+    normalized.startsWith("fd") ||
+    normalized.startsWith("fe80:")
+  ) {
+    return true;
+  }
+  const ipv4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Validate a public product image URL before saving it to the backend.
  *
  * Product images are loaded directly by the visitor's browser; they are not
- * uploaded to Ovanite storage. Restricting this field to clean HTTPS URLs
- * avoids script/data URLs, credential-bearing URLs, and oversized values.
+ * uploaded to Ovanite storage. Restricting this field to clean external HTTPS
+ * URLs avoids script/data URLs, credentials, control characters, loopback/private
+ * addresses, and oversized values.
  */
 export function productImageUrlError(value: string): string | null {
+  if (CONTROL_CHARS.test(value)) {
+    return "Image URLs must not contain control characters.";
+  }
+
   const trimmed = value.trim();
   if (!trimmed) return null;
 
@@ -22,6 +64,9 @@ export function productImageUrlError(value: string): string | null {
       url.password.length > 0
     ) {
       return "Enter a valid HTTPS image URL without embedded credentials.";
+    }
+    if (isPrivateOrLoopbackHost(url.hostname)) {
+      return "Image URLs must use a public HTTPS host.";
     }
     return null;
   } catch {

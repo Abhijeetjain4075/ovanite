@@ -28,8 +28,8 @@ vi.mock("@/backend", async (importOriginal) => {
 
 import AdminTeam from "@/pages/admin/AdminTeam";
 
-const OWNER = "aaaaa-aa";
-const EDITOR = "2vxsx-fae";
+const OWNER = "ryjl3-tyaaa-aaaaa-aaaba-cai";
+const EDITOR = "rrkah-fqaaa-aaaaa-aaaaq-cai";
 
 function admin(overrides: Partial<Admin> = {}): Admin {
   return {
@@ -69,7 +69,36 @@ describe("AdminTeam", () => {
     expect(role).toBe("editor");
   });
 
-  it("lets the owner remove a non-owner admin", async () => {
+  it("rejects the anonymous principal and the management canister principal", async () => {
+    const user = userEvent.setup();
+    const actor = createMockActor();
+    actor.isCallerOwner.mockResolvedValue(true);
+    actor.isOwnerClaimed.mockResolvedValue(true);
+    actor.listAdmins.mockResolvedValue([admin()]);
+    useActorMock.mockReturnValue(actorResult(actor));
+
+    renderWithProviders(<AdminTeam />);
+
+    await screen.findByTestId("admin.team.list");
+    const input = screen.getByTestId("admin.team.principal_input");
+
+    await user.type(input, "2vxsx-fae");
+    await user.click(screen.getByTestId("admin.team.add_button"));
+    expect(
+      await screen.findByTestId("admin.team.form_error"),
+    ).toHaveTextContent(/anonymous principal/i);
+
+    await user.clear(input);
+    await user.type(input, "aaaaa-aa");
+    await user.click(screen.getByTestId("admin.team.add_button"));
+    expect(
+      await screen.findByTestId("admin.team.form_error"),
+    ).toHaveTextContent(/management canister principal/i);
+
+    expect(actor.addAdmin).not.toHaveBeenCalled();
+  });
+
+  it("lets the owner remove a non-owner admin after confirmation", async () => {
     const user = userEvent.setup();
     const actor = createMockActor();
     actor.isCallerOwner.mockResolvedValue(true);
@@ -89,6 +118,10 @@ describe("AdminTeam", () => {
 
     const list = await screen.findByTestId("admin.team.list");
     await user.click(within(list).getByTestId("admin.team.remove_button.2"));
+    expect(actor.removeAdmin).not.toHaveBeenCalled();
+    await user.click(
+      within(list).getByTestId("admin.team.confirm_remove_button.2"),
+    );
 
     await waitFor(() => {
       expect(actor.removeAdmin).toHaveBeenCalledTimes(1);

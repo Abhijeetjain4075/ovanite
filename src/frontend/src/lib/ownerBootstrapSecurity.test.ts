@@ -28,9 +28,14 @@ describe("owner bootstrap security invariant", () => {
     expect(configuredPrincipalCheck).toBeGreaterThan(-1);
     expect(emailCheck).toBeGreaterThan(-1);
     expect(configuredPrincipalCheck).toBeLessThan(emailCheck);
+    expect(adminLibrary).toContain("func configuredOwnerPrincipalText()");
     expect(adminLibrary).toContain(
-      'expected != "" and Principal.toText(principal) == expected;',
+      "if (principal.isAnonymous()) { return false }",
     );
+    expect(adminLibrary).toContain(
+      'trimmed == "" or trimmed == managementCanisterText or trimmed == "2vxsx-fae"',
+    );
+    expect(adminLibrary).toContain("case (?expected) { text == expected }");
   });
 
   it("does not let the pure ownership claim helper grant a different principal", () => {

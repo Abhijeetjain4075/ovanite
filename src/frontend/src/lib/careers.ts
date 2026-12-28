@@ -1,5 +1,11 @@
-import { IntakeError, type IntakeFieldErrors } from "./intake";
+import {
+  IntakeError,
+  sanitizeAttachments,
+  sanitizeFieldErrors,
+} from "./intake";
 import { intakeApiOrigin } from "./runtimeConfigStore";
+import { currentPublicOrigin } from "./seo";
+import { validateAttachmentSet } from "./uploads";
 
 /**
  * Browser client for the Ovanite Careers & Recruitment API (served by the
@@ -89,6 +95,7 @@ export type ApplicationStatusRecord = {
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const UPLOAD_TIMEOUT_MS = 180_000;
+const SLUG_PATTERN = /^[a-z0-9-]+$/i;
 
 export function isCareersOpen(): boolean {
   return intakeApiOrigin() !== null;
@@ -105,6 +112,14 @@ function toVacancy(raw: Record<string, unknown>): PublicVacancy {
       : null;
   const amount = compensation?.amount;
   const currency = compensation?.currency;
+  const validCompensation =
+    typeof amount === "number" &&
+    Number.isFinite(amount) &&
+    amount >= 0 &&
+    typeof currency === "string" &&
+    currency.trim().length > 0
+      ? { amount, currency: currency.trim() }
+      : null;
   return {
     slug: typeof raw.slug === "string" ? raw.slug : "",
     title: typeof raw.title === "string" ? raw.title : "",
@@ -119,10 +134,7 @@ function toVacancy(raw: Record<string, unknown>): PublicVacancy {
       typeof raw.assessmentExpectations === "string"
         ? raw.assessmentExpectations
         : "",
-    compensation:
-      typeof amount === "number" && typeof currency === "string"
-        ? { amount, currency }
-        : null,
+    compensation: validCompensation,
     employmentType:
       typeof raw.employmentType === "string" ? raw.employmentType : null,
     location: typeof raw.location === "string" ? raw.location : null,
@@ -146,12 +158,20 @@ function requireOrigin(): string {
 export async function fetchVacancies(
   input: {
     fetcher?: typeof fetch;
+    signal?: AbortSignal;
   } = {},
 ): Promise<PublicVacancy[]> {
   const origin = requireOrigin();
+  if (input.signal?.aborted) {
+    throw new IntakeError("unavailable", "Vacancy request was cancelled.");
+  }
   const fetcher = input.fetcher ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const onCallerAbort = () => controller.abort();
+  if (input.signal) {
+    input.signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
   let response: Response;
   try {
     response = await fetcher(`${origin}/api/careers/vacancies`, {
@@ -163,6 +183,9 @@ export async function fetchVacancies(
       signal: controller.signal,
     });
   } catch {
+    if (input.signal?.aborted) {
+      throw new IntakeError("unavailable", "Vacancy request was cancelled.");
+    }
     throw new IntakeError(
       controller.signal.aborted ? "timeout" : "unavailable",
       controller.signal.aborted
@@ -171,6 +194,9 @@ export async function fetchVacancies(
     );
   } finally {
     clearTimeout(timeout);
+    if (input.signal) {
+      input.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
   let body: Record<string, unknown> | null = null;
   try {
@@ -196,15 +222,30 @@ export async function fetchVacancies(
 export async function fetchVacancy(input: {
   slug: string;
   fetcher?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<PublicVacancy> {
   const origin = requireOrigin();
+  const slug = input.slug.trim();
+  if (!SLUG_PATTERN.test(slug)) {
+    throw new IntakeError(
+      "not_found",
+      "This vacancy is not open. It may have been closed or not yet published.",
+    );
+  }
+  if (input.signal?.aborted) {
+    throw new IntakeError("unavailable", "Vacancy request was cancelled.");
+  }
   const fetcher = input.fetcher ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const onCallerAbort = () => controller.abort();
+  if (input.signal) {
+    input.signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
   let response: Response;
   try {
     response = await fetcher(
-      `${origin}/api/careers/vacancies/${encodeURIComponent(input.slug)}`,
+      `${origin}/api/careers/vacancies/${encodeURIComponent(slug)}`,
       {
         method: "GET",
         mode: "cors",
@@ -215,6 +256,9 @@ export async function fetchVacancy(input: {
       },
     );
   } catch {
+    if (input.signal?.aborted) {
+      throw new IntakeError("unavailable", "Vacancy request was cancelled.");
+    }
     throw new IntakeError(
       controller.signal.aborted ? "timeout" : "unavailable",
       controller.signal.aborted
@@ -223,6 +267,9 @@ export async function fetchVacancy(input: {
     );
   } finally {
     clearTimeout(timeout);
+    if (input.signal) {
+      input.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
   let body: Record<string, unknown> | null = null;
   try {
@@ -263,21 +310,45 @@ export async function submitApplication(
   } = {},
 ): Promise<ApplicationOutcome> {
   const origin = requireOrigin();
+  if (options.signal?.aborted) {
+    throw new IntakeError(
+      "unavailable",
+      "The application was cancelled. Nothing was submitted.",
+    );
+  }
   const fetcher = options.fetcher ?? fetch;
   const files = options.files ?? [];
+  if (files.length > 0) {
+    const fileProblem = validateAttachmentSet(files);
+    if (fileProblem) {
+      throw new IntakeError("invalid", fileProblem, { files: fileProblem });
+    }
+  }
   const controller = new AbortController();
   const timeout = setTimeout(
     () => controller.abort(),
     files.length > 0 ? UPLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
   );
+  const onCallerAbort = () => controller.abort();
   if (options.signal) {
-    options.signal.addEventListener("abort", () => controller.abort(), {
-      once: true,
-    });
+    options.signal.addEventListener("abort", onCallerAbort, { once: true });
   }
-  const form = new FormData();
-  form.set("payload", JSON.stringify(payload));
-  for (const file of files) form.append("files", file, file.name);
+
+  let bodyPayload: BodyInit;
+  let headers: Record<string, string>;
+  if (files.length > 0) {
+    const form = new FormData();
+    form.set("payload", JSON.stringify(payload));
+    for (const file of files) form.append("files", file, file.name);
+    bodyPayload = form;
+    headers = { accept: "application/json" };
+  } else {
+    bodyPayload = JSON.stringify(payload);
+    headers = {
+      "content-type": "application/json",
+      accept: "application/json",
+    };
+  }
 
   let response: Response;
   try {
@@ -286,11 +357,8 @@ export async function submitApplication(
       mode: "cors",
       credentials: "omit",
       cache: "no-store",
-      headers:
-        files.length > 0
-          ? { accept: "application/json" }
-          : { "content-type": "application/json", accept: "application/json" },
-      body: files.length > 0 ? form : JSON.stringify(payload),
+      headers,
+      body: bodyPayload,
       signal: controller.signal,
     });
   } catch {
@@ -312,6 +380,9 @@ export async function submitApplication(
     );
   } finally {
     clearTimeout(timeout);
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   let body: Record<string, unknown> | null = null;
@@ -321,9 +392,10 @@ export async function submitApplication(
     body = null;
   }
   if (response.status === 201 && body?.status === "received") {
-    const vacancyRaw = body.vacancy as
-      | { slug?: unknown; title?: unknown }
-      | undefined;
+    const vacancyRaw =
+      typeof body.vacancy === "object" && body.vacancy !== null
+        ? (body.vacancy as { slug?: unknown; title?: unknown })
+        : undefined;
     return {
       status: "received",
       reference:
@@ -335,9 +407,7 @@ export async function submitApplication(
               typeof vacancyRaw.title === "string" ? vacancyRaw.title : null,
           }
         : undefined,
-      attachments: Array.isArray(body.attachments)
-        ? (body.attachments as { name: string; size: number }[])
-        : undefined,
+      attachments: sanitizeAttachments(body.attachments),
     };
   }
   if (response.status === 200 && body?.status === "duplicate") {
@@ -351,7 +421,7 @@ export async function submitApplication(
     throw new IntakeError(
       "invalid",
       "Please check the highlighted fields.",
-      body.fields as IntakeFieldErrors,
+      sanitizeFieldErrors(body.fields),
     );
   }
   if (response.status === 429) {
@@ -363,7 +433,7 @@ export async function submitApplication(
   if (response.status === 403 && body?.error === "origin_not_allowed") {
     throw new IntakeError(
       "not_allowed",
-      "This website address is not authorised to send applications. Apply from https://ovanite.vercel.app instead.",
+      `This website address is not authorised to send applications. Apply from ${currentPublicOrigin()} instead.`,
     );
   }
   if (response.status === 413) {
@@ -383,11 +453,19 @@ export async function fetchApplicationStatus(input: {
   reference: string;
   email: string;
   fetcher?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<ApplicationStatusRecord> {
   const origin = requireOrigin();
+  if (input.signal?.aborted) {
+    throw new IntakeError("unavailable", "The status check was cancelled.");
+  }
   const fetcher = input.fetcher ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const onCallerAbort = () => controller.abort();
+  if (input.signal) {
+    input.signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
   let response: Response;
   try {
     response = await fetcher(`${origin}/api/careers/status`, {
@@ -406,6 +484,9 @@ export async function fetchApplicationStatus(input: {
       signal: controller.signal,
     });
   } catch {
+    if (input.signal?.aborted) {
+      throw new IntakeError("unavailable", "The status check was cancelled.");
+    }
     throw new IntakeError(
       controller.signal.aborted ? "timeout" : "unavailable",
       controller.signal.aborted
@@ -414,6 +495,9 @@ export async function fetchApplicationStatus(input: {
     );
   } finally {
     clearTimeout(timeout);
+    if (input.signal) {
+      input.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
   let body: Record<string, unknown> | null = null;
   try {
@@ -467,28 +551,34 @@ export async function fetchApplicationStatus(input: {
         }
       : null;
     const events = Array.isArray(body.events)
-      ? (body.events as Record<string, unknown>[]).map((event) => ({
-          action: typeof event.action === "string" ? event.action : "",
-          toStatus: typeof event.toStatus === "string" ? event.toStatus : "",
-          stageLabel:
-            typeof event.stageLabel === "string" ? event.stageLabel : "",
-          createdAt: typeof event.createdAt === "string" ? event.createdAt : "",
-        }))
+      ? body.events
+          .filter(
+            (event): event is Record<string, unknown> =>
+              typeof event === "object" && event !== null,
+          )
+          .map((event) => ({
+            action: typeof event.action === "string" ? event.action : "",
+            toStatus: typeof event.toStatus === "string" ? event.toStatus : "",
+            stageLabel:
+              typeof event.stageLabel === "string" ? event.stageLabel : "",
+            createdAt:
+              typeof event.createdAt === "string" ? event.createdAt : "",
+          }))
       : [];
     const messages = Array.isArray(body.messages)
-      ? (body.messages as Record<string, unknown>[]).map((message) => ({
-          subject: typeof message.subject === "string" ? message.subject : "",
-          body: typeof message.body === "string" ? message.body : "",
-          createdAt:
-            typeof message.createdAt === "string" ? message.createdAt : "",
-        }))
+      ? body.messages
+          .filter(
+            (message): message is Record<string, unknown> =>
+              typeof message === "object" && message !== null,
+          )
+          .map((message) => ({
+            subject: typeof message.subject === "string" ? message.subject : "",
+            body: typeof message.body === "string" ? message.body : "",
+            createdAt:
+              typeof message.createdAt === "string" ? message.createdAt : "",
+          }))
       : [];
-    const attachments = Array.isArray(body.attachments)
-      ? (body.attachments as Record<string, unknown>[]).map((file) => ({
-          name: typeof file.name === "string" ? file.name : "attachment",
-          size: typeof file.size === "number" ? file.size : 0,
-        }))
-      : [];
+    const attachments = sanitizeAttachments(body.attachments) ?? [];
     return {
       reference: typeof body.reference === "string" ? body.reference : "",
       vacancy: {

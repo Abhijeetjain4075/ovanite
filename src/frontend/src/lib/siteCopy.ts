@@ -1,11 +1,36 @@
+import { isIntakeOpen } from "@/lib/intake";
 import type { SiteContent, SiteCopy } from "@/types/content";
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in URLs
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const RELATIVE_BASE = "https://local.invalid";
+
+function parseSafeHttpsUrl(raw: string): URL | null {
+  if (CONTROL_CHARS.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (
+      url.protocol !== "https:" ||
+      !url.hostname ||
+      url.username.length > 0 ||
+      url.password.length > 0
+    ) {
+      return null;
+    }
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * True when a site-copy href points outside the app. Admins may enter a full
- * URL, which must render as a real anchor rather than a client-side route.
+ * True when a site-copy href is a safe external HTTPS URL. Admins may enter a
+ * full URL, which must render as a real anchor rather than a client-side route.
  */
 export function isAbsoluteUrl(href: string): boolean {
-  return /^https?:\/\//i.test(href.trim());
+  return parseSafeHttpsUrl(href) !== null;
 }
 
 /**
@@ -21,18 +46,28 @@ function stored(value: string | undefined): string | undefined {
 
 /**
  * Resolves a stored site-copy href to something safe to render as an anchor.
- * The canister validates new writes, but a value stored before that validation
- * existed (or written by a different deployment) must still never become an
- * active `javascript:`/`data:` link. Only absolute http(s) URLs and same-origin
- * paths are allowed; anything else falls back to the default route.
+ * Only clean HTTPS URLs (returned normalized via `url.toString()`) and
+ * same-origin root-relative paths without control chars or backslashes are
+ * allowed; anything else falls back to the default route.
  */
 export function safeHref(value: string | undefined, fallback: string): string {
   const candidate = stored(value);
   if (candidate === undefined) return fallback;
   const href = candidate.trim();
-  if (/^https?:\/\//i.test(href)) return href;
+  if (CONTROL_CHARS.test(href)) return fallback;
+
+  const httpsUrl = parseSafeHttpsUrl(href);
+  if (httpsUrl) return httpsUrl.toString();
+
   if (href.startsWith("/") && !href.startsWith("//") && !href.includes("\\")) {
-    return href;
+    try {
+      const resolved = new URL(href, RELATIVE_BASE);
+      if (resolved.origin === RELATIVE_BASE) {
+        return href;
+      }
+    } catch {
+      return fallback;
+    }
   }
   return fallback;
 }
@@ -43,6 +78,8 @@ export function safeHref(value: string | undefined, fallback: string): string {
  * copy.
  */
 export function resolveSiteCopy(content: SiteContent | undefined): SiteCopy {
+  const intakeOpen = isIntakeOpen();
+
   return {
     heroHeadline: stored(content?.heroHeadline) ?? "Software, built to matter.",
     heroDescription:
@@ -66,19 +103,30 @@ export function resolveSiteCopy(content: SiteContent | undefined): SiteCopy {
       stored(content?.aboutBody) ??
       "Ovanite designs and builds its own software products. We are deliberately small, international in outlook, and focused on work that compounds over time rather than chasing short-lived trends.",
     contactTitle:
-      stored(content?.contactTitle) ?? "Contact intake is currently closed.",
+      stored(content?.contactTitle) ??
+      (intakeOpen
+        ? "Get in touch with Ovanite."
+        : "Contact intake is currently closed."),
     contactBody:
       stored(content?.contactBody) ??
-      "Contact submissions are currently closed while production persistence and operational controls are being verified. No information is collected through this page.",
+      (intakeOpen
+        ? "Send a message about a product, collaboration, or data-deletion request. Submissions are stored for review and answered directly."
+        : "Contact submissions are currently closed while production persistence and operational controls are being verified. No information is collected through this page."),
     waitlistTitle:
       stored(content?.waitlistTitle) ??
-      "Waitlist registration is currently closed.",
+      (intakeOpen
+        ? "Join the waitlist."
+        : "Waitlist registration is currently closed."),
     waitlistBody:
       stored(content?.waitlistBody) ??
-      "We are preparing the systems for a responsible launch. No registration is active and no details are collected. This page will be updated before registration opens.",
+      (intakeOpen
+        ? "Leave your email to hear when new products ship. We only send updates worth reading."
+        : "We are preparing the systems for a responsible launch. No registration is active and no details are collected. This page will be updated before registration opens."),
     privacyBody:
       stored(content?.privacyBody) ??
-      "Ovanite's contact and waitlist forms are currently disabled; information entered on those pages is not submitted. Page-view analytics is also disabled, and no consent choice is used to record page views. If any of these features are enabled later, this notice will be updated before collection begins to explain the information collected, its purpose, retention, and available choices. The infrastructure delivering and protecting this website may process technical request data under the relevant provider terms.",
+      (intakeOpen
+        ? "This notice explains what Ovanite collects across its live intake and recruitment flows, how records are stored, and how long they are kept. Page-view analytics is currently disabled, and no consent choice is used to record page views."
+        : "Ovanite's contact and waitlist forms are currently disabled; information entered on those pages is not submitted. Page-view analytics is also disabled, and no consent choice is used to record page views. If any of these features are enabled later, this notice will be updated before collection begins to explain the information collected, its purpose, retention, and available choices. The infrastructure delivering and protecting this website may process technical request data under the relevant provider terms."),
     termsBody:
       stored(content?.termsBody) ??
       "This website is provided for general information about Ovanite and its products. Content is offered as-is and may change without notice. Product descriptions do not constitute a binding offer. By using this site you agree to use it lawfully and not to interfere with its operation. These terms are governed by the laws applicable at Ovanite's place of establishment.",

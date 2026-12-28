@@ -1,4 +1,5 @@
 import { Loader2, RefreshCw, ShieldCheck, Trash2, Users } from "lucide-react";
+import { useState } from "react";
 
 import { MicroBadge, SecondaryButton } from "@/components/shared/primitives";
 import {
@@ -47,6 +48,10 @@ export function AdminTeamList({
   changingPrincipal,
   canManage,
 }: AdminTeamListProps) {
+  const [confirmingPrincipal, setConfirmingPrincipal] = useState<string | null>(
+    null,
+  );
+
   if (isLoading) {
     return (
       <div
@@ -120,6 +125,7 @@ export function AdminTeamList({
         const principalText = admin.principal.toText();
         const isRemoving = removingPrincipal === principalText;
         const isChanging = changingPrincipal === principalText;
+        const isConfirming = confirmingPrincipal === principalText;
         const role = admin.role;
         return (
           <li
@@ -175,25 +181,50 @@ export function AdminTeamList({
                       </SelectItem>
                     </SelectContent>
                   </Select>
-                  <SecondaryButton
-                    type="button"
-                    className={cn(
-                      "border-destructive/40 text-destructive hover:bg-destructive/5 hover:text-destructive",
-                    )}
-                    data-ocid={`admin.team.remove_button.${index + 1}`}
-                    onClick={() => onRemove(admin.principal)}
-                    disabled={isRemoving || isChanging}
-                  >
-                    {isRemoving ? (
-                      <Loader2
-                        aria-hidden="true"
-                        className="mr-2 h-4 w-4 animate-spin"
-                      />
-                    ) : (
-                      <Trash2 aria-hidden="true" className="mr-2 h-4 w-4" />
-                    )}
-                    Remove
-                  </SecondaryButton>
+                  {isConfirming ? (
+                    <>
+                      <SecondaryButton
+                        type="button"
+                        className="border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        data-ocid={`admin.team.confirm_remove_button.${index + 1}`}
+                        onClick={() => {
+                          setConfirmingPrincipal(null);
+                          onRemove(admin.principal);
+                        }}
+                        disabled={isRemoving || isChanging}
+                      >
+                        Confirm remove
+                      </SecondaryButton>
+                      <SecondaryButton
+                        type="button"
+                        data-ocid={`admin.team.cancel_remove_button.${index + 1}`}
+                        onClick={() => setConfirmingPrincipal(null)}
+                        disabled={isRemoving}
+                      >
+                        Cancel
+                      </SecondaryButton>
+                    </>
+                  ) : (
+                    <SecondaryButton
+                      type="button"
+                      className={cn(
+                        "border-destructive/40 text-destructive hover:bg-destructive/5 hover:text-destructive",
+                      )}
+                      data-ocid={`admin.team.remove_button.${index + 1}`}
+                      onClick={() => setConfirmingPrincipal(principalText)}
+                      disabled={isRemoving || isChanging}
+                    >
+                      {isRemoving ? (
+                        <Loader2
+                          aria-hidden="true"
+                          className="mr-2 h-4 w-4 animate-spin"
+                        />
+                      ) : (
+                        <Trash2 aria-hidden="true" className="mr-2 h-4 w-4" />
+                      )}
+                      Remove
+                    </SecondaryButton>
+                  )}
                 </>
               ) : (
                 <span className="font-mono text-[0.6875rem] uppercase tracking-[0.16em] text-muted-foreground">

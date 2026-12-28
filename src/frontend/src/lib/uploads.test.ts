@@ -18,6 +18,7 @@ describe("attachment extensions", () => {
     expect(extensionOf("SRC/Main.TSX")).toBe(".tsx");
     expect(extensionOf("README")).toBe("");
     expect(extensionOf(".env")).toBe("");
+    expect(extensionOf(".tar.gz")).toBe("");
   });
 
   it("advertises the accepted types to the file picker", () => {
@@ -37,6 +38,11 @@ describe("attachment validation", () => {
 
   it("rejects empty, oversized, unknown and extension-less files", () => {
     expect(validateAttachment("empty.zip", 0)).toBeDefined();
+    expect(validateAttachment("empty.zip", Number.NaN)).toBeDefined();
+    expect(
+      validateAttachment("empty.zip", Number.POSITIVE_INFINITY),
+    ).toBeDefined();
+    expect(validateAttachment(".tar.gz", 10)).toBeDefined();
     expect(validateAttachment("huge.zip", MAX_FILE_BYTES + 1)).toBeDefined();
     expect(validateAttachment("installer.exe", 10)).toBeDefined();
     expect(validateAttachment("Makefile", 10)).toBeDefined();

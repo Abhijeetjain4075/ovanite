@@ -15,7 +15,11 @@ export default function Contact() {
     <>
       <PageMeta
         title="Contact"
-        description="Ovanite contact submissions are currently closed. No information is collected through this page."
+        description={
+          intakeOpen
+            ? "Send a message to Ovanite about products, collaborations, or data-deletion requests."
+            : "Ovanite contact submissions are currently closed. No information is collected through this page."
+        }
       />
       <Breadcrumbs items={[{ label: "Home", to: "/" }, { label: "Contact" }]} />
 
