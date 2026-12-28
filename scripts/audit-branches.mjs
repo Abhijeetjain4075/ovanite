@@ -198,4 +198,3 @@ if (review.length > 0) {
     }
   }
 }
-

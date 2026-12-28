@@ -585,4 +585,3 @@ function isMainModule() {
 if (isMainModule()) {
   await main();
 }
-

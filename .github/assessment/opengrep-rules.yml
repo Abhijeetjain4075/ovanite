@@ -205,4 +205,3 @@ rules:
     severity: WARNING
     message: Review process execution for untrusted input.
     pattern: Runtime.getRuntime().exec(...)
-

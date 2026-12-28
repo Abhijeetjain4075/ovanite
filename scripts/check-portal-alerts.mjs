@@ -470,4 +470,3 @@ if (isMainModule()) {
       process.exitCode = 1;
     });
 }
-

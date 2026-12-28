@@ -11,4 +11,3 @@
   "include": ["src/frontend/src", "test"],
   "exclude": ["node_modules", "**/dist", "apps/participant-portal", "services/intake"]
 }
-

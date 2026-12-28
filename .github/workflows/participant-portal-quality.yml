@@ -112,4 +112,3 @@ jobs:
       - name: Lint every workflow
         run: |
           "$(go env GOPATH)/bin/actionlint" .github/workflows/*.yml
-

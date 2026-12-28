@@ -199,4 +199,3 @@ jobs:
       - name: Remove local personal data
         if: always()
         run: rm -rf "$RUNNER_TEMP/intake-export" "$RUNNER_TEMP"/intake-export-*.tar.gz "$RUNNER_TEMP"/intake-export-*.tar.gz.sha256
-

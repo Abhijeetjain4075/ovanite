@@ -345,4 +345,3 @@ if (failures.length > 0) {
 }
 
 console.log(`Portal migration invariants OK (${sqlFiles.length} migrations, chain intact).`);
-
