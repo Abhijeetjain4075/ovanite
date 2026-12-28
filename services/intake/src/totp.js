@@ -16,18 +16,35 @@ const MIN_SECRET_BYTES = 16;
 
 export class TotpConfigError extends Error {}
 
-/** Decodes RFC 4648 base32 (case-insensitive, spaces and `=` ignored). */
+/** Decodes RFC 4648 base32 strictly (case-insensitive, whitespace stripped). */
 export function decodeBase32(input) {
-  const cleaned = String(input ?? "")
-    .toUpperCase()
-    .replace(/[\s=-]/g, "");
-  if (cleaned.length === 0) {
+  const raw = String(input ?? "").toUpperCase().replace(/\s+/g, "");
+  if (raw.length === 0) {
+    throw new TotpConfigError("empty base32 secret");
+  }
+  const firstPad = raw.indexOf("=");
+  const data = firstPad === -1 ? raw : raw.slice(0, firstPad);
+  const pad = firstPad === -1 ? "" : raw.slice(firstPad);
+  if (pad.length > 0) {
+    if (!/^=+$/.test(pad) || (data.length + pad.length) % 8 !== 0) {
+      throw new TotpConfigError("invalid base32 padding");
+    }
+    const validPads = new Set([1, 3, 4, 6]);
+    if (!validPads.has(pad.length)) {
+      throw new TotpConfigError("invalid base32 padding");
+    }
+  }
+  const remainder = data.length % 8;
+  if (remainder === 1 || remainder === 3 || remainder === 6) {
+    throw new TotpConfigError("invalid base32 length");
+  }
+  if (data.length === 0) {
     throw new TotpConfigError("empty base32 secret");
   }
   let bits = 0;
   let value = 0;
   const bytes = [];
-  for (const character of cleaned) {
+  for (const character of data) {
     const index = BASE32_ALPHABET.indexOf(character);
     if (index === -1) {
       throw new TotpConfigError("invalid base32 secret");
@@ -74,13 +91,16 @@ async function sha256Bytes(value) {
 /**
  * Resolves the HMAC secret for the admin console.
  *
- * `ADMIN_TOTP_SECRET` (base32) is preferred so the owner can enrol a standard
- * authenticator app. Without it, a dedicated 160-bit key is derived from the
- * operator token: the token stays the single root credential, and the owner's
- * local `admin-code.mjs` script prints the current code without ever sending
- * the token itself.
+ * A dedicated `ADMIN_TOTP_SECRET` (base32, >= 16 bytes decoded) is required by
+ * default so compromising the operator bearer token does not compromise owner
+ * TOTP sign-in. Token derivation is only permitted when `allowTokenDerived` is
+ * explicitly enabled (`ALLOW_TOKEN_DERIVED_TOTP=1`).
  */
-export async function resolveTotpSecret({ totpSecret, token } = {}) {
+export async function resolveTotpSecret({
+  totpSecret,
+  token,
+  allowTokenDerived = false,
+} = {}) {
   const configured = String(totpSecret ?? "").trim();
   if (configured) {
     const bytes = decodeBase32(configured);
@@ -91,15 +111,19 @@ export async function resolveTotpSecret({ totpSecret, token } = {}) {
     }
     return bytes;
   }
-  const operatorToken = String(token ?? "").trim();
-  if (operatorToken.length >= 32) {
-    const digest = await sha256Bytes(
-      `ovanite-intake-admin-totp-v1:${operatorToken}`,
-    );
-    return digest.slice(0, 20);
+  if (allowTokenDerived) {
+    const operatorToken = String(token ?? "").trim();
+    if (operatorToken.length >= 32) {
+      const digest = await sha256Bytes(
+        `ovanite-intake-admin-totp-v1:${operatorToken}`,
+      );
+      return digest.slice(0, 20);
+    }
   }
   throw new TotpConfigError(
-    "neither ADMIN_TOTP_SECRET nor a 32+ character operator token is configured",
+    allowTokenDerived
+      ? "neither ADMIN_TOTP_SECRET nor a 32+ character operator token is configured"
+      : "ADMIN_TOTP_SECRET is required unless ALLOW_TOKEN_DERIVED_TOTP=1 is explicitly set",
   );
 }
 

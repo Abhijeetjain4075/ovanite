@@ -31,9 +31,12 @@ const ZIP_END = 0x06054b50;
 
 const TAR_BLOCK = 512;
 
+const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
+
 /** One path segment list, or `null` when the name would escape the destination. */
 export function safeEntryPath(name) {
   if (typeof name !== "string") return null;
+  if (name.includes("\0")) return null;
   const normalised = name.replace(/\\/g, "/");
   if (normalised.startsWith("/")) return null;
   if (/^[A-Za-z]:/.test(normalised)) return null;
@@ -41,6 +44,8 @@ export function safeEntryPath(name) {
   for (const part of normalised.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") return null;
+    if (/[. ]$/.test(part)) return null;
+    if (WINDOWS_RESERVED_NAME.test(part)) return null;
     parts.push(part);
   }
   if (parts.length === 0) return null;
@@ -68,15 +73,17 @@ function assertWithinLimits(entries, limits) {
 /**
  * Two entries writing the same path means one of them silently replaces the
  * other on disk, so which bytes you look at depends on extraction order. Real
- * archives do not do this; an archive that does is refused.
+ * archives do not do this; an archive that does is refused. Comparison is
+ * case-insensitive to stay safe on case-insensitive filesystems.
  */
 function assertUniquePaths(entries) {
   const seen = new Set();
   for (const entry of entries) {
-    if (seen.has(entry.path)) {
+    const key = entry.path.toLowerCase();
+    if (seen.has(key)) {
       throw new Error(`"${entry.path}" appears twice in the archive.`);
     }
-    seen.add(entry.path);
+    seen.add(key);
   }
 }
 
@@ -106,21 +113,37 @@ export function extractZip(buffer, limits = DEFAULT_LIMITS) {
   const end = findEndOfCentralDirectory(buffer);
   if (end === -1) throw new Error("That file is not a readable zip archive.");
 
+  const diskNumber = readUint16(buffer, end + 4);
+  const directoryDisk = readUint16(buffer, end + 6);
+  const entriesOnDisk = readUint16(buffer, end + 8);
   const count = readUint16(buffer, end + 10);
+  const directorySize = readUint32(buffer, end + 12);
   const directoryOffset = readUint32(buffer, end + 16);
+  if (
+    diskNumber === 0xffff ||
+    directoryDisk === 0xffff ||
+    entriesOnDisk === 0xffff ||
+    count === 0xffff ||
+    directorySize === 0xffffffff ||
+    directoryOffset === 0xffffffff
+  ) {
+    throw new Error("ZIP64 archives are not supported.");
+  }
   if (count > limits.maxEntries) {
     throw new Error(
       `That archive has ${count} files; the limit is ${limits.maxEntries}.`,
     );
   }
-  if (directoryOffset >= buffer.length) {
+  if (directoryOffset > end || directoryOffset + directorySize > end) {
     throw new Error("That zip archive is truncated.");
   }
 
   const entries = [];
+  let total = 0;
   let cursor = directoryOffset;
+  const directoryEnd = directoryOffset + directorySize;
   for (let index = 0; index < count; index += 1) {
-    if (cursor + 46 > buffer.length) {
+    if (cursor + 46 > directoryEnd || cursor + 46 > buffer.length) {
       throw new Error("That zip archive is truncated.");
     }
     if (readUint32(buffer, cursor) !== ZIP_CENTRAL) {
@@ -128,6 +151,7 @@ export function extractZip(buffer, limits = DEFAULT_LIMITS) {
     }
     const flags = readUint16(buffer, cursor + 8);
     const method = readUint16(buffer, cursor + 10);
+    const expectedCrc = readUint32(buffer, cursor + 16);
     const compressedSize = readUint32(buffer, cursor + 20);
     const uncompressedSize = readUint32(buffer, cursor + 24);
     const nameLength = readUint16(buffer, cursor + 28);
@@ -135,23 +159,43 @@ export function extractZip(buffer, limits = DEFAULT_LIMITS) {
     const commentLength = readUint16(buffer, cursor + 32);
     const externalAttributes = readUint32(buffer, cursor + 38);
     const localOffset = readUint32(buffer, cursor + 42);
+    const entryEnd = cursor + 46 + nameLength + extraLength + commentLength;
+    if (entryEnd > directoryEnd || entryEnd > buffer.length) {
+      throw new Error("That zip archive is truncated.");
+    }
     const rawName = buffer.toString(
       "utf8",
       cursor + 46,
       cursor + 46 + nameLength,
     );
-    cursor += 46 + nameLength + extraLength + commentLength;
+    cursor = entryEnd;
 
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localOffset === 0xffffffff
+    ) {
+      throw new Error("ZIP64 archives are not supported.");
+    }
     if (flags & 0x1) {
       throw new Error("That archive is encrypted; it cannot be opened here.");
     }
-    if (rawName.endsWith("/")) continue; // directory entry
     if (isSymlink(externalAttributes)) {
       throw new Error(`"${rawName}" is a link, which is never extracted.`);
+    }
+    if (rawName.endsWith("/")) {
+      continue; // directory entry
     }
     const path = safeEntryPath(rawName);
     if (!path) {
       throw new Error(`"${rawName}" would extract outside the destination.`);
+    }
+    if (uncompressedSize > limits.maxEntryBytes) {
+      throw new Error(`"${path}" is larger than the per-file limit.`);
+    }
+    const remaining = limits.maxTotalBytes - total;
+    if (uncompressedSize > remaining) {
+      throw new Error("The archive is larger than the total extraction limit.");
     }
     if (localOffset + 30 > buffer.length) {
       throw new Error("That zip archive is truncated.");
@@ -163,25 +207,39 @@ export function extractZip(buffer, limits = DEFAULT_LIMITS) {
     const localExtraLength = readUint16(buffer, localOffset + 28);
     const dataStart = localOffset + 30 + localNameLength + localExtraLength;
     const dataEnd = dataStart + compressedSize;
-    if (dataEnd > buffer.length) {
+    if (dataStart > buffer.length || dataEnd > buffer.length) {
       throw new Error("That zip archive is truncated.");
     }
     const raw = buffer.subarray(dataStart, dataEnd);
     let data;
     if (method === 0) {
+      if (compressedSize !== uncompressedSize) {
+        throw new Error(`"${path}" did not extract to its declared size.`);
+      }
       data = Buffer.from(raw);
     } else if (method === 8) {
-      data = inflateRawSync(raw, {
-        maxOutputLength: Math.max(uncompressedSize, 1),
-      });
+      const maxOutputLength =
+        uncompressedSize === 0 ? 1 : Math.min(remaining, limits.maxEntryBytes);
+      try {
+        data = inflateRawSync(raw, { maxOutputLength });
+      } catch (error) {
+        if (error?.code === "ERR_BUFFER_TOO_LARGE") {
+          throw new Error(`"${path}" is larger than the allowed extraction limit.`);
+        }
+        throw error;
+      }
     } else {
       throw new Error(
         `"${path}" uses compression method ${method}, which is not supported.`,
       );
     }
-    if (uncompressedSize > 0 && data.length !== uncompressedSize) {
+    if (data.length !== uncompressedSize) {
       throw new Error(`"${path}" did not extract to its declared size.`);
     }
+    if (crc32(data) !== expectedCrc) {
+      throw new Error(`"${path}" failed checksum verification.`);
+    }
+    total += data.length;
     entries.push({ path, data });
   }
 
@@ -206,7 +264,9 @@ function readTarString(buffer, offset, length) {
  */
 function parseTarNumber(buffer, offset, length) {
   if (buffer[offset] & 0x80) {
-    let value = 0;
+    // GNU base-256 uses bit 6 of the leading byte as a two's-complement sign bit.
+    if (buffer[offset] & 0x40) return Number.NaN;
+    let value = buffer[offset] & 0x3f;
     for (let index = offset + 1; index < offset + length; index += 1) {
       value = value * 256 + buffer[index];
       if (!Number.isSafeInteger(value)) return Number.NaN;
@@ -220,6 +280,17 @@ function parseTarNumber(buffer, offset, length) {
   if (raw === "") return 0;
   if (!/^[0-7]+$/.test(raw)) return Number.NaN;
   return Number.parseInt(raw, 8);
+}
+
+function parseStrictPaxSize(sizeText, label) {
+  if (typeof sizeText !== "string" || !/^\d+$/.test(sizeText)) {
+    throw new Error(`"${label}" declares a size that cannot be read.`);
+  }
+  const overridden = Number(sizeText);
+  if (!Number.isSafeInteger(overridden) || overridden < 0) {
+    throw new Error(`"${label}" declares a size that cannot be read.`);
+  }
+  return overridden;
 }
 
 /** Header checksum with the checksum field itself read as spaces, as specified. */
@@ -286,6 +357,7 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
   const entries = [];
   const globalPax = new Map();
   let pending = { path: null, linkPath: null, size: null };
+  let total = 0;
   let offset = 0;
   let zeroBlocks = 0;
 
@@ -332,19 +404,31 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
     }
 
     const isFile = typeflag === "0" || typeflag === "\0" || typeflag === "7";
-    const size = isFile && pending.size !== null ? pending.size : headerSize;
+    const globalPath = globalPax.has("path") ? globalPax.get("path") : null;
+    const globalLinkPath = globalPax.has("linkpath") ? globalPax.get("linkpath") : null;
+    const globalSize = globalPax.has("size")
+      ? parseStrictPaxSize(globalPax.get("size"), headerName)
+      : null;
+    const size = isFile
+      ? (pending.size ?? globalSize ?? headerSize)
+      : headerSize;
     const dataStart = offset + TAR_BLOCK;
     const dataEnd = dataStart + size;
     if (!Number.isSafeInteger(size) || dataEnd > buffer.length) {
       throw new Error(
-        `"${pending.path ?? headerName}" is larger than the archive holds.`,
+        `"${pending.path ?? globalPath ?? headerName}" is larger than the archive holds.`,
       );
     }
     offset = dataStart + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
 
-    const effectiveName = pending.path ?? (prefix ? `${prefix}/${headerName}` : headerName);
+    const effectiveName =
+      pending.path ?? globalPath ?? (prefix ? `${prefix}/${headerName}` : headerName);
+    const effectiveLinkPath = pending.linkPath ?? globalLinkPath;
 
     if (typeflag === "L" || typeflag === "K") {
+      if (size > limits.maxEntryBytes) {
+        throw new Error(`"${effectiveName}" is larger than the per-file limit.`);
+      }
       const value = readTarString(buffer, dataStart, size);
       if (!value) {
         notices.push({
@@ -359,6 +443,9 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
     }
 
     if (typeflag === "x" || typeflag === "g") {
+      if (size > limits.maxEntryBytes) {
+        throw new Error(`"${effectiveName}" is larger than the per-file limit.`);
+      }
       const records = parsePaxRecords(
         buffer.subarray(dataStart, dataEnd),
         effectiveName,
@@ -370,6 +457,9 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
           );
         }
       }
+      if (records.has("size")) {
+        parseStrictPaxSize(records.get("size"), effectiveName);
+      }
       if (typeflag === "g") {
         for (const [key, value] of records) globalPax.set(key, value);
         continue;
@@ -378,26 +468,22 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
       if (merged.has("path")) pending.path = merged.get("path");
       if (merged.has("linkpath")) pending.linkPath = merged.get("linkpath");
       if (merged.has("size")) {
-        const overridden = Number(merged.get("size"));
-        if (!Number.isSafeInteger(overridden) || overridden < 0) {
-          throw new Error(`"${effectiveName}" declares a size that cannot be read.`);
-        }
-        pending.size = overridden;
+        pending.size = parseStrictPaxSize(merged.get("size"), effectiveName);
       }
-      continue;
-    }
-
-    if (typeflag === "5" || effectiveName.endsWith("/")) {
-      resetPending();
       continue;
     }
 
     if (typeflag === "1" || typeflag === "2") {
       const kind = typeflag === "1" ? "hard link" : "symbolic link";
-      const target = pending.linkPath ? ` to "${pending.linkPath}"` : "";
+      const target = effectiveLinkPath ? ` to "${effectiveLinkPath}"` : "";
       throw new Error(
         `"${effectiveName}" is a link (${kind}${target}), which is never extracted.`,
       );
+    }
+
+    if (typeflag === "5" || effectiveName.endsWith("/")) {
+      resetPending();
+      continue;
     }
 
     if (typeflag === "S") {
@@ -425,13 +511,20 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
     if (!path) {
       throw new Error(`"${effectiveName}" would extract outside the destination.`);
     }
+    if (entries.length >= limits.maxEntries) {
+      throw new Error(`That archive has more than ${limits.maxEntries} files.`);
+    }
+    if (size > limits.maxEntryBytes) {
+      throw new Error(`"${path}" is larger than the per-file limit.`);
+    }
+    if (total + size > limits.maxTotalBytes) {
+      throw new Error("The archive is larger than the total extraction limit.");
+    }
+    total += size;
     entries.push({
       path,
       data: Buffer.from(buffer.subarray(dataStart, dataEnd)),
     });
-    if (entries.length > limits.maxEntries) {
-      throw new Error(`That archive has more than ${limits.maxEntries} files.`);
-    }
     resetPending();
   }
 
@@ -448,6 +541,17 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
   return entries;
 }
 
+function safeGunzip(buffer, limits) {
+  try {
+    return gunzipSync(buffer, { maxOutputLength: limits.maxTotalBytes + 1 });
+  } catch (error) {
+    if (error?.code === "ERR_BUFFER_TOO_LARGE") {
+      throw new Error("The archive is larger than the total extraction limit.");
+    }
+    throw error;
+  }
+}
+
 /**
  * Extracts a supported archive by name. `.zip` and the gzip tar family are the
  * formats the participant form accepts; anything else is left as a single file.
@@ -462,20 +566,22 @@ export function extractArchive(name, bytes, limits = DEFAULT_LIMITS) {
   if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
     return {
       format: "tar.gz",
-      entries: extractTar(gunzipSync(buffer), limits, notices),
+      entries: extractTar(safeGunzip(buffer, limits), limits, notices),
       notices,
     };
   }
   if (lower.endsWith(".gz")) {
-    const inner = gunzipSync(buffer);
+    const inner = safeGunzip(buffer, limits);
+    const entries = [
+      {
+        path: safeEntryPath(lower.replace(/\.gz$/, "")) ?? "content",
+        data: inner,
+      },
+    ];
+    assertWithinLimits(entries, limits);
     return {
       format: "gz",
-      entries: [
-        {
-          path: safeEntryPath(lower.replace(/\.gz$/, "")) ?? "content",
-          data: inner,
-        },
-      ],
+      entries,
       notices,
     };
   }
@@ -502,6 +608,8 @@ function crc32(buffer) {
   return (~crc) >>> 0;
 }
 
+const ZIP_UTF8_FLAG = 0x0800;
+
 /**
  * Builds a plain (uncompressed) zip. Anyone can open it with the tools they
  * already have, which is the point: the operator may need to forward it.
@@ -512,6 +620,7 @@ export function createZip(entries) {
   const locals = [];
   const central = [];
   let offset = 0;
+  let directoryLength = 0;
   // 1980-01-01 00:00 keeps the output reproducible.
   const dosTime = 0;
   const dosDate = 0x21;
@@ -521,12 +630,26 @@ export function createZip(entries) {
     if (!path) throw new Error(`Refusing to package "${entry.path}".`);
     const name = Buffer.from(path, "utf8");
     const data = Buffer.from(entry.data);
+    if (name.length > 0xffff) {
+      throw new Error(`"${path}" has a filename that is too long for zip.`);
+    }
+    if (data.length > 0xffffffff) {
+      throw new Error(`"${path}" is too large for a standard zip archive.`);
+    }
+    const localSize = 30 + name.length + data.length;
+    if (offset + localSize > 0xffffffff) {
+      throw new Error("That bundle exceeds the standard zip size limit.");
+    }
+    const centralSize = 46 + name.length;
+    if (directoryLength + centralSize > 0xffffffff) {
+      throw new Error("That bundle directory exceeds the standard zip size limit.");
+    }
     const crc = crc32(data);
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(ZIP_LOCAL, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(ZIP_UTF8_FLAG, 6);
     local.writeUInt16LE(0, 8);
     local.writeUInt16LE(dosTime, 10);
     local.writeUInt16LE(dosDate, 12);
@@ -540,7 +663,7 @@ export function createZip(entries) {
     header.writeUInt32LE(ZIP_CENTRAL, 0);
     header.writeUInt16LE(20, 4);
     header.writeUInt16LE(20, 6);
-    header.writeUInt16LE(0, 8);
+    header.writeUInt16LE(ZIP_UTF8_FLAG, 8);
     header.writeUInt16LE(0, 10);
     header.writeUInt16LE(dosTime, 12);
     header.writeUInt16LE(dosDate, 14);
@@ -554,7 +677,8 @@ export function createZip(entries) {
 
     locals.push(local, name, data);
     central.push(header, name);
-    offset += local.length + name.length + data.length;
+    offset += localSize;
+    directoryLength += centralSize;
   }
 
   const directory = Buffer.concat(central);

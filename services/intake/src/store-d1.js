@@ -198,7 +198,62 @@ export function createD1Store(db) {
         )
         .bind(reviewStatus, reviewedAt, fileId)
         .run();
-      return Number(result?.meta?.changes ?? 0) > 0;
+      if (Number(result?.meta?.changes ?? 0) === 0) return null;
+      return this.findFile(fileId);
+    },
+
+    async reviewSubmission(submissionId, reviewStatus, reviewedAt, auditEntry) {
+      const results = await db.batch([
+        db
+          .prepare(
+            "UPDATE intake SET review_status = ?, reviewed_at = ? WHERE id = ?",
+          )
+          .bind(reviewStatus, reviewedAt, submissionId),
+        db
+          .prepare(
+            `INSERT INTO intake_review_audit
+               (id, submission_id, file_id, decision, actor_email, created_at)
+             SELECT ?, ?, NULL, ?, ?, ?
+              WHERE EXISTS (SELECT 1 FROM intake WHERE id = ?)`,
+          )
+          .bind(
+            auditEntry.id,
+            submissionId,
+            auditEntry.decision,
+            auditEntry.actorEmail,
+            auditEntry.createdAt,
+            submissionId,
+          ),
+      ]);
+      return Number(results?.[0]?.meta?.changes ?? 0) > 0;
+    },
+
+    async reviewFile(fileId, reviewStatus, reviewedAt, auditEntry) {
+      const results = await db.batch([
+        db
+          .prepare(
+            "UPDATE intake_file SET review_status = ?, reviewed_at = ? WHERE id = ?",
+          )
+          .bind(reviewStatus, reviewedAt, fileId),
+        db
+          .prepare(
+            `INSERT INTO intake_review_audit
+               (id, submission_id, file_id, decision, actor_email, created_at)
+             SELECT ?, ?, ?, ?, ?, ?
+              WHERE EXISTS (SELECT 1 FROM intake_file WHERE id = ?)`,
+          )
+          .bind(
+            auditEntry.id,
+            auditEntry.submissionId,
+            fileId,
+            auditEntry.decision,
+            auditEntry.actorEmail,
+            auditEntry.createdAt,
+            fileId,
+          ),
+      ]);
+      if (Number(results?.[0]?.meta?.changes ?? 0) === 0) return null;
+      return this.findFile(fileId);
     },
 
     async insertReviewAudit(entry) {
@@ -242,7 +297,7 @@ export function createD1Store(db) {
       return {
         idHash: row.id_hash,
         email: row.email,
-        role: row.role ?? "owner",
+        role: row.role ?? null,
         createdAt: row.created_at,
         expiresAt: Number(row.expires_at),
       };
@@ -306,6 +361,19 @@ export function createD1Store(db) {
       return Number(result?.meta?.changes ?? 0) > 0;
     },
 
+    async pruneRateTokens(beforeWindowStart) {
+      const cutoff = Math.trunc(Number(beforeWindowStart));
+      if (!Number.isFinite(cutoff) || cutoff <= 0) return;
+      try {
+        await db
+          .prepare("DELETE FROM intake_rate WHERE window_start < ?")
+          .bind(cutoff)
+          .run();
+      } catch {
+        // Best-effort cleanup; never fail a live request.
+      }
+    },
+
     async takeRateToken(bucket, windowStart) {
       const row = await db
         .prepare(
@@ -316,6 +384,9 @@ export function createD1Store(db) {
         )
         .bind(bucket, windowStart)
         .first();
+      if (Math.random() < 0.02) {
+        await this.pruneRateTokens(Number(windowStart) - 48 * 60 * 60 * 1000);
+      }
       return Number(row?.count ?? 1);
     },
 
@@ -349,6 +420,9 @@ export function createD1Store(db) {
         )
         .bind(bucket, windowStart, max)
         .first();
+      if (Math.random() < 0.02) {
+        await this.pruneRateTokens(Number(windowStart) - 48 * 60 * 60 * 1000);
+      }
       if (!row) return { allowed: false, count: Number(max) };
       const count = Number(row.count);
       return { allowed: count <= Number(max), count };
@@ -376,6 +450,8 @@ export function createD1Store(db) {
     },
 
     async list(limit, offset = 0) {
+      const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+      const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
       const result = await db
         .prepare(
           `SELECT id, kind, name, email, message, note, project, stack,
@@ -383,7 +459,7 @@ export function createD1Store(db) {
                   review_status, reviewed_at
            FROM intake ORDER BY created_at DESC LIMIT ? OFFSET ?`,
         )
-        .bind(limit, Math.max(0, Number(offset) || 0))
+        .bind(safeLimit, safeOffset)
         .all();
       return result.results ?? [];
     },

@@ -184,7 +184,7 @@ async function resolveActor(request, deps) {
     return { error: json(401, { ok: false, error: "unauthorized" }) };
   }
   if (session.email === deps.adminAuth.ownerEmail) {
-    if ((session.role ?? "owner") !== "owner") {
+    if (session.role !== "owner") {
       return { error: json(401, { ok: false, error: "unauthorized" }) };
     }
     return { actor: { email: session.email, role: "owner", isOwner: true } };
@@ -352,7 +352,7 @@ function findFreshAdjudication({ adjudications, cards, gates }) {
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const adjudication = ordered[index];
     const createdAt = Date.parse(adjudication.createdAt);
-    if (!Number.isFinite(createdAt) || createdAt < latestEvidenceAt) break;
+    if (!Number.isFinite(createdAt) || createdAt <= latestEvidenceAt) break;
     const resolved = new Set(adjudication.resolvedScorecardIds ?? []);
     let coversAll = true;
     for (const id of activeIds) {
@@ -366,55 +366,100 @@ function findFreshAdjudication({ adjudications, cards, gates }) {
   return null;
 }
 
-/** First run that has at least one active scorecard, with its gates and summary. */
+/**
+ * Evaluates all non-cancelled runs for an application so a confirmed gate or
+ * adjudication requirement on a secondary (or unscored) run can never be
+ * masked by an earlier clean run.
+ */
 async function evaluateApplicationRuns(rec, applicationId) {
   const runs = await rec.listRunsByApplication(applicationId);
+  let primary = null;
+  const unresolvedConfirmed = [];
+  const unresolvedRunFlags = [];
   for (const run of runs) {
+    if (run.status === "cancelled") continue;
     const cards = await rec.listScorecards(run.id, { activeOnly: true });
-    if (cards.length === 0) continue;
     const gates = await rec.listGates(run.id);
     const adjudications = await rec.listAdjudications(run.id);
+    const confirmed = gates.filter((gate) => gate.status === "confirmed");
+    const adjudication = findFreshAdjudication({ adjudications, cards, gates });
+    if (confirmed.length > 0 && !adjudication) {
+      unresolvedConfirmed.push(...confirmed);
+    }
+    if (cards.length === 0) continue;
     const rubric = await rec.findRubricById(run.rubricVersionId);
     const summary = summarizeRun({
       scorecards: cards,
       gates,
       rubric: rubric ? { criteria: rubric.criteria, bands: rubric.bands } : null,
     });
-    const confirmed = gates.filter((gate) => gate.status === "confirmed");
-    return {
-      run,
-      cards,
-      gates,
-      confirmed,
-      summary,
-      adjudication: findFreshAdjudication({ adjudications, cards, gates }),
-    };
+    if (!adjudication && summary.requiresAdjudication) {
+      unresolvedRunFlags.push(...summary.flags);
+    }
+    if (!primary) {
+      primary = { run, cards, gates, confirmed, summary, adjudication };
+    }
   }
-  return null;
+  if (!primary) {
+    if (unresolvedConfirmed.length > 0) {
+      return {
+        run: null,
+        cards: [],
+        gates: unresolvedConfirmed,
+        confirmed: unresolvedConfirmed,
+        unresolvedConfirmed,
+        unresolvedRunFlags,
+        summary: { requiresAdjudication: true, flags: unresolvedRunFlags },
+        adjudication: null,
+      };
+    }
+    return null;
+  }
+  return {
+    ...primary,
+    unresolvedConfirmed,
+    unresolvedRunFlags,
+  };
 }
 
 /** Returns a 409 payload when a hire decision or offer is blocked, else null. */
 function decisionBlock(evaluated) {
-  if (!evaluated) {
+  if (!evaluated || !evaluated.run) {
+    if (evaluated?.unresolvedConfirmed?.length > 0) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: "critical_gate_confirmed",
+          gates: evaluated.unresolvedConfirmed.map((gate) => gate.code),
+        },
+      };
+    }
     return { status: 409, body: { ok: false, error: "evaluation_required" } };
   }
-  if (evaluated.confirmed.length > 0 && !evaluated.adjudication) {
+  const confirmed = evaluated.unresolvedConfirmed ?? (evaluated.adjudication ? [] : evaluated.confirmed);
+  if (confirmed.length > 0) {
     return {
       status: 409,
       body: {
         ok: false,
         error: "critical_gate_confirmed",
-        gates: evaluated.confirmed.map((gate) => gate.code),
+        gates: confirmed.map((gate) => gate.code),
       },
     };
   }
-  if (!evaluated.adjudication && evaluated.summary.requiresAdjudication) {
+  const flags =
+    evaluated.unresolvedRunFlags ??
+    (!evaluated.adjudication && evaluated.summary.requiresAdjudication
+      ? evaluated.summary.flags
+      : []);
+  if (flags.length > 0) {
     return {
       status: 409,
       body: {
         ok: false,
         error: "adjudication_required",
-        flags: evaluated.summary.flags.map((flag) => flag.code),
+        flags: flags.map((flag) => flag.code),
       },
     };
   }
@@ -644,7 +689,9 @@ async function handleVacancies(request, deps, segments) {
     const read = await readJsonBody(request);
     if (read.error) return read.error;
     const transitionName = cleanString(read.body.action);
-    const definition = VACANCY_TRANSITIONS[transitionName];
+    const definition = Object.hasOwn(VACANCY_TRANSITIONS, transitionName)
+      ? VACANCY_TRANSITIONS[transitionName]
+      : undefined;
     if (!definition) return json(400, { ok: false, error: "invalid" });
     const auth = await authorize(request, deps, definition.permission);
     if (auth.denied) return auth.denied;
@@ -762,6 +809,16 @@ async function handleRubrics(request, deps, segments) {
         return json(400, { ok: false, error: "invalid_version" });
       }
       const criteria = Array.isArray(read.body.criteria) ? read.body.criteria : [];
+      if (
+        read.body.bands !== undefined &&
+        (!Array.isArray(read.body.bands) || read.body.bands.length === 0)
+      ) {
+        return json(400, {
+          ok: false,
+          error: "invalid_rubric",
+          details: ["Provide a non-empty bands array or omit bands to use defaults."],
+        });
+      }
       const bands = normalizeBands(read.body.bands);
       const checked = validateRubric(criteria, bands);
       if (!checked.ok) {
@@ -1693,6 +1750,9 @@ async function handleRuns(request, deps, segments) {
     if (!EMAIL_PATTERN.test(adjudicatorEmail)) {
       return json(400, { ok: false, error: "invalid_adjudicator" });
     }
+    if (!auth.actor.isOwner && adjudicatorEmail !== auth.actor.email) {
+      return json(403, { ok: false, error: "adjudicator_mismatch" });
+    }
     // The adjudicator must be assigned to this run with the adjudicator role
     // and must still be active staff (or the owner).
     const adjudicatorAssignment = await deps.rec.findAssignment(runId, adjudicatorEmail);
@@ -1709,8 +1769,20 @@ async function handleRuns(request, deps, segments) {
         return json(400, { ok: false, error: "invalid_adjudicator" });
       }
     }
-    const outcome = cleanString(read.body.outcome).slice(0, 60);
-    if (outcome.length < 2) {
+    const allowedOutcomes = new Set([
+      "reviewed",
+      "proceed",
+      "progress_with_conditions",
+      "advance",
+      "hold",
+      "re_evaluate",
+      "remand",
+      "reject",
+      "no_hire",
+      "hire",
+    ]);
+    const outcome = cleanString(read.body.outcome).toLowerCase();
+    if (!allowedOutcomes.has(outcome)) {
       return json(400, { ok: false, error: "invalid_outcome" });
     }
     const active = await deps.rec.listScorecards(runId, { activeOnly: true });
@@ -1746,6 +1818,7 @@ async function handleRuns(request, deps, segments) {
     await audit(deps, auth.actor, "adjudication_recorded", "run", runId, {
       adjudicationId,
       adjudicatorEmail,
+      recordedBy: auth.actor.email,
       outcome,
       finalScore,
     });
@@ -1781,25 +1854,31 @@ async function handleGatesUpdate(request, deps, gateId) {
   if (!validateGateStatus(status)) {
     return json(400, { ok: false, error: "invalid_status" });
   }
-  if (status === "confirmed" && gate.status === "cleared" && !auth.actor.isOwner) {
+  if (
+    !auth.actor.isOwner &&
+    ((gate.status === "confirmed" && (status === "cleared" || status === "dismissed")) ||
+      (gate.status === "cleared" && status === "confirmed"))
+  ) {
     return json(403, { ok: false, error: "forbidden" });
   }
   const resolutionNote = cleanString(read.body.resolutionNote).slice(0, 2000);
-  if (status === "cleared" && resolutionNote.length < 10) {
+  if ((status === "cleared" || status === "dismissed") && resolutionNote.length < 10) {
     return json(400, {
       ok: false,
       error: "invalid",
       fields: { resolutionNote: "Explain the resolution (at least 10 characters)." },
     });
   }
-  const adjudicationNote = cleanString(read.body.adjudicationNote).slice(0, 2000);
+  const adjudicationNote = auth.actor.isOwner
+    ? cleanString(read.body.adjudicationNote).slice(0, 2000) || null
+    : (gate.adjudicationNote ?? null);
   const nowIso = new Date(deps.now).toISOString();
   const updated = await deps.rec.updateGate(
     gateId,
     {
       status,
       resolutionNote: resolutionNote || null,
-      adjudicationNote: adjudicationNote || null,
+      adjudicationNote,
     },
     nowIso,
   );

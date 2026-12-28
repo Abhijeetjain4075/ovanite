@@ -35,7 +35,7 @@ export const ADMIN_PAGE_HTML = `<!doctype html>
         <p class="muted">Enter the owner email and the current 6-digit code. The code comes from your authenticator, or from <code>node services/intake/scripts/admin-code.mjs --token-file &lt;path&gt;</code>.</p>
         <form id="login-form" novalidate>
           <label for="login-email">Owner email</label>
-          <input id="login-email" name="email" type="email" autocomplete="username" value="therealabhijeetjain@gmail.com" required />
+          <input id="login-email" name="email" type="email" autocomplete="username" value="" required />
           <label for="login-code">6-digit code</label>
           <input id="login-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required />
           <button type="submit" id="login-button">Sign in</button>
@@ -526,7 +526,6 @@ export const ADMIN_PAGE_JS = `(() => {
       await loadSubmissions();
       return;
     }
-    loginEmail.value = loginEmail.value || "therealabhijeetjain@gmail.com";
     showLogin(result.status === 404 ? "Admin sign-in is not configured on this deployment." : "");
   })();
 })();

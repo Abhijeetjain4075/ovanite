@@ -553,9 +553,10 @@ export function createRecruitmentStore(db) {
       }
       if (q) {
         where.push(
-          "(reference LIKE ? OR full_name LIKE ? OR email LIKE ? OR project_description LIKE ?)",
+          "(reference LIKE ? ESCAPE '\\' OR full_name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR project_description LIKE ? ESCAPE '\\')",
         );
-        const like = `%${q}%`;
+        const escaped = String(q).replace(/[\\%_]/g, "\\$&");
+        const like = `%${escaped}%`;
         params.push(like, like, like, like);
       }
       const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -940,32 +941,39 @@ export function createRecruitmentStore(db) {
 
     // ---------- scorecards ----------
     async insertScorecard(record) {
-      if (record.supersedesId) {
-        await run(
-          "UPDATE rec_scorecard SET status = 'amended' WHERE id = ?",
-          record.supersedesId,
+      const insertStmt = db
+        .prepare(
+          `INSERT INTO rec_scorecard
+            (id, run_id, rubric_version_id, reviewer_email, revision, supersedes_id,
+             status, ratings, evidence, notes, total, scoring_version,
+             submitted_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          record.id,
+          record.runId,
+          record.rubricVersionId,
+          record.reviewerEmail,
+          record.revision,
+          record.supersedesId ?? null,
+          JSON.stringify(record.ratings),
+          JSON.stringify(record.evidence),
+          record.notes ?? null,
+          record.total,
+          record.scoringVersion,
+          record.createdAt,
+          record.createdAt,
         );
+      if (record.supersedesId) {
+        await db.batch([
+          db
+            .prepare("UPDATE rec_scorecard SET status = 'amended' WHERE id = ? AND status = 'submitted'")
+            .bind(record.supersedesId),
+          insertStmt,
+        ]);
+      } else {
+        await insertStmt.run();
       }
-      await run(
-        `INSERT INTO rec_scorecard
-          (id, run_id, rubric_version_id, reviewer_email, revision, supersedes_id,
-           status, ratings, evidence, notes, total, scoring_version,
-           submitted_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?)`,
-        record.id,
-        record.runId,
-        record.rubricVersionId,
-        record.reviewerEmail,
-        record.revision,
-        record.supersedesId ?? null,
-        JSON.stringify(record.ratings),
-        JSON.stringify(record.evidence),
-        record.notes ?? null,
-        record.total,
-        record.scoringVersion,
-        record.createdAt,
-        record.createdAt,
-      );
     },
     async listScorecards(runId, { activeOnly = true } = {}) {
       const rows = await all(
@@ -1466,7 +1474,35 @@ export function createRecruitmentStore(db) {
           offset,
         );
         for (const row of raw) {
+          let payloadCorrupt = false;
+          if (row.payload !== null && row.payload !== undefined && row.payload !== "") {
+            try {
+              JSON.parse(row.payload);
+            } catch {
+              payloadCorrupt = true;
+            }
+          }
           const event = auditFromRow(row);
+          if (payloadCorrupt) {
+            return {
+              valid: false,
+              count,
+              legacyCount,
+              brokenAtId: event.id,
+              brokenAtSeq: event.seq,
+              reason: "corrupt_payload",
+            };
+          }
+          if (event.seq !== count + 1) {
+            return {
+              valid: false,
+              count,
+              legacyCount,
+              brokenAtId: event.id,
+              brokenAtSeq: event.seq,
+              reason: "sequence_gap",
+            };
+          }
           if (event.prevHash !== prevHash) {
             return {
               valid: false,

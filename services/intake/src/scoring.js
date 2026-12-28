@@ -63,7 +63,12 @@ export function validateRubric(criteria, bands = DEFAULT_BANDS) {
         errors.push("Each band needs a label.");
         continue;
       }
-      if (typeof band.min !== "number" || band.min < 0 || band.min > 100) {
+      if (
+        typeof band.min !== "number" ||
+        !Number.isFinite(band.min) ||
+        band.min < 0 ||
+        band.min > 100
+      ) {
         errors.push("Band minimum must be between 0 and 100.");
       } else if (band.min >= previous) {
         errors.push("Bands must be ordered from highest minimum to lowest.");
@@ -91,7 +96,7 @@ export function parseRating(value) {
 }
 
 export function ratingLabel(value) {
-  return RATING_LABELS[value] ?? "Unknown";
+  return Object.hasOwn(RATING_LABELS, value) ? RATING_LABELS[value] : "Unknown";
 }
 
 /**
@@ -147,6 +152,9 @@ export function bandFor(total, bands = DEFAULT_BANDS) {
  */
 export function validateScorecardInput({ ratings, evidence, criteria }) {
   const errors = [];
+  if (!Array.isArray(criteria) || criteria.length === 0) {
+    return { ok: false, errors: ["criteria_required"] };
+  }
   if (!isPlainObject(ratings)) errors.push("ratings_required");
   if (!isPlainObject(evidence)) errors.push("evidence_required");
   if (errors.length > 0) return { ok: false, errors };
@@ -221,36 +229,61 @@ export function validateGateStatus(status) {
  *   - any criterion rating difference >= 2 between any two scorecards
  *   - conflicting gate statuses for the same gate code (confirmed vs cleared/dismissed)
  *   - missing evidence (a scorecard criterion without evidence)
- *   - incomplete reviews (fewer than two scorecards)
+ *   - incomplete reviews (fewer than two distinct scorecards)
  * A confirmed critical gate is never cleared by a higher score; `requiresAdjudication`
- * is true whenever any disagreement flag fires or a confirmed gate exists with
- * fewer than two agreeing reviewers.
+ * is true whenever any disagreement flag fires or a confirmed/open gate exists.
  */
 export function summarizeRun({ scorecards = [], gates = [], rubric = null } = {}) {
   const criteria = rubric?.criteria ?? DEFAULT_CRITERIA;
   const bands = normalizeBands(rubric?.bands);
-  const totals = scorecards.map((card) => ({
-    id: card.id,
-    reviewerEmail: card.reviewerEmail,
-    total: Number(card.total),
-  }));
+  // Deduplicate active scorecards per reviewer, keeping the latest revision.
+  const latestByReviewer = new Map();
+  for (const card of scorecards) {
+    const email = String(card?.reviewerEmail ?? "").trim().toLowerCase();
+    const existing = latestByReviewer.get(email);
+    const rev = Number(card?.revision ?? 0);
+    const existingRev = Number(existing?.revision ?? 0);
+    if (!existing || rev >= existingRev) {
+      latestByReviewer.set(email, card);
+    }
+  }
+  const uniqueCards = [...latestByReviewer.values()];
+  const flags = [];
+  const totals = [];
+  for (const card of uniqueCards) {
+    const total = Number(card.total);
+    if (!Number.isFinite(total)) {
+      flags.push({
+        code: "invalid_score",
+        detail: `Scorecard from ${card.reviewerEmail} has a non-finite total.`,
+        reviewers: [card.reviewerEmail],
+      });
+      continue;
+    }
+    totals.push({
+      id: card.id,
+      reviewerEmail: card.reviewerEmail,
+      total,
+    });
+  }
   const average =
     totals.length === 0
       ? null
       : Math.round((totals.reduce((sum, item) => sum + item.total, 0) / totals.length) * 100) / 100;
 
-  const flags = [];
-  if (scorecards.length < 2) {
+  if (uniqueCards.length < 2) {
     flags.push({
       code: "incomplete_reviews",
-      detail: `Only ${scorecards.length} independent scorecard(s) submitted; at least two are required.`,
+      detail: `Only ${uniqueCards.length} independent scorecard(s) submitted; at least two are required.`,
     });
   }
-  for (let i = 0; i < scorecards.length; i += 1) {
-    for (let j = i + 1; j < scorecards.length; j += 1) {
-      const a = scorecards[i];
-      const b = scorecards[j];
-      if (Math.abs(Number(a.total) - Number(b.total)) > 10) {
+  for (let i = 0; i < uniqueCards.length; i += 1) {
+    for (let j = i + 1; j < uniqueCards.length; j += 1) {
+      const a = uniqueCards[i];
+      const b = uniqueCards[j];
+      const totalA = Number(a.total);
+      const totalB = Number(b.total);
+      if (Number.isFinite(totalA) && Number.isFinite(totalB) && Math.abs(totalA - totalB) > 10) {
         flags.push({
           code: "total_disagreement",
           detail: `Totals ${a.total} and ${b.total} differ by more than 10 points.`,
@@ -275,13 +308,13 @@ export function summarizeRun({ scorecards = [], gates = [], rubric = null } = {}
       }
     }
     for (const criterion of criteria) {
-      const note = scorecards[i].evidence?.[criterion.key];
+      const note = uniqueCards[i].evidence?.[criterion.key];
       if (typeof note !== "string" || note.trim().length < 3) {
         flags.push({
           code: "missing_evidence",
           criterion: criterion.key,
           detail: `Missing evidence for ${criterion.label}.`,
-          reviewers: [scorecards[i].reviewerEmail],
+          reviewers: [uniqueCards[i].reviewerEmail],
         });
       }
     }
@@ -310,7 +343,7 @@ export function summarizeRun({ scorecards = [], gates = [], rubric = null } = {}
 
   return {
     scoringVersion: SCORING_VERSION,
-    scorecardCount: scorecards.length,
+    scorecardCount: uniqueCards.length,
     scorecards: totals,
     average,
     band: average === null ? null : bandFor(average, bands),

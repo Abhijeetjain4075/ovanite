@@ -177,6 +177,8 @@ th { font: 600 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; text-tra
 .sub { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
 pre.output { background: var(--paper); border: 1px solid var(--line); padding: 10px; overflow-wrap: anywhere; white-space: pre-wrap; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.apps-layout { display: grid; gap: 14px; grid-template-columns: minmax(0, 340px) minmax(0, 1fr); align-items: start; }
+@media (max-width: 760px) { .apps-layout { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) { .shell { padding: 20px 12px 48px; } h1 { font-size: 26px; } }
 `;
 
@@ -636,7 +638,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     var result = await call("/api/admin/careers/applications?limit=200" + (params.length ? "&" + params.join("&") : ""));
     if (!result) return;
     var apps = result.data.applications || [];
-    var layout = h("div", { style: "display:grid;gap:14px;grid-template-columns:minmax(0,340px) minmax(0,1fr);align-items:start" });
+    var layout = h("div", { className: "apps-layout" });
     var list = h("div", { className: "stack" });
     list.appendChild(h("p", { className: "muted", text: apps.length + " shown of " + result.data.total + " total." }));
     if (apps.length === 0) list.appendChild(h("p", { className: "muted", text: "No applications match." }));
@@ -665,7 +667,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
 
   async function renderApplicationDetail(root, id) {
     var result = await call("/api/admin/careers/applications/" + encodeURIComponent(id));
-    if (!result) return;
+    if (!result || state.selectedApplicationId !== id || !root.isConnected) return;
     var d = result.data;
     var app = d.application;
     var card = h("article", { className: "card" });
@@ -905,14 +907,15 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     box.appendChild(h("h4", { text: "Scorecards (" + detail.scorecards.length + " active)" }));
     detail.scorecards.forEach(function (cardScore) {
       var lines = [];
-      detail.rubric.criteria.forEach(function (criterion) {
+      var criteriaList = detail.rubric && Array.isArray(detail.rubric.criteria) ? detail.rubric.criteria : [];
+      criteriaList.forEach(function (criterion) {
         lines.push(criterion.label + ": " + (cardScore.ratings[criterion.key] === undefined ? "-" : cardScore.ratings[criterion.key]) + "/5 - " + (cardScore.evidence[criterion.key] || ""));
       });
       box.appendChild(h("div", { className: "message", text: cardScore.reviewerEmail + " · revision " + cardScore.revision + " · total " + cardScore.total + "/100\\n" + lines.join("\\n") + (cardScore.notes ? "\\nNotes: " + cardScore.notes : "") }));
     });
 
     var myAssignment = detail.assignments.some(function (a) { return a.reviewerEmail === me.actor.email && a.assignmentRole === "reviewer"; });
-    if (can("scorecard:write") && myAssignment && ["submitted", "reviewing"].includes(run.status)) {
+    if (can("scorecard:write") && myAssignment && detail.rubric && ["submitted", "reviewing"].includes(run.status)) {
       box.appendChild(renderScorecardForm(run, detail));
     }
 
@@ -963,7 +966,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     });
     if (can("application:decision") && detail.summary.requiresAdjudication) {
       var adjEmail = textInput("adjudicatorEmail", "", "email");
-      var outcome = textInput("outcome", "reviewed");
+      var outcome = selectInput("outcome", "reviewed", ["reviewed", "proceed", "progress_with_conditions", "advance", "hold", "re_evaluate", "remand", "reject", "no_hire", "hire"].map(function (v) { return { value: v, label: v }; }));
       var rationale = textArea("rationale", "", 2);
       var recordAdj = h("button", { type: "button", className: "small", text: "Record adjudication" });
       recordAdj.addEventListener("click", function () {
@@ -983,7 +986,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     var box = h("div", { className: "sub" });
     var existing = detail.scorecards.filter(function (cardScore) { return cardScore.reviewerEmail === me.actor.email; }).pop() || null;
     box.appendChild(h("h4", { text: existing ? "Amend your scorecard (revision " + (existing.revision + 1) + ")" : "Submit your independent scorecard" }));
-    var criteria = detail.rubric.criteria;
+    var criteria = detail.rubric && Array.isArray(detail.rubric.criteria) ? detail.rubric.criteria : [];
     var ratingSelects = {};
     var evidenceInputs = {};
     criteria.forEach(function (criterion) {
@@ -1374,10 +1377,11 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     var hash = window.location.hash || "";
     var match = hash.match(/reviewer=([A-Za-z0-9_-]+)/);
     if (match) {
-      var exchanged = await api("/api/admin/careers/reviewer/exchange", { method: "POST", body: { token: match[1] } });
+      var token = match[1];
       if (window.history && window.history.replaceState) {
         window.history.replaceState(null, "", window.location.pathname);
       }
+      var exchanged = await api("/api/admin/careers/reviewer/exchange", { method: "POST", body: { token: token } });
       if (!exchanged.ok) {
         showGate(exchanged.status === 429 ? "Too many attempts. Wait a few minutes and try again." : "This invitation link is invalid, used or expired. Ask the owner for a new link.");
         return;

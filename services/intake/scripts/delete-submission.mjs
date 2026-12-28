@@ -14,7 +14,11 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_ORIGIN, MIN_TOKEN_LENGTH } from "./export-submissions.mjs";
+import {
+  DEFAULT_ORIGIN,
+  MIN_TOKEN_LENGTH,
+  normalizeOrigin,
+} from "./export-submissions.mjs";
 
 const REFERENCE_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -25,6 +29,7 @@ const REFERENCE_PATTERN =
  */
 export async function deleteSubmission({
   origin = DEFAULT_ORIGIN,
+  allowLocalHttp = false,
   token,
   reference,
   fetcher = fetch,
@@ -38,11 +43,13 @@ export async function deleteSubmission({
     throw new Error("A submission reference (UUID) is required.");
   }
 
-  const url = `${new URL(origin).origin}/api/intake/${reference}`;
+  const base = normalizeOrigin(origin, { allowLocalHttp });
+  const url = `${base}/api/intake/${reference}`;
   const response = await fetcher(url, {
     method: "DELETE",
     headers: { authorization: `Bearer ${token}` },
     cache: "no-store",
+    redirect: "error",
   });
 
   if (response.status === 401) {
@@ -82,6 +89,7 @@ export async function deleteSubmission({
  */
 export async function findExpired({
   origin = DEFAULT_ORIGIN,
+  allowLocalHttp = false,
   token,
   olderThanDays = 365,
   fetcher = fetch,
@@ -96,7 +104,7 @@ export async function findExpired({
     throw new Error("A positive retention window in days is required.");
   }
 
-  const base = new URL(origin).origin;
+  const base = normalizeOrigin(origin, { allowLocalHttp });
   const pageSize = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 200)));
   // The server caps `offset` at 100000; stop there with an explicit error
   // instead of silently missing records past the cap.
@@ -113,6 +121,7 @@ export async function findExpired({
     const response = await fetcher(url, {
       headers: { authorization: `Bearer ${token}` },
       cache: "no-store",
+      redirect: "error",
     });
     if (response.status === 401) {
       throw new Error("The intake service rejected the operator token (401).");
@@ -122,6 +131,7 @@ export async function findExpired({
     }
     const body = await response.json().catch(() => ({}));
     const rows = Array.isArray(body?.rows) ? body.rows : [];
+    if (rows.length === 0) break;
     for (const row of rows) {
       const createdAt = Date.parse(String(row.created_at ?? row.createdAt ?? ""));
       if (Number.isFinite(createdAt) && createdAt < cutoff) expired.push(row);
@@ -138,13 +148,14 @@ export async function findExpired({
  */
 export async function purgeExpired({
   origin = DEFAULT_ORIGIN,
+  allowLocalHttp = false,
   token,
   olderThanDays = 365,
   fetcher = fetch,
   confirm = false,
   log = () => {},
 } = {}) {
-  const expired = await findExpired({ origin, token, olderThanDays, fetcher });
+  const expired = await findExpired({ origin, allowLocalHttp, token, olderThanDays, fetcher });
   log(`${expired.length} submission(s) are past ${olderThanDays} days.`);
 
   const deleted = [];
@@ -160,6 +171,7 @@ export async function purgeExpired({
       reference: String(row.id),
       token,
       origin,
+      allowLocalHttp,
       fetcher,
     });
     deleted.push(result);
@@ -170,7 +182,12 @@ export async function purgeExpired({
 
 function argument(argv, name) {
   const index = argv.indexOf(name);
-  return index === -1 ? undefined : argv[index + 1];
+  if (index === -1) return undefined;
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`Option ${name} requires a value.`);
+  }
+  return value;
 }
 
 const OPTIONS_WITH_VALUES = new Set([
@@ -199,6 +216,8 @@ async function main() {
   const daysArgument = argument(argv, "--older-than-days");
   const reference = positional(argv)[0];
   const origin = argument(argv, "--origin") ?? process.env.INTAKE_API_ORIGIN ?? DEFAULT_ORIGIN;
+  const allowLocalHttp =
+    argv.includes("--allow-local-http") || process.env.INTAKE_ALLOW_LOCAL_HTTP === "1";
   const tokenFile = argument(argv, "--token-file");
 
   if (!reference && !daysArgument) {
@@ -219,6 +238,7 @@ async function main() {
     const olderThanDays = Number(daysArgument);
     const result = await purgeExpired({
       origin,
+      allowLocalHttp,
       token,
       olderThanDays,
       confirm: argv.includes("--yes"),
@@ -238,7 +258,7 @@ async function main() {
     );
   }
 
-  const result = await deleteSubmission({ origin, token, reference });
+  const result = await deleteSubmission({ origin, allowLocalHttp, token, reference });
   console.log(
     `Deleted ${result.reference} and ${result.attachments} attachment(s).`,
   );

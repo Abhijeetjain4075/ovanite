@@ -44,3 +44,18 @@ export async function releaseRateSlot(store, bucket, reservation) {
 export function retryAfterSeconds(windowStart, windowMs, now) {
   return Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
 }
+
+/**
+ * Resolves the client IP address. Prefers `cf-connecting-ip` and ignores the
+ * spoofable leftmost `x-forwarded-for` value unless `trustForwardedFor` is
+ * explicitly enabled via `TRUST_X_FORWARDED_FOR=1`.
+ */
+export function clientAddressFrom(request, { trustForwardedFor = false } = {}) {
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+  if (trustForwardedFor) {
+    const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+    if (forwarded) return forwarded;
+  }
+  return "unknown";
+}

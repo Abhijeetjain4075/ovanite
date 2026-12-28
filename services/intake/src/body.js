@@ -84,3 +84,25 @@ export async function parseBoundedFormData(bytes, contentType) {
     return null;
   }
 }
+
+/** Extracts and lowercases only the MIME media-type token before `;`. */
+export function mediaTypeOf(contentType) {
+  return String(contentType ?? "").split(";", 1)[0].trim().toLowerCase();
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+/** Returns the UTF-8 byte length of a string. */
+export function utf8ByteLength(value) {
+  return UTF8_ENCODER.encode(String(value ?? "")).byteLength;
+}
+
+/** Returns actual byte length when available, never blindly trusting DB metadata. */
+export function actualContentLength(body, object) {
+  if (body instanceof Uint8Array) return String(body.byteLength);
+  if (body instanceof ArrayBuffer) return String(body.byteLength);
+  if (typeof object?.size === "number" && Number.isFinite(object.size) && object.size >= 0) {
+    return String(object.size);
+  }
+  return null;
+}

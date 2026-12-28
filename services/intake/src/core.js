@@ -18,9 +18,12 @@
  *     reachable without the operator token.
  */
 import {
+  actualContentLength,
+  mediaTypeOf,
   parseBoundedFormData,
   readBoundedBytes,
   readBoundedJson,
+  utf8ByteLength,
 } from "./body.js";
 import {
   MAX_FILES,
@@ -34,6 +37,7 @@ import {
   validateAttachment,
 } from "./files.js";
 import {
+  clientAddressFrom,
   recordRateFailure,
   releaseRateSlot,
   reserveRateSlot,
@@ -74,6 +78,8 @@ const MESSAGES = {
   repository: "Please provide an HTTPS link.",
   status: "Please keep the status shorter.",
 };
+
+const INGRESS_LIMIT = { bucket: "ingress", windowMs: 60 * 60 * 1000, max: 30 };
 
 const RATE_LIMITS = [
   { bucket: "hour", windowMs: 60 * 60 * 1000, max: 5 },
@@ -177,18 +183,25 @@ async function applyRateLimit(store, fingerprint, now) {
     const bucket = `${fingerprint}:${rule.bucket}:${windowStart}`;
     const count = await store.takeRateToken(bucket, windowStart);
     if (count > rule.max) {
-      const retryAfterSeconds = Math.max(
-        1,
-        Math.ceil((windowStart + rule.windowMs - now) / 1000),
-      );
-      return retryAfterSeconds;
+      return retryAfterSeconds(windowStart, rule.windowMs, now);
     }
   }
   return null;
 }
 
+async function applyIngressRateLimit(store, fingerprint, now) {
+  if (typeof store?.takeRateToken !== "function") return null;
+  const windowStart = Math.floor(now / INGRESS_LIMIT.windowMs) * INGRESS_LIMIT.windowMs;
+  const bucket = `${fingerprint}:${INGRESS_LIMIT.bucket}:${windowStart}`;
+  const count = await store.takeRateToken(bucket, windowStart);
+  if (count > INGRESS_LIMIT.max) {
+    return retryAfterSeconds(windowStart, INGRESS_LIMIT.windowMs, now);
+  }
+  return null;
+}
+
 function isMultipart(contentType) {
-  return contentType.toLowerCase().includes("multipart/form-data");
+  return mediaTypeOf(contentType) === "multipart/form-data";
 }
 
 /**
@@ -210,12 +223,17 @@ async function readSubmission(request, contentType) {
             : json(400, { ok: false, error: "invalid_payload" }),
       };
     }
-    const form = await parseBoundedFormData(bounded.bytes, contentType);
+    // Release the raw request buffer immediately after parsing so we do not
+    // retain 25.5 MiB while hashing and reading individual File entries.
+    let rawBytes = bounded.bytes;
+    bounded.bytes = null;
+    const form = await parseBoundedFormData(rawBytes, contentType);
+    rawBytes = null;
     if (!form) {
       return { errorResponse: json(400, { ok: false, error: "invalid_payload" }) };
     }
     const payload = form.get("payload");
-    if (typeof payload !== "string" || payload.length > MAX_BODY_BYTES) {
+    if (typeof payload !== "string" || utf8ByteLength(payload) > MAX_BODY_BYTES) {
       return { errorResponse: json(400, { ok: false, error: "invalid_payload" }) };
     }
     let body;
@@ -230,7 +248,7 @@ async function readSubmission(request, contentType) {
     return { body, files };
   }
 
-  if (!contentType.toLowerCase().includes("application/json")) {
+  if (mediaTypeOf(contentType) !== "application/json") {
     return { errorResponse: json(415, { ok: false, error: "unsupported_media_type" }) };
   }
   const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
@@ -297,16 +315,50 @@ export async function prepareAttachments(files) {
  * Copies one stored submission to the off-host mirror.
  *
  * Fire-and-forget when the runtime offers `waitUntil` (the visitor must not wait
- * for a second database round trip), awaited otherwise. Every failure is logged
- * and swallowed: the submission is already durable, and the sync command can
- * replay it.
+ * for a second database round trip), awaited otherwise. Re-checks local
+ * existence before and after `mirror.store` so a concurrent erasure cannot be
+ * resurrected by a trailing background upload.
  */
 async function mirrorSubmission(deps, payload) {
   if (!deps.mirror) return;
 
+  const submissionId = payload.record.id;
+  const stillPresent = async () => {
+    if (typeof deps.store?.findSubmission !== "function") return true;
+    return Boolean(await deps.store.findSubmission(submissionId));
+  };
+
   const run = async () => {
     try {
+      if (!(await stillPresent())) return;
       const result = await deps.mirror.store(payload);
+      if (!(await stillPresent()) && typeof deps.mirror.remove === "function") {
+        try {
+          await deps.mirror.remove(
+            submissionId,
+            payload.objects.map((object) => object.key),
+          );
+          console.log(
+            JSON.stringify({
+              level: "info",
+              event: "intake_mirror_erasure_reconciled",
+              requestId: deps.requestId ?? null,
+              reference: submissionId,
+            }),
+          );
+        } catch (cleanupError) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              event: "intake_mirror_erase_failed",
+              requestId: deps.requestId ?? null,
+              reference: submissionId,
+              status: typeof cleanupError?.status === "number" ? cleanupError.status : null,
+            }),
+          );
+        }
+        return;
+      }
       if (Array.isArray(result?.skipped) && result.skipped.length > 0) {
         console.error(
           JSON.stringify({
@@ -354,6 +406,21 @@ export async function handleSubmission(request, deps) {
     return json(403, { ok: false, error: "origin_not_allowed" });
   }
 
+  // Coarse rate limit before buffering up to 25.5 MiB so repeated abusive
+  // uploads cannot exhaust Worker memory without consuming rate tokens.
+  const clientAddress = clientAddressFrom(request, {
+    trustForwardedFor: deps.trustForwardedFor === true,
+  });
+  const fingerprint = await sha256Hex(`${rateSalt}:${clientAddress}`);
+  const ingressRetryAfter = await applyIngressRateLimit(store, fingerprint, now);
+  if (ingressRetryAfter !== null) {
+    return json(
+      429,
+      { ok: false, error: "rate_limited" },
+      { "retry-after": String(ingressRetryAfter) },
+    );
+  }
+
   const contentType = request.headers.get("content-type") ?? "";
   const read = await readSubmission(request, contentType);
   if (read.errorResponse) return read.errorResponse;
@@ -383,12 +450,6 @@ export async function handleSubmission(request, deps) {
   if (fieldError) {
     return json(400, { ok: false, error: "invalid", fields: { files: fieldError } });
   }
-
-  const clientAddress =
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown";
-  const fingerprint = await sha256Hex(`${rateSalt}:${clientAddress}`);
 
   const retryAfter = await applyRateLimit(store, fingerprint, now);
   if (retryAfter !== null) {
@@ -539,11 +600,8 @@ export async function constantTimeEqual(a, b) {
 /** Ten failed operator attempts per client per hour, then a cooling-off period. */
 const AUTH_LIMITS = { windowMs: 60 * 60 * 1000, max: 10 };
 
-async function clientFingerprint(request, salt) {
-  const address =
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown";
+async function clientFingerprint(request, salt, options = {}) {
+  const address = clientAddressFrom(request, options);
   return sha256Hex(`${salt}:operator:${address}`);
 }
 
@@ -555,7 +613,8 @@ async function clientFingerprint(request, salt) {
  * counted so a token cannot be guessed at line speed.
  */
 async function authorizeOperator(request, deps) {
-  const { token, store } = deps;
+  const { store } = deps;
+  const token = typeof deps.token === "string" ? deps.token.trim() : "";
   if (!token || token.length < 32) {
     return json(404, { ok: false, error: "not_found" });
   }
@@ -563,7 +622,9 @@ async function authorizeOperator(request, deps) {
   const now = typeof deps.now === "number" ? deps.now : Date.now();
   const windowStart =
     Math.floor(now / AUTH_LIMITS.windowMs) * AUTH_LIMITS.windowMs;
-  const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "");
+  const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "", {
+    trustForwardedFor: deps.trustForwardedFor === true,
+  });
   const bucket = `${fingerprint}:auth:${windowStart}`;
 
   const reservation = await reserveRateSlot(
@@ -625,33 +686,18 @@ export async function handleSubmissionStatus(request, deps) {
   if (origin && !allowedOrigins.includes(origin)) {
     return json(403, { ok: false, error: "origin_not_allowed" });
   }
-  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  if (!contentType.includes("application/json")) {
+  if (mediaTypeOf(request.headers.get("content-type") ?? "") !== "application/json") {
     return json(415, { ok: false, error: "unsupported_media_type" });
-  }
-  const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
-  if (!bounded.ok) {
-    if (bounded.reason === "too_large") {
-      return json(413, { ok: false, error: "payload_too_large" });
-    }
-    return json(400, { ok: false, error: "invalid_json" });
-  }
-  const body = bounded.value;
-  if (typeof body !== "object" || body === null || Array.isArray(body)) {
-    return json(400, { ok: false, error: "invalid_payload" });
-  }
-  const reference = cleanString(body.reference);
-  const email = cleanString(body.email);
-  if (!REFERENCE_PATTERN.test(reference) || !EMAIL_PATTERN.test(email)) {
-    return json(400, { ok: false, error: "invalid" });
   }
 
   const now = typeof deps.now === "number" ? deps.now : Date.now();
-  const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "");
+  const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "", {
+    trustForwardedFor: deps.trustForwardedFor === true,
+  });
   const windowStart =
     Math.floor(now / STATUS_LIMIT.windowMs) * STATUS_LIMIT.windowMs;
   const bucket = `${fingerprint}:status:${windowStart}`;
-  if (typeof store.takeRateToken === "function") {
+  if (typeof store?.takeRateToken === "function") {
     const count = await store.takeRateToken(bucket, windowStart);
     if (count > STATUS_LIMIT.max) {
       return json(
@@ -667,6 +713,23 @@ export async function handleSubmissionStatus(request, deps) {
         },
       );
     }
+  }
+
+  const bounded = await readBoundedJson(request, MAX_BODY_BYTES);
+  if (!bounded.ok) {
+    if (bounded.reason === "too_large") {
+      return json(413, { ok: false, error: "payload_too_large" });
+    }
+    return json(400, { ok: false, error: "invalid_json" });
+  }
+  const body = bounded.value;
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return json(400, { ok: false, error: "invalid_payload" });
+  }
+  const reference = cleanString(body.reference);
+  const email = cleanString(body.email);
+  if (!REFERENCE_PATTERN.test(reference) || !EMAIL_PATTERN.test(email)) {
+    return json(400, { ok: false, error: "invalid" });
   }
 
   const record =
@@ -718,16 +781,13 @@ export async function handleList(request, deps) {
   const denied = await authorizeOperator(request, deps);
   if (denied) return denied;
 
-  const limit = Math.min(
-    200,
-    Math.max(1, Number(new URL(request.url).searchParams.get("limit") ?? 50) || 50),
-  );
+  const params = new URL(request.url).searchParams;
+  const rawLimit = Math.trunc(Number(params.get("limit") ?? 50));
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : 50;
   // `offset` lets the sync tool walk every stored record in pages without
   // loading an unbounded list at once.
-  const offset = Math.min(
-    100_000,
-    Math.max(0, Number(new URL(request.url).searchParams.get("offset") ?? 0) || 0),
-  );
+  const rawOffset = Math.trunc(Number(params.get("offset") ?? 0));
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.min(100_000, rawOffset) : 0;
   const rows = await store.list(limit, offset);
   return json(200, { ok: true, count: rows.length, offset, rows });
 }
@@ -832,7 +892,7 @@ export async function handleFileDownload(request, deps) {
   const { store, attachments } = deps;
   const denied = await authorizeOperator(request, deps);
   if (denied) return denied;
-  if (!attachments || typeof store.findFile !== "function") {
+  if ((!attachments && !deps.mirror) || typeof store.findFile !== "function") {
     return json(503, { ok: false, error: "unavailable" });
   }
 
@@ -848,14 +908,15 @@ export async function handleFileDownload(request, deps) {
   }
 
   let body = null;
-  const object = await attachments.get(file.objectKey);
+  const object = attachments ? await attachments.get(file.objectKey) : null;
+  let mirrored = null;
   if (object) {
     body = object.body;
   } else if (deps.mirror) {
     // Recovery path: the off-host copy is a second source for the same bytes, so
     // a lost or unreadable R2 object does not make an attachment unreachable.
     try {
-      const mirrored = await deps.mirror.getObject(file.objectKey);
+      mirrored = await deps.mirror.getObject(file.objectKey);
       if (mirrored) body = mirrored.body;
     } catch {
       body = null;
@@ -865,21 +926,24 @@ export async function handleFileDownload(request, deps) {
     return json(404, { ok: false, error: "not_found" });
   }
 
-  return new Response(body, {
-    headers: {
-      "content-type": file.contentType,
-      "content-length": String(file.size),
-      "content-disposition": `attachment; filename="${file.name.replace(/["\\]/g, "")}"`,
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
-      "cross-origin-resource-policy": "same-origin",
-      "strict-transport-security": "max-age=31536000; includeSubDomains",
-      // A stored file is data, never a document: opening it in a browser must
-      // not run anything it contains or let it reach the page that opened it.
-      "content-security-policy": "default-src 'none'; sandbox",
-    },
-  });
+  const safeName = sanitizeFileName(file.name);
+  const contentLength = actualContentLength(body, object ?? mirrored);
+  const headers = {
+    "content-type": file.contentType,
+    "content-disposition": `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cross-origin-resource-policy": "same-origin",
+    "strict-transport-security": "max-age=31536000; includeSubDomains",
+    // A stored file is data, never a document: opening it in a browser must
+    // not run anything it contains or let it reach the page that opened it.
+    "content-security-policy": "default-src 'none'; sandbox",
+  };
+  if (contentLength !== null) {
+    headers["content-length"] = contentLength;
+  }
+  return new Response(body, { headers });
 }
 
 /**
@@ -935,12 +999,31 @@ export async function handleDeleteSubmission(request, deps) {
   }
 
   if (attachments) {
+    let failedObjects = 0;
     for (const file of files) {
       try {
         await attachments.delete(file.objectKey);
       } catch {
-        return json(500, { ok: false, error: "unavailable" });
+        failedObjects += 1;
       }
+    }
+    if (failedObjects > 0) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "intake_object_erase_failed",
+          requestId: deps.requestId ?? null,
+          reference,
+          failed: failedObjects,
+          total: files.length,
+        }),
+      );
+      return json(503, {
+        ok: false,
+        error: "erasure_incomplete",
+        stage: "objects",
+        retryable: true,
+      });
     }
   } else if (files.length > 0) {
     // Without the bucket the attachments would survive an erasure request.

@@ -147,6 +147,7 @@ export const EXTENSION_LABELS = {
 export function extensionOf(name) {
   const lower = typeof name === "string" ? name.trim().toLowerCase() : "";
   for (const extension of MULTI_PART_EXTENSIONS) {
+    if (lower === extension) return "";
     if (lower.endsWith(extension)) return extension;
   }
   const dot = lower.lastIndexOf(".");
@@ -160,17 +161,18 @@ export function isAllowedExtension(extension) {
 
 /**
  * Keeps the name as metadata only: no directory components, no control
- * characters, no path traversal (the object key is generated independently).
+ * characters, no bidi overrides, no quotes/semicolons, no path traversal
+ * (the object key is generated independently).
  */
 export function sanitizeFileName(name) {
   const raw = typeof name === "string" ? name : "";
   const base = raw.split(/[\\/]/).pop() ?? "";
   const cleaned = base
     // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
-    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069";]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  if (!cleaned) return "attachment";
+  if (!cleaned || cleaned === "." || cleaned === "..") return "attachment";
   return cleaned.length > 120 ? cleaned.slice(cleaned.length - 120) : cleaned;
 }
 
@@ -204,10 +206,27 @@ function startsWith(bytes, signature) {
   return signature.every((value, index) => bytes[index] === value);
 }
 
-function looksBinary(bytes) {
-  const window = bytes.subarray(0, Math.min(bytes.length, 8192));
-  for (const byte of window) {
+function hasNul(slice) {
+  for (const byte of slice) {
     if (byte === 0) return true;
+  }
+  return false;
+}
+
+function looksBinary(bytes) {
+  const headLimit = 65536;
+  if (hasNul(bytes.subarray(0, Math.min(bytes.length, headLimit)))) {
+    return true;
+  }
+  if (bytes.length > headLimit) {
+    const sample = 8192;
+    const mid = Math.floor(bytes.length / 2);
+    if (hasNul(bytes.subarray(mid, Math.min(bytes.length, mid + sample)))) {
+      return true;
+    }
+    if (hasNul(bytes.subarray(Math.max(headLimit, bytes.length - sample)))) {
+      return true;
+    }
   }
   return false;
 }
@@ -227,7 +246,10 @@ export function inspectAttachment(name, bytes) {
   if (signatures) {
     const matches = signatures.some((signature) => startsWith(bytes, signature));
     if (!matches) {
-      return `That file does not look like a ${EXTENSION_LABELS[extension] ?? extension} file.`;
+      const label = Object.hasOwn(EXTENSION_LABELS, extension)
+        ? EXTENSION_LABELS[extension]
+        : extension;
+      return `That file does not look like a ${label} file.`;
     }
     return null;
   }
