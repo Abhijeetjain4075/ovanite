@@ -12,7 +12,7 @@ describe("createErrorReporter", () => {
     });
 
     const error = Object.assign(
-      new Error("connection to mysql://user:secret@db.internal failed"),
+      new Error("connection to mysql://user:secret@db.example failed"),
       { code: "ECONNREFUSED" },
     );
 

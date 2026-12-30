@@ -160,8 +160,8 @@ async function startServer() {
   registerAssessmentCallbackRoute(app);
 
   // Remaining application APIs share bounded body parsers.
-  app.use(express.json({ limit: "1mb" }));
-  app.use(express.urlencoded({ limit: "32kb", extended: false, parameterLimit: 100 }));
+  app.use("/api", express.json({ limit: "1mb" }));
+  app.use("/api", express.urlencoded({ limit: "32kb", extended: false, parameterLimit: 100 }));
 
   // Liveness proves only that the process can answer HTTP requests.
   app.get(["/api/health/live", "/api/health/live/"], (_req, res) => res.json({ status: "ok" }));

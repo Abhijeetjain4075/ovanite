@@ -319,6 +319,21 @@ jobs:
           def is_pos_int(value):
               return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
+          import re
+          UNSAFE_TEXT_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]")
+
+          def clean_text(value, max_utf16):
+              text = UNSAFE_TEXT_RE.sub("", str(value or ""))
+              units = 0
+              out = []
+              for ch in text:
+                  cost = 2 if ord(ch) > 0xFFFF else 1
+                  if units + cost > max_utf16:
+                      break
+                  out.append(ch)
+                  units += cost
+              return "".join(out)
+
           def strip_candidate_prefix(path):
               text = str(path or "")
               if text.startswith("candidate-source/"):
@@ -350,10 +365,10 @@ jobs:
                       "tool": "Gitleaks",
                       "type": "secret",
                       "severity": "HIGH",
-                      "ruleId": str(item.get("RuleID") or "gitleaks")[:100],
-                      "title": str(item.get("Description") or item.get("RuleID") or "Potential secret")[:240],
+                      "ruleId": clean_text(item.get("RuleID") or "gitleaks", 100),
+                      "title": clean_text(item.get("Description") or item.get("RuleID") or "Potential secret", 240),
                       "message": "Potential secret detected. Inspect privately in the isolated workflow/source.",
-                      "path": strip_candidate_prefix(item.get("File"))[:300],
+                      "path": clean_text(strip_candidate_prefix(item.get("File")), 300),
                   }
                   line = item.get("StartLine")
                   if is_pos_int(line):
@@ -387,10 +402,10 @@ jobs:
                       "tool": "Opengrep",
                       "type": "vulnerability",
                       "severity": severity,
-                      "ruleId": str(item.get("check_id") or "opengrep")[-180:],
-                      "title": message.splitlines()[0][:240],
-                      "message": message[:500],
-                      "path": path[:300],
+                      "ruleId": clean_text(str(item.get("check_id") or "opengrep")[-180:], 180),
+                      "title": clean_text(message.splitlines()[0] if message.splitlines() else "Static code pattern finding.", 240),
+                      "message": clean_text(message, 500),
+                      "path": clean_text(path, 300),
                   }
                   start = item.get("start") if isinstance(item.get("start"), dict) else {}
                   line = start.get("line")
@@ -469,10 +484,11 @@ jobs:
           name: candidate-pattern-scan-${{ needs.validate-inputs.outputs.assessment_run_id }}
           path: reports/deep-scan
 
-      - name: Remove candidate Trivy ignore files
+      - name: Remove candidate symlinks and Trivy ignore files
         if: steps.candidate_checkout.outcome == 'success'
         run: |
           set -euo pipefail
+          find candidate-source -type l -delete
           find candidate-source -type f \( \
             -name '.trivyignore' -o \
             -name '.trivyignore.yaml' -o \
@@ -525,6 +541,25 @@ jobs:
           SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
           TYPE_RANK = {"secret": 0, "vulnerability": 1, "misconfiguration": 2, "license": 3}
 
+          import ipaddress
+          import re
+          UNSAFE_TEXT_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]")
+
+          def clean_text(value, max_utf16):
+              text = UNSAFE_TEXT_RE.sub("", str(value or ""))
+              units = 0
+              out = []
+              for ch in text:
+                  cost = 2 if ord(ch) > 0xFFFF else 1
+                  if units + cost > max_utf16:
+                      break
+                  out.append(ch)
+                  units += cost
+              return "".join(out)
+
+          def utf16_len(value):
+              return sum(2 if ord(ch) > 0xFFFF else 1 for ch in value)
+
           def is_nonneg_int(value):
               return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_COUNT
 
@@ -532,21 +567,31 @@ jobs:
               return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100_000_000
 
           def valid_https_url(value):
-              if not isinstance(value, str) or not value or len(value) > 2048:
+              if not isinstance(value, str) or not value or utf16_len(value) > 2048:
                   return False
-              if any(ord(ch) <= 32 or ord(ch) == 127 for ch in value):
+              if UNSAFE_TEXT_RE.search(value) or any(ch.isspace() for ch in value):
                   return False
               parsed = urlparse(value)
               try:
                   _ = parsed.port
               except ValueError:
                   return False
-              return (
-                  parsed.scheme == "https"
-                  and bool(parsed.hostname)
-                  and parsed.username is None
-                  and parsed.password is None
-              )
+              host = (parsed.hostname or "").lower().rstrip(".")
+              if (
+                  parsed.scheme != "https"
+                  or not host
+                  or "." not in host
+                  or parsed.username is not None
+                  or parsed.password is not None
+                  or host == "localhost"
+                  or host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+              ):
+                  return False
+              try:
+                  ipaddress.ip_address(host)
+                  return False
+              except ValueError:
+                  return True
 
           source_path = "reports/trivy-raw.json"
           raw = None
@@ -571,16 +616,16 @@ jobs:
               totals[severity_keys.get(sev, "unknown")] += 1
               record = {
                   "tool": "Trivy", "type": kind, "severity": sev,
-                  "ruleId": str(rule_id or "")[:200],
-                  "title": str(title or rule_id or kind)[:500],
-                  "message": str(message or "")[:1500],
-                  "path": str(target or "")[:1024],
+                  "ruleId": clean_text(rule_id, 200),
+                  "title": clean_text(title or rule_id or kind, 500),
+                  "message": clean_text(message, 1500),
+                  "path": clean_text(target, 1024),
               }
               if is_pos_line(line):
                   record["line"] = line
-              if package: record["packageName"] = str(package)[:200]
-              if installed: record["installedVersion"] = str(installed)[:100]
-              if fixed: record["fixedVersion"] = str(fixed)[:100]
+              if package: record["packageName"] = clean_text(package, 200)
+              if installed: record["installedVersion"] = clean_text(installed, 100)
+              if fixed: record["fixedVersion"] = clean_text(fixed, 100)
               if valid_https_url(reference):
                   record["referenceUrl"] = reference
               findings.append(record)
@@ -650,15 +695,15 @@ jobs:
                   if item.get("type") not in allowed_types or item.get("severity") not in allowed_severities:
                       deep_ok = False
                       break
-                  tool_name = str(item.get("tool") or "").strip()[:40] or "Scanner"
+                  tool_name = clean_text(str(item.get("tool") or "").strip(), 40) or "Scanner"
                   record = {
                       "tool": tool_name,
                       "type": item["type"],
                       "severity": item["severity"],
-                      "ruleId": str(item.get("ruleId") or "")[:200],
-                      "title": str(item.get("title") or "")[:500],
-                      "message": str(item.get("message") or "")[:1500],
-                      "path": str(item.get("path") or "")[:1024],
+                      "ruleId": clean_text(item.get("ruleId"), 200),
+                      "title": clean_text(item.get("title"), 500),
+                      "message": clean_text(item.get("message"), 1500),
+                      "path": clean_text(item.get("path"), 1024),
                   }
                   if is_pos_line(item.get("line")):
                       record["line"] = item["line"]

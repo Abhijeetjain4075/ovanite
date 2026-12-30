@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   createRateLimiter,
+  normalizeClientAddress,
   parseTrustedProxyHops,
   rateLimitClass,
 } from "./rateLimit";
@@ -69,6 +70,27 @@ describe("createRateLimiter", () => {
     expect(limiter.check("another-client", "read", 1_002).allowed).toBe(true);
   });
 
+  it("does not evict an active bucket just because its oldest hit expired", () => {
+    const limiter = createRateLimiter({ read: { windowMs: 1_000, max: 2 } }, 2);
+    expect(limiter.check("active", "read", 0).allowed).toBe(true);
+    expect(limiter.check("active", "read", 900).allowed).toBe(true);
+    // At t=1050, oldest hit (0) expired, but newest hit (900) is still active.
+    expect(limiter.check("intruder", "read", 1_050).allowed).toBe(true);
+    expect(limiter.check("active", "read", 1_051).allowed).toBe(true);
+    expect(limiter.check("active", "read", 1_052).allowed).toBe(false);
+  });
+
+  it("isolates surface capacity so flooding read cannot spill auth into overflow", () => {
+    const limiter = createRateLimiter({
+      read: { windowMs: 1_000, max: 1 },
+      auth: { windowMs: 1_000, max: 1 },
+    }, 4);
+    expect(limiter.check("r1", "read", 0).allowed).toBe(true);
+    expect(limiter.check("r2", "read", 0).allowed).toBe(true);
+    expect(limiter.check("a1", "auth", 0).allowed).toBe(true);
+    expect(limiter.check("a2", "auth", 0).allowed).toBe(true);
+  });
+
   it("rejects non-finite clock values", () => {
     const limiter = createRateLimiter({ read: { windowMs: 1_000, max: 1 } });
     expect(() => limiter.check("ip-a", "read", Number.NaN)).toThrow(/clock value/);
@@ -89,8 +111,11 @@ describe("rateLimitClass", () => {
     expect(rateLimitClass("POST", "/api/trpc/portal.saveDraft")).toBe("write");
   });
 
-  it("exempts only exact health probes", () => {
+  it("exempts only GET/HEAD exact health probes and limits exact /api", () => {
     expect(rateLimitClass("GET", "/api/health/live")).toBeNull();
+    expect(rateLimitClass("HEAD", "/api/health/live")).toBeNull();
+    expect(rateLimitClass("POST", "/api/health/live")).toBe("write");
+    expect(rateLimitClass("GET", "/api")).toBe("read");
     expect(rateLimitClass("GET", "/api/health")).toBe("read");
     expect(rateLimitClass("GET", "/API/HEALTH/READY")).toBe("read");
     expect(rateLimitClass("GET", "/api/health/anything-else")).toBe("read");
@@ -113,6 +138,15 @@ describe("rateLimitClass", () => {
     expect(rateLimitClass("POST", "/api/oauth/callback")).toBe("auth");
     expect(rateLimitClass("GET", "/api/trpc/portal.mySubmissions")).toBe("read");
     expect(rateLimitClass("POST", "/api/trpc/portal.saveDraft")).toBe("write");
+  });
+});
+
+describe("normalizeClientAddress", () => {
+  it("groups IPv6 addresses to /64 and unwraps IPv4-mapped IPv6", () => {
+    expect(normalizeClientAddress("2001:db8:1:2::1")).toBe("2001:0db8:0001:0002::/64");
+    expect(normalizeClientAddress("2001:db8:1:2:ffff::99")).toBe("2001:0db8:0001:0002::/64");
+    expect(normalizeClientAddress("::ffff:192.0.2.1")).toBe("192.0.2.1");
+    expect(normalizeClientAddress("192.0.2.1")).toBe("192.0.2.1");
   });
 });
 

@@ -24,11 +24,9 @@ lintoko = "0.11.0"
 pocket-ic = "15.0.0"
 
 [lint]
-# Keep general Motoko/migration rules (`migration-self-contained`,
-# `no-base-import`). Exclude `caffeineai-authorization` and
-# `caffeineai-object-storage` mixin-inclusion rules because main.mo
-# intentionally replaces those template mixins with `HardenedAuthorization`
-# and `DisabledStorage`.
+# Keep general Motoko/migration rules from `caffeineai-lints`
+# (`migration-self-contained`, `no-base-import`). `main.mo` uses
+# `HardenedAuthorization` and `DisabledStorage` in place of the template mixins.
 extends = ["caffeineai-lints"]
 
 [moc]

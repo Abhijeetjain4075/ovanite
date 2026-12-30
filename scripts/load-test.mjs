@@ -176,14 +176,22 @@ export function isDisallowedIp(rawAddress, { allowLoopback = false } = {}) {
  * Returns a net.connect-compatible DNS lookup callback that validates every
  * resolved address before allowing a socket connection.
  */
-export function createSafeLookup({ allowInsecureLocal = false, resolveImpl = dns.lookup } = {}) {
+function isLoopbackAddress(address) {
+  return !isDisallowedIp(address, { allowLoopback: true }) && isDisallowedIp(address, { allowLoopback: false });
+}
+
+export function createSafeLookup({ allowInsecureLocal = false, loopbackOnly = false, resolveImpl = dns.lookup } = {}) {
+  const isAllowed = (address) => {
+    if (loopbackOnly) return isLoopbackAddress(address);
+    return !isDisallowedIp(address, { allowLoopback: allowInsecureLocal });
+  };
   return (hostname, options, callback) => {
     const opts = typeof options === "function" ? {} : (options ?? {});
     const cb = typeof options === "function" ? options : callback;
     const host = String(hostname ?? "").replace(/^\[|\]$/g, "").replace(/\.$/, "").split("%", 1)[0];
 
     if (net.isIP(host)) {
-      if (isDisallowedIp(host, { allowLoopback: allowInsecureLocal })) {
+      if (!isAllowed(host)) {
         cb(new Error("Target IP address is disallowed (non-public address)."));
         return;
       }
@@ -208,8 +216,8 @@ export function createSafeLookup({ allowInsecureLocal = false, resolveImpl = dns
         return;
       }
       for (const record of records) {
-        if (!record?.address || isDisallowedIp(record.address, { allowLoopback: allowInsecureLocal })) {
-          cb(new Error("Target hostname resolved to a disallowed non-public IP address."));
+        if (!record?.address || !isAllowed(record.address)) {
+          cb(new Error("Target hostname resolved to a disallowed IP address."));
           return;
         }
       }
@@ -460,7 +468,7 @@ function sendOnce(url, options, lookup) {
 
 export async function runLoadTest(options, { lookupImpl } = {}) {
   const url = validateOptions(options);
-  const safeLookup = lookupImpl ?? createSafeLookup({ allowInsecureLocal: options.allowInsecureLocal });
+  const safeLookup = lookupImpl ?? createSafeLookup({ allowInsecureLocal: options.allowInsecureLocal, loopbackOnly: options.allowInsecureLocal });
 
   const allLatency = createLatencyBucket();
   const okLatency = createLatencyBucket();

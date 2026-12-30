@@ -330,36 +330,11 @@ async function mirrorSubmission(deps, payload) {
   };
 
   const run = async () => {
+    let attemptedStore = false;
     try {
       if (!(await stillPresent())) return;
+      attemptedStore = true;
       const result = await deps.mirror.store(payload);
-      if (!(await stillPresent()) && typeof deps.mirror.remove === "function") {
-        try {
-          await deps.mirror.remove(
-            submissionId,
-            payload.objects.map((object) => object.key),
-          );
-          console.log(
-            JSON.stringify({
-              level: "info",
-              event: "intake_mirror_erasure_reconciled",
-              requestId: deps.requestId ?? null,
-              reference: submissionId,
-            }),
-          );
-        } catch (cleanupError) {
-          console.error(
-            JSON.stringify({
-              level: "error",
-              event: "intake_mirror_erase_failed",
-              requestId: deps.requestId ?? null,
-              reference: submissionId,
-              status: typeof cleanupError?.status === "number" ? cleanupError.status : null,
-            }),
-          );
-        }
-        return;
-      }
       if (Array.isArray(result?.skipped) && result.skipped.length > 0) {
         console.error(
           JSON.stringify({
@@ -381,6 +356,41 @@ async function mirrorSubmission(deps, payload) {
           message: error instanceof Error ? error.message : "unknown",
         }),
       );
+    } finally {
+      if (attemptedStore && typeof deps.mirror.remove === "function") {
+        let present = true;
+        try {
+          present = await stillPresent();
+        } catch {
+          present = true;
+        }
+        if (!present) {
+          try {
+            await deps.mirror.remove(
+              submissionId,
+              payload.objects.map((object) => object.key),
+            );
+            console.log(
+              JSON.stringify({
+                level: "info",
+                event: "intake_mirror_erasure_reconciled",
+                requestId: deps.requestId ?? null,
+                reference: submissionId,
+              }),
+            );
+          } catch (cleanupError) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                event: "intake_mirror_erase_failed",
+                requestId: deps.requestId ?? null,
+                reference: submissionId,
+                status: typeof cleanupError?.status === "number" ? cleanupError.status : null,
+              }),
+            );
+          }
+        }
+      }
     }
   };
 
@@ -410,7 +420,9 @@ export async function handleSubmission(request, deps) {
   // Coarse rate limit before buffering up to 25.5 MiB so repeated abusive
   // uploads cannot exhaust Worker memory without consuming rate tokens.
   const clientAddress = clientAddressFrom(request, {
+    trustCfConnectingIp: deps.trustCfConnectingIp === true,
     trustForwardedFor: deps.trustForwardedFor === true,
+    forwardedHops: deps.forwardedHops,
   });
   const fingerprint = await sha256Hex(`${rateSalt}:${clientAddress}`);
   const ingressRetryAfter = await applyIngressRateLimit(store, fingerprint, now);
@@ -465,7 +477,8 @@ export async function handleSubmission(request, deps) {
   const dedupeHash = await sha256Hex(dedupeMaterial(kind, values, digests));
   const existing = await store.findByDedupe(kind, dedupeHash);
   if (existing) {
-    return json(200, { ok: true, status: "duplicate", reference: existing });
+    // Do not return the existing reference UUID to an unauthenticated caller.
+    return json(200, { ok: true, status: "duplicate" });
   }
 
   const id = crypto.randomUUID();
@@ -624,7 +637,9 @@ async function authorizeOperator(request, deps) {
   const windowStart =
     Math.floor(now / AUTH_LIMITS.windowMs) * AUTH_LIMITS.windowMs;
   const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "", {
+    trustCfConnectingIp: deps.trustCfConnectingIp === true,
     trustForwardedFor: deps.trustForwardedFor === true,
+    forwardedHops: deps.forwardedHops,
   });
   const bucket = `${fingerprint}:auth:${windowStart}`;
 
@@ -693,7 +708,9 @@ export async function handleSubmissionStatus(request, deps) {
 
   const now = typeof deps.now === "number" ? deps.now : Date.now();
   const fingerprint = await clientFingerprint(request, deps.rateSalt ?? "", {
+    trustCfConnectingIp: deps.trustCfConnectingIp === true,
     trustForwardedFor: deps.trustForwardedFor === true,
+    forwardedHops: deps.forwardedHops,
   });
   const windowStart =
     Math.floor(now / STATUS_LIMIT.windowMs) * STATUS_LIMIT.windowMs;

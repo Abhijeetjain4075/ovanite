@@ -59,30 +59,46 @@ function requireDatabase() {
   });
 }
 
+const MAX_SUBMISSIONS_PER_USER = 25;
+const UNSAFE_REPO_PATH_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const PARTICIPANT_VISIBLE_EVENTS = new Set([
+  "draft_created",
+  "draft_saved",
+  "submission_received",
+  "terms_accepted",
+  "participant_update",
+  "participant_withdrawal",
+  "status_changed",
+  "validation_recorded",
+  "evaluation_submitted",
+  "submission_archived",
+  "automated_assessment_requested",
+  "automated_assessment_dispatched",
+  "automated_assessment_completed",
+  "automated_assessment_failed",
+  "automated_assessment_cancelled",
+]);
+
 export function normalizeRepositoryKey(value: string): string {
   if (!value) return "";
   const url = new URL(value);
   const hostNoDot = url.hostname.toLowerCase().replace(/\.$/, "");
   const isGitHub = hostNoDot === "github.com" || hostNoDot === "www.github.com";
-  if (isGitHub) {
-    const normalizedInput = new URL(url.toString());
-    normalizedInput.protocol = "https:";
-    normalizedInput.hostname = "github.com";
-    normalizedInput.port = "";
-    normalizedInput.search = "";
-    normalizedInput.hash = "";
-    const parsed = parsePublicGitHubRepository(normalizedInput.toString());
-    if (parsed) {
-      return `github.com/${parsed.fullName}`.toLowerCase();
-    }
-  }
-  const canonicalHost = isGitHub ? "github.com" : (url.port ? `${hostNoDot}:${url.port}` : hostNoDot);
   let decodedPath = url.pathname;
   try {
     decodedPath = decodeURIComponent(url.pathname);
   } catch {
     decodedPath = url.pathname;
   }
+  decodedPath = decodedPath.replace(UNSAFE_REPO_PATH_CHARS, "").trim();
+  if (isGitHub) {
+    const normalizedInput = new URL(`https://github.com${decodedPath.startsWith("/") ? "" : "/"}${decodedPath}`);
+    const parsed = parsePublicGitHubRepository(normalizedInput.toString());
+    if (parsed) {
+      return `github.com/${parsed.fullName}`.toLowerCase();
+    }
+  }
+  const canonicalHost = isGitHub ? "github.com" : (url.port ? `${hostNoDot}:${url.port}` : hostNoDot);
   const path = decodedPath.replace(/\/+/g, "/").replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
   return `${canonicalHost}${path}`.toLowerCase();
 }
@@ -117,7 +133,14 @@ function auditValues(input: {
 
 async function latestPublishedTerms() {
   const db = await requireDatabase();
-  const [terms] = await db.select().from(termsVersions)
+  const [terms] = await db.select({
+    version: termsVersions.version,
+    status: termsVersions.status,
+    title: termsVersions.title,
+    content: termsVersions.content,
+    declarations: termsVersions.declarations,
+    publishedAt: termsVersions.publishedAt,
+  }).from(termsVersions)
     .where(eq(termsVersions.status, "published"))
     .orderBy(desc(termsVersions.publishedAt), desc(termsVersions.version)).limit(1);
   return terms ?? null;
@@ -184,6 +207,7 @@ export const portalRouter = router({
         await lockAuditChainState(tx);
         const [target] = await tx.select({
           id: users.id,
+          openId: users.openId,
           portalRole: users.portalRole,
           legacyRole: users.role,
         })
@@ -191,10 +215,23 @@ export const portalRouter = router({
           .where(eq(users.openId, input.openId))
           .limit(1)
           .for("update");
-        if (!target) {
+        if (!target || target.openId !== input.openId) {
           throw new TRPCError({
             code: "NOT_FOUND",
             message: "No portal user matches that identity. The person must sign in once before a role can be assigned.",
+          });
+        }
+        const rechecked = evaluateRoleAssignment({
+          actorRole: ctx.portalRole,
+          actorOpenId: ctx.user.openId,
+          targetOpenId: target.openId,
+          ownerOpenId: ENV.ownerOpenId,
+          nextRole: input.role,
+        });
+        if (!rechecked.allowed) {
+          throw new TRPCError({
+            code: rechecked.reason === "not_owner" ? "FORBIDDEN" : "PRECONDITION_FAILED",
+            message: describeRoleAssignmentRefusal(rechecked.reason),
           });
         }
         const plan = planRoleAssignment({
@@ -213,7 +250,7 @@ export const portalRouter = router({
           eventType: "staff_role_assigned",
           details: {
             targetUserId: target.id,
-            targetOpenId: input.openId,
+            targetOpenId: target.openId,
             fromPortalRole: target.portalRole,
             toPortalRole: input.role,
             fromLegacyRole: target.legacyRole,
@@ -231,59 +268,88 @@ export const portalRouter = router({
    * or deleted record is attributable to a specific event id.
    */
   audit: router({
-    verify: ownerProcedure.query(async () => {
-      const db = await requireDatabase();
-      // Report coverage explicitly. A verification that silently stopped at a
-      // row limit would read as "the whole log is intact".
-      const verificationLimit = 10000;
-      // Keep count, prefix, latest row, and checkpoint in one consistent
-      // database snapshot so a concurrent append cannot produce a false alarm.
-      return db.transaction(async tx => {
-        const [total] = await tx.select({ value: count() }).from(portalAuditEvents);
-        const rows = await tx.select().from(portalAuditEvents)
-          .orderBy(portalAuditEvents.id)
-          .limit(verificationLimit);
-        const [latest] = await tx.select({ hash: portalAuditEvents.hash })
-          .from(portalAuditEvents)
-          .orderBy(desc(portalAuditEvents.id))
-          .limit(1);
-        const [chainState] = await tx.select({ tipHash: portalAuditChainState.tipHash })
-          .from(portalAuditChainState)
-          .where(eq(portalAuditChainState.id, 1))
-          .limit(1);
-        const totalEvents = Number(total?.value ?? rows.length);
-        const tipMatches = Boolean(chainState) && (latest?.hash ?? null) === (chainState.tipHash ?? null);
-        return {
-          ...verifyAuditChain(rows),
-          verifiedEvents: rows.length,
-          totalEvents,
-          truncated: totalEvents > rows.length,
-          chainStatePresent: Boolean(chainState),
-          tipMatches,
-        };
-      });
-    }),
+    verify: ownerProcedure
+      .input(z.object({
+        afterId: z.number().int().min(0).optional(),
+        limit: z.number().int().min(1).max(10000).default(10000),
+      }).optional())
+      .query(async ({ input }) => {
+        const db = await requireDatabase();
+        const verificationLimit = input?.limit ?? 10000;
+        const afterId = input?.afterId ?? 0;
+        // Keep count, prefix/page, latest row, and checkpoint in one consistent
+        // database snapshot so a concurrent append cannot produce a false alarm.
+        return db.transaction(async tx => {
+          const [total] = await tx.select({ value: count() }).from(portalAuditEvents);
+          let initialPrevHash: string | null = null;
+          if (afterId > 0) {
+            const [anchor] = await tx.select({ hash: portalAuditEvents.hash })
+              .from(portalAuditEvents)
+              .where(lte(portalAuditEvents.id, afterId))
+              .orderBy(desc(portalAuditEvents.id))
+              .limit(1);
+            initialPrevHash = anchor?.hash ?? null;
+          }
+          const rows = afterId > 0
+            ? await tx.select().from(portalAuditEvents)
+                .where(sql`${portalAuditEvents.id} > ${afterId}`)
+                .orderBy(portalAuditEvents.id)
+                .limit(verificationLimit)
+            : await tx.select().from(portalAuditEvents)
+                .orderBy(portalAuditEvents.id)
+                .limit(verificationLimit);
+          const [latest] = await tx.select({ hash: portalAuditEvents.hash })
+            .from(portalAuditEvents)
+            .orderBy(desc(portalAuditEvents.id))
+            .limit(1);
+          const [chainState] = await tx.select({ tipHash: portalAuditChainState.tipHash })
+            .from(portalAuditChainState)
+            .where(eq(portalAuditChainState.id, 1))
+            .limit(1);
+          const totalEvents = Number(total?.value ?? rows.length);
+          const tipMatches = Boolean(chainState) && (latest?.hash ?? null) === (chainState.tipHash ?? null);
+          const lastId = rows.length > 0 ? rows[rows.length - 1].id : afterId;
+          return {
+            ...verifyAuditChain(rows, initialPrevHash),
+            verifiedEvents: rows.length,
+            totalEvents,
+            truncated: totalEvents > rows.length && afterId === 0,
+            nextAfterId: rows.length === verificationLimit ? lastId : null,
+            chainStatePresent: Boolean(chainState),
+            tipMatches,
+          };
+        });
+      }),
   }),
 
   currentTerms: router({
     get: protectedProcedure.query(async () => latestPublishedTerms()),
   }),
 
-  mySubmissions: protectedProcedure.query(async ({ ctx }) => {
-    const db = await requireDatabase();
-    return db.select({
-      id: submissions.id,
-      projectName: submissions.projectName,
-      category: submissions.category,
-      status: submissions.status,
-      termsVersion: submissions.termsVersion,
-      submittedAt: submissions.submittedAt,
-      createdAt: submissions.createdAt,
-      updatedAt: submissions.updatedAt,
-    }).from(submissions)
-      .where(eq(submissions.participantId, ctx.user.id))
-      .orderBy(desc(submissions.updatedAt), desc(submissions.id));
-  }),
+  mySubmissions: protectedProcedure
+    .input(z.object({
+      page: z.number().int().min(1).max(1000).default(1),
+      pageSize: z.number().int().min(1).max(100).default(100),
+    }).optional())
+    .query(async ({ ctx, input }) => {
+      const db = await requireDatabase();
+      const page = input?.page ?? 1;
+      const pageSize = input?.pageSize ?? 100;
+      return db.select({
+        id: submissions.id,
+        projectName: submissions.projectName,
+        category: submissions.category,
+        status: submissions.status,
+        termsVersion: submissions.termsVersion,
+        submittedAt: submissions.submittedAt,
+        createdAt: submissions.createdAt,
+        updatedAt: submissions.updatedAt,
+      }).from(submissions)
+        .where(eq(submissions.participantId, ctx.user.id))
+        .orderBy(desc(submissions.updatedAt), desc(submissions.id))
+        .limit(pageSize)
+        .offset((page - 1) * pageSize);
+    }),
 
   latestDraft: protectedProcedure.query(async ({ ctx }) => {
     const db = await requireDatabase();
@@ -301,7 +367,7 @@ export const portalRouter = router({
       // share one global lock order and cannot AB-BA deadlock.
       await db.transaction(async tx => {
         await lockAuditChainState(tx);
-        const [existing] = await tx.select({ id: submissions.id, status: submissions.status })
+        const [existing] = await tx.select({ id: submissions.id, status: submissions.status, draftData: submissions.draftData })
           .from(submissions)
           .where(and(eq(submissions.id, id), eq(submissions.participantId, ctx.user.id)))
           .limit(1)
@@ -309,6 +375,8 @@ export const portalRouter = router({
         if (!existing || existing.status !== "draft") {
           throw new TRPCError({ code: "NOT_FOUND", message: "Draft not found or no longer editable." });
         }
+        const unchanged = JSON.stringify(existing.draftData ?? {}) === JSON.stringify(input.data);
+        if (unchanged) return;
         const updateResult = await tx.update(submissions).set({ draftData: input.data, updatedAt: new Date() })
           .where(and(eq(submissions.id, id), eq(submissions.participantId, ctx.user.id), eq(submissions.status, "draft")));
         const affected = affectedRowCount(updateResult);
@@ -366,6 +434,14 @@ export const portalRouter = router({
         if (!currentTerms || currentTerms.version !== input.termsVersion) {
           throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Program terms have changed. Review the current version before submitting." });
         }
+        const [submittedCountRow] = await tx.select({ value: count() }).from(submissions)
+          .where(and(eq(submissions.participantId, ctx.user.id), ne(submissions.status, "draft")));
+        if (Number(submittedCountRow?.value ?? 0) >= MAX_SUBMISSIONS_PER_USER) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: `You can submit at most ${MAX_SUBMISSIONS_PER_USER} entries per account.`,
+          });
+        }
         const [existing] = await tx.select().from(submissions)
           .where(and(eq(submissions.id, input.id), eq(submissions.participantId, ctx.user.id)))
           .limit(1).for("update");
@@ -374,7 +450,7 @@ export const portalRouter = router({
         }
         if (repositoryKey) {
           const [submittedDuplicate] = await tx.select({ id: submissions.id }).from(submissions)
-            .where(eq(submissions.repositoryKey, repositoryKey)).limit(1);
+            .where(and(eq(submissions.repositoryKey, repositoryKey), ne(submissions.status, "withdrawn"))).limit(1);
           if (submittedDuplicate && submittedDuplicate.id !== input.id) {
             throw new TRPCError({ code: "CONFLICT", message: "A submission already uses this repository. Review your project link or contact Ovanite program support." });
           }
@@ -427,15 +503,43 @@ export const portalRouter = router({
         if (!existing || existing.status !== "terms_accepted") {
           throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Project details can only be updated before validation begins." });
         }
+        const unchanged = (Object.keys(input.data) as Array<keyof typeof input.data>).every(
+          key => (existing[key] ?? "") === (input.data[key] ?? ""),
+        );
+        if (unchanged) return;
         if (repositoryKey) {
           const [duplicate] = await tx.select({ id: submissions.id }).from(submissions)
-            .where(eq(submissions.repositoryKey, repositoryKey)).limit(1);
+            .where(and(eq(submissions.repositoryKey, repositoryKey), ne(submissions.status, "withdrawn"))).limit(1);
           if (duplicate && duplicate.id !== input.id) {
             throw new TRPCError({ code: "CONFLICT", message: "A submission already uses this repository. Review your project link or contact Ovanite program support." });
           }
         }
+        const now = new Date();
+        const repositoryChanged = (existing.repositoryUrl ?? "") !== (input.data.repositoryUrl ?? "");
+        if (repositoryChanged) {
+          const activeRuns = await tx.select({ id: automatedAssessmentRuns.id, status: automatedAssessmentRuns.status, sourceSha: automatedAssessmentRuns.sourceSha })
+            .from(automatedAssessmentRuns)
+            .where(and(
+              eq(automatedAssessmentRuns.submissionId, input.id),
+              or(
+                eq(automatedAssessmentRuns.status, "queued"),
+                eq(automatedAssessmentRuns.status, "dispatched"),
+                eq(automatedAssessmentRuns.status, "running"),
+              ),
+            )).for("update");
+          for (const run of activeRuns) {
+            await tx.update(automatedAssessmentRuns).set({
+              status: "cancelled", errorCode: OPERATOR_CANCELLED_ERROR_CODE, finishedAt: now, updatedAt: now,
+            }).where(and(eq(automatedAssessmentRuns.id, run.id), eq(automatedAssessmentRuns.status, run.status)));
+            await appendAuditEvent(tx, auditValues({
+              submissionId: input.id, actorId: ctx.user.id, actorRole: "participant",
+              eventType: "automated_assessment_cancelled",
+              details: { assessmentRunId: run.id, sourceSha: run.sourceSha, previousStatus: run.status, reason: "repository_url_changed" },
+            }));
+          }
+        }
         await tx.update(submissions).set({
-          ...input.data, repositoryKey: repositoryKey || null, updatedAt: new Date(),
+          ...input.data, repositoryKey: repositoryKey || null, updatedAt: now,
         }).where(and(eq(submissions.id, input.id), eq(submissions.participantId, ctx.user.id), eq(submissions.status, "terms_accepted")));
         await appendAuditEvent(tx, auditValues({
           submissionId: input.id, actorId: ctx.user.id, actorRole: "participant", eventType: "participant_update",
@@ -457,8 +561,9 @@ export const portalRouter = router({
     const [record] = await db.select().from(submissions)
       .where(and(eq(submissions.id, input.id), eq(submissions.participantId, ctx.user.id))).limit(1);
     if (!record) throw new TRPCError({ code: "NOT_FOUND", message: "Submission not found." });
-    const history = await db.select({ eventType: portalAuditEvents.eventType, fromStatus: portalAuditEvents.fromStatus, toStatus: portalAuditEvents.toStatus, createdAt: portalAuditEvents.createdAt })
-      .from(portalAuditEvents).where(eq(portalAuditEvents.submissionId, record.id)).orderBy(desc(portalAuditEvents.createdAt), desc(portalAuditEvents.id));
+    const rawHistory = await db.select({ eventType: portalAuditEvents.eventType, fromStatus: portalAuditEvents.fromStatus, toStatus: portalAuditEvents.toStatus, createdAt: portalAuditEvents.createdAt })
+      .from(portalAuditEvents).where(eq(portalAuditEvents.submissionId, record.id)).orderBy(desc(portalAuditEvents.createdAt), desc(portalAuditEvents.id)).limit(200);
+    const history = rawHistory.filter(item => PARTICIPANT_VISIBLE_EVENTS.has(item.eventType));
     const [validation] = await db.select({ outcome: validationResults.outcome, createdAt: validationResults.createdAt })
       .from(validationResults).where(eq(validationResults.submissionId, record.id)).orderBy(desc(validationResults.createdAt), desc(validationResults.id)).limit(1);
     const [evaluation] = await db.select({ id: evaluations.id, overallScore: evaluations.overallScore, createdAt: evaluations.createdAt })
@@ -528,12 +633,12 @@ export const portalRouter = router({
       if (input.from) filters.push(gte(submissions.submittedAt, new Date(`${input.from}T00:00:00.000Z`)));
       if (input.to) filters.push(lte(submissions.submittedAt, new Date(`${input.to}T23:59:59.999Z`)));
       if (input.q) {
-        const escaped = input.q.replace(/[\\%_]/g, "\\$&");
+        const escaped = input.q.replace(/[!%_]/g, "!$&");
         const term = `%${escaped}%`;
         filters.push(or(
-          sql`${submissions.projectName} LIKE ${term} ESCAPE '\\'`,
-          sql`${submissions.participantName} LIKE ${term} ESCAPE '\\'`,
-          sql`${submissions.participantEmail} LIKE ${term} ESCAPE '\\'`,
+          sql`${submissions.projectName} LIKE ${term} ESCAPE '!'`,
+          sql`${submissions.participantName} LIKE ${term} ESCAPE '!'`,
+          sql`${submissions.participantEmail} LIKE ${term} ESCAPE '!'`,
         )!);
       }
       const whereClause = filters.length ? and(...filters) : undefined;
@@ -556,16 +661,16 @@ export const portalRouter = router({
         : [null];
       const validations = await db.select({ result: validationResults, evaluatorName: users.name, evaluatorRole: validationResults.validatorRole })
         .from(validationResults).leftJoin(users, eq(validationResults.validatorId, users.id))
-        .where(eq(validationResults.submissionId, input.id)).orderBy(desc(validationResults.createdAt), desc(validationResults.id));
+        .where(eq(validationResults.submissionId, input.id)).orderBy(desc(validationResults.createdAt), desc(validationResults.id)).limit(200);
       const evaluationRows = await db.select({ result: evaluations, evaluatorName: users.name, evaluatorRole: evaluations.evaluatorRole })
         .from(evaluations).leftJoin(users, eq(evaluations.evaluatorId, users.id))
-        .where(eq(evaluations.submissionId, input.id)).orderBy(desc(evaluations.createdAt), desc(evaluations.id));
+        .where(eq(evaluations.submissionId, input.id)).orderBy(desc(evaluations.createdAt), desc(evaluations.id)).limit(200);
       const decisionRows = await db.select({ result: decisions, decisionMakerName: users.name, decisionMakerRole: decisions.decidedByRole })
         .from(decisions).leftJoin(users, eq(decisions.decidedBy, users.id))
-        .where(eq(decisions.submissionId, input.id)).orderBy(desc(decisions.decidedAt), desc(decisions.id));
+        .where(eq(decisions.submissionId, input.id)).orderBy(desc(decisions.decidedAt), desc(decisions.id)).limit(200);
       const events = await db.select({ event: portalAuditEvents, actorName: users.name })
         .from(portalAuditEvents).leftJoin(users, eq(portalAuditEvents.actorId, users.id))
-        .where(eq(portalAuditEvents.submissionId, input.id)).orderBy(desc(portalAuditEvents.createdAt), desc(portalAuditEvents.id));
+        .where(eq(portalAuditEvents.submissionId, input.id)).orderBy(desc(portalAuditEvents.createdAt), desc(portalAuditEvents.id)).limit(200);
       return { ...record, acceptedTerms: acceptedTerms ?? null, validations, evaluations: evaluationRows, decisions: decisionRows, events };
     }),
 
@@ -625,7 +730,11 @@ export const portalRouter = router({
           ),
         ))
         .orderBy(desc(automatedAssessmentRuns.createdAt), desc(automatedAssessmentRuns.id)).limit(1);
-      if (activeRun && staleAssessmentRunReason(activeRun, new Date()) === null) {
+      if (
+        activeRun &&
+        activeRun.sourceRepository === repository.fullName &&
+        staleAssessmentRunReason(activeRun, new Date()) === null
+      ) {
         return {
           id: activeRun.id, status: activeRun.status, sourceSha: activeRun.sourceSha,
           sourceRepository: activeRun.sourceRepository, workflowUrl: activeRun.workflowUrl, reused: true,
@@ -677,7 +786,9 @@ export const portalRouter = router({
         for (const candidate of activeRuns) {
           const reason = staleAssessmentRunReason(candidate, nowInTransaction);
           if (!reason) {
-            existingRun = existingRun ?? candidate;
+            if (candidate.sourceRepository === repository.fullName) {
+              existingRun = existingRun ?? candidate;
+            }
             continue;
           }
           await tx.update(automatedAssessmentRuns).set({

@@ -2,9 +2,11 @@ import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
-import { ENV } from "./env";
 import { describeOperationalFailure } from "./redact";
 import { canReview, isStaffRole, resolvePortalRole, type StaffRole } from "../portal/access";
+
+const SHOW_STACKS =
+  process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test";
 
 const t = initTRPC.context<TrpcContext>().create({
   transformer: superjson,
@@ -16,7 +18,7 @@ const t = initTRPC.context<TrpcContext>().create({
         message: "An internal error occurred.",
         data: {
           ...shape.data,
-          stack: ENV.isProduction ? undefined : shape.data.stack,
+          stack: SHOW_STACKS ? shape.data.stack : undefined,
         },
       };
     }
@@ -24,7 +26,7 @@ const t = initTRPC.context<TrpcContext>().create({
       ...shape,
       data: {
         ...shape.data,
-        stack: ENV.isProduction ? undefined : shape.data.stack,
+        stack: SHOW_STACKS ? shape.data.stack : undefined,
       },
     };
   },

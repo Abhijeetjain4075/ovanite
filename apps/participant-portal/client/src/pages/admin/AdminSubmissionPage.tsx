@@ -82,6 +82,7 @@ export default function AdminSubmissionPage() {
   const [scores, setScores] = useState<Record<string, number>>({});
   const [criterionNotes, setCriterionNotes] = useState<Record<string, string>>({});
   const [evaluationNotes, setEvaluationNotes] = useState("");
+  const [pinnedRubricVersion, setPinnedRubricVersion] = useState<string | null>(null);
   const [decisionNote, setDecisionNote] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -181,16 +182,21 @@ export default function AdminSubmissionPage() {
     for (const [key, value] of Object.entries(criterionNotes)) {
       if (activeIds.has(key)) prunedNotes[key] = value;
     }
+    const activeRubricVersion = pinnedRubricVersion ?? publishedRubric?.version;
+    if (pinnedRubricVersion && publishedRubric?.version && pinnedRubricVersion !== publishedRubric.version) {
+      setError(`The published rubric changed from ${pinnedRubricVersion} to ${publishedRubric.version}. Reload the rubric before saving.`);
+      return;
+    }
     try {
       const result = await evaluationMutation.mutateAsync({
         id: id ?? "",
-        rubricVersion: publishedRubric?.version,
+        rubricVersion: activeRubricVersion,
         scores,
         criterionNotes: prunedNotes,
         notes: evaluationNotes || undefined,
       });
       setMessage(`Evaluation saved · weighted score ${result.overallScore}/5 using rubric ${result.rubricVersion}.`);
-      setScores({}); setCriterionNotes({}); setEvaluationNotes("");
+      setScores({}); setCriterionNotes({}); setEvaluationNotes(""); setPinnedRubricVersion(null);
       await refresh();
     } catch (problem) { setError(problem instanceof Error ? problem.message : "The evaluation could not be saved."); }
   }
@@ -200,6 +206,7 @@ export default function AdminSubmissionPage() {
 
   const { submission, acceptedTerms, validations, evaluations, decisions, events } = query.data;
   const publishedRubric = rubricQuery.data?.versions.find(rubric => rubric.status === "published");
+  const rubricDrifted = Boolean(pinnedRubricVersion && publishedRubric?.version && pinnedRubricVersion !== publishedRubric.version);
   const latestValidation = validations[0]?.result;
   const isEvaluating = submission.status === "evaluation";
   const evaluated = evaluations.length > 0;
@@ -209,6 +216,7 @@ export default function AdminSubmissionPage() {
   const participantEmail = query.data.userEmail || submission.participantEmail;
   const mailtoHref = safeMailto(participantEmail);
   const safeProfileUrl = safeHttpUrl(submission.profileUrl);
+  const safeRepositoryUrl = safeHttpUrl(submission.repositoryUrl);
   const hasAssessableRepo = isAssessableGitHubUrl(submission.repositoryUrl);
 
   return (
@@ -224,8 +232,9 @@ export default function AdminSubmissionPage() {
 
           {submission.status === "validation" && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">01 / VALIDATION</p><h2>Record validation checks</h2></div><span className="status-pill status-validation">Manual review</span></div><p className="section-copy">These checks are recorded by a reviewer. The portal does not fetch participant URLs or execute submitted code.</p><div className="validation-checks">{validationChecks.map(item => <label key={item.id} className="check-row"><input type="checkbox" checked={Boolean(checks[item.id])} onChange={event => { setValidationDirty(true); setChecks(current => ({ ...current, [item.id]: event.target.checked })); }} disabled={!canReview} /><span>{item.label}</span></label>)}</div><label className="field-label" htmlFor="validation-notes">Validation notes</label><textarea id="validation-notes" value={validationNotes} onChange={event => { setValidationDirty(true); setValidationNotes(event.target.value); }} rows={3} maxLength={5000} placeholder="Document the outcome or follow-up needed" disabled={!canReview} /><div className="wizard-actions"><span>{latestValidation && `Latest result: ${latestValidation.outcome} · ${dateLabel(latestValidation.createdAt)}`}</span><button className="button button-primary" type="button" onClick={() => void saveValidation()} disabled={!canReview || validationMutation.isPending}>{validationMutation.isPending ? "Saving…" : "Record validation"}<Save size={14} /></button></div>{latestValidation && <div className={`validation-result ${latestValidation.outcome}`}><strong>Latest validation: {latestValidation.outcome}</strong><span>To move forward, the most recent validation must pass.</span></div>}</section>}
 
-          {isEvaluating && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">02 / STRUCTURED EVALUATION</p><h2>Evaluate against the rubric</h2></div><span className="status-pill status-evaluation">In evaluation</span></div>{publishedRubric ? <><p className="section-copy">Use the published rubric version <span className="mono">{publishedRubric.version}</span>. Score each dimension from 0–5 and note evidence where useful.</p><div className="rubric-score-list">{publishedRubric.criteria.map(criterion => <div className="rubric-score-row" key={criterion.id}><div className="rubric-criterion-copy"><span className="mono weight-label">{criterion.weight}%</span><strong>{criterion.label}</strong><p>{criterion.description}</p></div><label className="score-select-label"><span>Score</span><select aria-label={`${criterion.label} score`} value={scores[criterion.id] ?? ""} onChange={event => {
+          {isEvaluating && <section className="detail-panel workflow-panel"><div className="panel-heading"><div><p className="eyebrow mono">02 / STRUCTURED EVALUATION</p><h2>Evaluate against the rubric</h2></div><span className="status-pill status-evaluation">In evaluation</span></div>{rubricDrifted && <div className="inline-error request-error" role="alert">The published rubric changed from {pinnedRubricVersion} to {publishedRubric?.version}. <button className="text-link" type="button" onClick={() => { setScores({}); setCriterionNotes({}); setPinnedRubricVersion(publishedRubric?.version ?? null); }}>Reset scores for new rubric</button></div>}{publishedRubric ? <><p className="section-copy">Use the published rubric version <span className="mono">{publishedRubric.version}</span>. Score each dimension from 0–5 and note evidence where useful.</p><div className="rubric-score-list">{publishedRubric.criteria.map(criterion => <div className="rubric-score-row" key={criterion.id}><div className="rubric-criterion-copy"><span className="mono weight-label">{criterion.weight}%</span><strong>{criterion.label}</strong><p>{criterion.description}</p></div><label className="score-select-label"><span>Score</span><select aria-label={`${criterion.label} score`} value={scores[criterion.id] ?? ""} onChange={event => {
             const raw = event.target.value;
+            if (!pinnedRubricVersion) setPinnedRubricVersion(publishedRubric.version);
             setScores(current => {
               if (raw === "") {
                 const next = { ...current };
@@ -234,7 +243,7 @@ export default function AdminSubmissionPage() {
               }
               return { ...current, [criterion.id]: Number(raw) };
             });
-          }} disabled={!canReview}><option value="">—</option>{[0, 1, 2, 3, 4, 5].map(score => <option key={score} value={score}>{score} / 5</option>)}</select></label><label className="criterion-note"><span className="sr-only">Notes for {criterion.label}</span><input value={criterionNotes[criterion.id] ?? ""} onChange={event => setCriterionNotes(current => ({ ...current, [criterion.id]: event.target.value }))} placeholder="Evidence note (optional)" maxLength={2000} disabled={!canReview} /></label></div>)}</div><label className="field-label" htmlFor="evaluation-notes">Overall evaluator notes</label><textarea id="evaluation-notes" value={evaluationNotes} onChange={event => setEvaluationNotes(event.target.value)} rows={3} maxLength={5000} placeholder="Summarize the evidence and trade-offs" disabled={!canReview} /><div className="wizard-actions"><span className="weighted-preview">{weightedPreview !== null ? `Weighted result · ${weightedPreview} / 5` : "Score all criteria to calculate the weighted result"}</span><button className="button button-primary" type="button" onClick={() => void saveEvaluation()} disabled={!canReview || !scoresComplete || evaluationMutation.isPending}>{evaluationMutation.isPending ? "Saving…" : "Save evaluation"}<Save size={14} /></button></div></> : <div className="terms-unavailable"><Circle size={17} /><div><strong>No published rubric is available.</strong><p>An owner must publish a rubric before reviewers can score a submission.</p><button className="text-link" type="button" onClick={() => navigate("/admin/evaluations")}>Open rubric workspace <ArrowUpRight size={13} /></button></div></div>}{evaluations.length > 0 && <div className="prior-evaluations"><p className="eyebrow mono">PREVIOUS EVALUATIONS</p>{evaluations.map(({ result, evaluatorName }) => <div key={result.id}><span>{evaluatorName || "Ovanite reviewer"} · {result.rubricVersion}</span><strong>{result.overallScore} / 5</strong></div>)}</div>}</section>}
+          }} disabled={!canReview}><option value="">—</option>{[0, 1, 2, 3, 4, 5].map(score => <option key={score} value={score}>{score} / 5</option>)}</select></label><label className="criterion-note"><span className="sr-only">Notes for {criterion.label}</span><input value={criterionNotes[criterion.id] ?? ""} onChange={event => { if (!pinnedRubricVersion) setPinnedRubricVersion(publishedRubric.version); setCriterionNotes(current => ({ ...current, [criterion.id]: event.target.value })); }} placeholder="Evidence note (optional)" maxLength={2000} disabled={!canReview} /></label></div>)}</div><label className="field-label" htmlFor="evaluation-notes">Overall evaluator notes</label><textarea id="evaluation-notes" value={evaluationNotes} onChange={event => setEvaluationNotes(event.target.value)} rows={3} maxLength={5000} placeholder="Summarize the evidence and trade-offs" disabled={!canReview} /><div className="wizard-actions"><span className="weighted-preview">{weightedPreview !== null ? `Weighted result · ${weightedPreview} / 5` : "Score all criteria to calculate the weighted result"}</span><button className="button button-primary" type="button" onClick={() => void saveEvaluation()} disabled={!canReview || !scoresComplete || rubricDrifted || evaluationMutation.isPending}>{evaluationMutation.isPending ? "Saving…" : "Save evaluation"}<Save size={14} /></button></div></> : <div className="terms-unavailable"><Circle size={17} /><div><strong>No published rubric is available.</strong><p>An owner must publish a rubric before reviewers can score a submission.</p><button className="text-link" type="button" onClick={() => navigate("/admin/evaluations")}>Open rubric workspace <ArrowUpRight size={13} /></button></div></div>}{evaluations.length > 0 && <div className="prior-evaluations"><p className="eyebrow mono">PREVIOUS EVALUATIONS</p>{evaluations.map(({ result, evaluatorName }) => <div key={result.id}><span>{evaluatorName || "Ovanite reviewer"} · {result.rubricVersion}</span><strong>{result.overallScore} / 5</strong></div>)}</div>}</section>}
 
           <section className="detail-panel"><div className="panel-heading"><div><p className="eyebrow mono">DECISION HISTORY</p><h2>Evaluator decisions</h2></div><span className="mono panel-count">{decisions.length} ENTRIES</span></div>{decisions.length ? <div className="decision-list">{decisions.map(({ result, decisionMakerName }) => <div className="decision-row" key={result.id}><span className={`status-pill status-${result.decision}`}>{statusLabel(result.decision)}</span><span>{decisionMakerName || "Reviewer"}</span><span>{dateLabel(result.decidedAt)}</span>{result.note && <p>{result.note}</p>}</div>)}</div> : <p className="empty-inline">No decision has been recorded. Decisions require a submitted rubric evaluation.</p>}</section>
         </div>
@@ -274,7 +283,7 @@ export default function AdminSubmissionPage() {
         )}
         {canReview && ["terms_accepted", "validation", "evaluation"].includes(submission.status) && (
           <div className="wizard-actions">
-            <span className="field-hint">{submission.repositoryUrl || "No repository URL supplied."}</span>
+            <span className="field-hint">{safeRepositoryUrl || "No valid repository URL supplied."}</span>
             <button className="button button-primary" type="button"
               disabled={assessmentMutation.isPending || !hasAssessableRepo}
               onClick={() => void requestAutomatedAssessment()}>

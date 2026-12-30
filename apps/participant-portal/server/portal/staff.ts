@@ -30,10 +30,10 @@ export function evaluateRoleAssignment(input: {
 }): RoleAssignmentDecision {
   if (input.actorRole !== "owner") return { allowed: false, reason: "not_owner" };
 
-  const target = input.targetOpenId.trim();
+  const target = typeof input.targetOpenId === "string" ? input.targetOpenId : "";
   const owner = input.ownerOpenId.trim();
-  const actor = input.actorOpenId.trim();
-  if (!target) return { allowed: false, reason: "owner_identity_immutable" };
+  const actor = typeof input.actorOpenId === "string" ? input.actorOpenId : "";
+  if (!target || target !== target.trim()) return { allowed: false, reason: "owner_identity_immutable" };
 
   if (owner && target === owner) {
     return { allowed: false, reason: "owner_identity_immutable" };

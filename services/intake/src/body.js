@@ -71,11 +71,67 @@ export async function readBoundedJson(request, maxBytes) {
   }
 }
 
+function parseMimeParameters(contentType) {
+  const raw = String(contentType ?? "");
+  const params = [];
+  let i = raw.indexOf(";");
+  if (i === -1) return params;
+  i += 1;
+  while (i < raw.length) {
+    while (i < raw.length && (raw[i] === " " || raw[i] === "\t")) i += 1;
+    if (i >= raw.length) break;
+    const nameStart = i;
+    while (i < raw.length && /[A-Za-z0-9!#$&^_.+-]/.test(raw[i])) i += 1;
+    const name = raw.slice(nameStart, i).toLowerCase();
+    while (i < raw.length && (raw[i] === " " || raw[i] === "\t")) i += 1;
+    if (!name || raw[i] !== "=") return null;
+    i += 1;
+    while (i < raw.length && (raw[i] === " " || raw[i] === "\t")) i += 1;
+    let value = "";
+    if (raw[i] === "\"") {
+      i += 1;
+      let closed = false;
+      while (i < raw.length) {
+        const ch = raw[i];
+        if (ch === "\\") {
+          if (i + 1 >= raw.length) return null;
+          value += raw[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === "\"") {
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += ch;
+        i += 1;
+      }
+      if (!closed) return null;
+      while (i < raw.length && (raw[i] === " " || raw[i] === "\t")) i += 1;
+      if (i < raw.length && raw[i] !== ";") return null;
+    } else {
+      const valStart = i;
+      while (i < raw.length && raw[i] !== ";") i += 1;
+      value = raw.slice(valStart, i).trim();
+    }
+    params.push([name, value]);
+    if (raw[i] === ";") i += 1;
+  }
+  return params;
+}
+
 function extractMultipartBoundary(contentType) {
-  const match = /boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(String(contentType ?? ""));
-  const value = (match?.[1] ?? match?.[2] ?? "").trim();
-  if (!value || value.length > 200) return null;
-  return `--${value}`;
+  if (mediaTypeOf(contentType) !== "multipart/form-data") return null;
+  const params = parseMimeParameters(contentType);
+  if (!params) return null;
+  const boundaries = params.filter(([name]) => name === "boundary").map(([, value]) => value);
+  if (boundaries.length !== 1) return null;
+  const value = boundaries[0];
+  if (!value || value.length > 200 || !/^[A-Za-z0-9'()+_,\-./:=? ]+$/.test(value) || value.endsWith(" ")) {
+    return null;
+  }
+  return value;
 }
 
 function countSubarrayOccurrences(haystack, needle, stopAt) {
@@ -105,20 +161,21 @@ function countSubarrayOccurrences(haystack, needle, stopAt) {
 
 /**
  * Parses a bounded multipart body without reading the request stream again.
- * Pre-scans boundary occurrences to bound part count before invoking `formData()`.
+ * Pre-scans boundary occurrences using a canonicalized boundary value to bound
+ * part count before invoking `formData()`.
  * Returns `null` when the bytes are not valid form data or exceed `maxParts`.
  */
 export async function parseBoundedFormData(bytes, contentType, { maxParts = 20 } = {}) {
   const boundary = extractMultipartBoundary(contentType);
   if (!boundary) return null;
-  const boundaryBytes = new TextEncoder().encode(boundary);
+  const boundaryBytes = new TextEncoder().encode(`--${boundary}`);
   // Closing boundary adds one delimiter occurrence.
   if (countSubarrayOccurrences(bytes, boundaryBytes, maxParts + 2) > maxParts + 1) {
     return null;
   }
   try {
     return await new Response(bytes, {
-      headers: { "content-type": contentType },
+      headers: { "content-type": `multipart/form-data; boundary="${boundary}"` },
     }).formData();
   } catch {
     return null;

@@ -110,9 +110,10 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
     throw new Error("mops.lock hashes field must be a JSON object when present.");
   }
   const lockHashes = lock?.hashes ?? {};
-  const lockDeps = typeof lock?.deps === "object" && lock.deps !== null && !Array.isArray(lock.deps)
-    ? lock.deps
-    : {};
+  if (lock?.deps !== undefined && (typeof lock.deps !== "object" || lock.deps === null || Array.isArray(lock.deps))) {
+    throw new Error("mops.lock deps field must be a JSON object when present.");
+  }
+  const lockDeps = lock?.deps ?? {};
 
   const components = [];
   const seen = new Set();
@@ -147,11 +148,15 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
     components.push(component);
 
     const childMap = graph[key];
-    const children = typeof childMap === "object" && childMap !== null && !Array.isArray(childMap)
-      ? Object.entries(childMap)
-          .filter(([, version]) => typeof version === "string" && version.length > 0)
-          .map(([name, version]) => `${name.trim().toLowerCase()}@${version.trim()}`)
-      : [];
+    if (typeof childMap !== "object" || childMap === null || Array.isArray(childMap)) {
+      throw new Error(`mops.lock graph entry for ${key} must be a JSON object.`);
+    }
+    const children = Object.entries(childMap).map(([name, version]) => {
+      if (typeof version !== "string" || !version.trim()) {
+        throw new Error(`mops.lock graph entry for ${key} has an invalid version for ${name}.`);
+      }
+      return `${name.trim().toLowerCase()}@${version.trim()}`;
+    });
     rawDepsByRef.set(bomRef, children);
   }
 
@@ -165,8 +170,10 @@ export function buildBackendSbom(lockText, { timestamp = new Date().toISOString(
   }
 
   const rootDependsOn = Object.entries(lockDeps)
-    .filter(([, version]) => typeof version === "string" && version.length > 0)
     .map(([name, version]) => {
+      if (typeof version !== "string" || !version.trim()) {
+        throw new Error(`mops.lock deps entry for ${name} has an invalid version.`);
+      }
       const targetKey = `${name.trim().toLowerCase()}@${version.trim()}`;
       const resolved = refByNormalizedKey.get(targetKey);
       if (!resolved) {

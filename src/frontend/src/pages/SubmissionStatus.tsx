@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import { Breadcrumbs } from "@/components/layout/Breadcrumbs";
 import { Container } from "@/components/layout/Container";
@@ -54,6 +54,7 @@ function formatDate(value: string | null): string {
  */
 export default function SubmissionStatusPage() {
   const location = useLocation();
+  const navigate = useNavigate();
   const state = location.state as LocationState;
   const open = isIntakeOpen();
   const submittingRef = useRef(false);
@@ -71,8 +72,9 @@ export default function SubmissionStatusPage() {
   useEffect(() => {
     if (state?.reference) {
       setReference(state.reference);
+      navigate(location.pathname, { replace: true, state: null });
     }
-  }, [state?.reference]);
+  }, [location.pathname, navigate, state?.reference]);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();

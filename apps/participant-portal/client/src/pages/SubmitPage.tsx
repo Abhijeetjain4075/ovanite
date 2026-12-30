@@ -52,12 +52,24 @@ export default function SubmitPage() {
   const saveDraftMutateAsync = saveDraft.mutateAsync;
   const dataRef = useRef(data);
   const lastFailedSnapshotRef = useRef<SubmissionFormData | null>(null);
+  const lastSeenTermsVersionRef = useRef<string | null>(null);
   const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const successHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const autosaveTimerRef = useRef<number | undefined>(undefined);
   const redirectTimerRef = useRef<number | undefined>(undefined);
   const submittingRef = useRef(false);
   dataRef.current = data;
+
+  useEffect(() => {
+    const version = termsQuery.data?.version ?? null;
+    if (!version) return;
+    if (lastSeenTermsVersionRef.current !== null && lastSeenTermsVersionRef.current !== version) {
+      setAcceptance(emptyAcceptance);
+      setAcceptanceError(false);
+      setRequestError("Program terms were updated. Review the current version and re-confirm each declaration before submitting.");
+    }
+    lastSeenTermsVersionRef.current = version;
+  }, [termsQuery.data?.version]);
 
   useEffect(() => {
     return () => {

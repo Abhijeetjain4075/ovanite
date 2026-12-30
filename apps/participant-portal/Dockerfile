@@ -5,6 +5,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches ./patches
 RUN CI=1 pnpm install --frozen-lockfile
 COPY . .
+ENV NODE_ENV=production
 RUN pnpm build
 
 FROM node:22-bookworm-slim AS runtime

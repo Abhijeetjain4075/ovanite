@@ -435,7 +435,7 @@ describe("public applications and status", () => {
       body: validApplication(),
     });
     assert.equal(created.response.status, 201, JSON.stringify(created.data));
-    assert.match(created.data.reference, /^OVA-\d{4}-FSE-[A-Z2-9]{8}$/);
+    assert.match(created.data.reference, /^OVA-\d{4}-FSE-[A-Z2-9]{16}$/);
     assert.equal(created.data.status, "received");
 
     const duplicate = await call(env, "/api/careers/applications", {
@@ -445,7 +445,7 @@ describe("public applications and status", () => {
     });
     assert.equal(duplicate.response.status, 200);
     assert.equal(duplicate.data.status, "duplicate");
-    assert.equal(duplicate.data.reference, created.data.reference);
+    assert.equal(duplicate.data.reference, undefined);
   });
 
   it("accepts files, stores them privately, and shows status only to the matching reference and email", async () => {

@@ -264,11 +264,26 @@ export const ADMIN_PAGE_JS = `(() => {
     return { status: response.status, ok: response.ok, data };
   }
 
+  let renderEpoch = 0;
+
   function showLogin(message) {
+    renderEpoch += 1;
+    knownEmail = "";
+    sessionEmail.textContent = "";
+    submissionsRoot.textContent = "";
+    summary.textContent = "";
+    previewPanel.hidden = true;
+    const previewBody = byId("preview-body");
+    if (previewBody) previewBody.textContent = "";
+    const previewFrame = previewPanel.querySelector("iframe, img");
+    if (previewFrame && previewFrame.removeAttribute) previewFrame.removeAttribute("src");
+    loginEmail.value = "";
+    loginCode.value = "";
+    setMessage(appError, "");
     appView.hidden = true;
     loginView.hidden = false;
     setMessage(loginError, message || "");
-    byId("login-code").focus();
+    loginCode.focus();
   }
 
   function showApp(email) {
@@ -465,9 +480,11 @@ export const ADMIN_PAGE_JS = `(() => {
   }
 
   async function loadSubmissions() {
+    const epoch = renderEpoch;
     setMessage(appError, "");
     summary.textContent = "Loading…";
     const result = await api("/api/admin/submissions?limit=200");
+    if (epoch !== renderEpoch) return;
     if (result.status === 401) {
       showLogin("Your session ended. Sign in again.");
       return;
@@ -506,15 +523,18 @@ export const ADMIN_PAGE_JS = `(() => {
       setMessage(loginError, result.status === 429 ? "Too many attempts. Wait a few minutes and try again." : "That email or code is not valid.");
       return;
     }
+    loginCode.value = "";
     showApp((result.data && result.data.email) || email);
     await loadSubmissions();
   });
 
   byId("refresh-button").addEventListener("click", () => { void loadSubmissions(); });
   byId("logout-button").addEventListener("click", async () => {
-    await api("/api/admin/logout", { method: "POST", body: {} });
-    submissionsRoot.textContent = "";
-    previewPanel.hidden = true;
+    const result = await api("/api/admin/logout", { method: "POST", body: {} });
+    if (!result.ok && result.status !== 401) {
+      setMessage(appError, "Could not end session on server. Retry sign-out.");
+      return;
+    }
     showLogin("");
   });
   byId("preview-close").addEventListener("click", () => { previewPanel.hidden = true; });

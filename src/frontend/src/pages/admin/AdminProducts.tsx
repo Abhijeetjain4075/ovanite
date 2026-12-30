@@ -53,6 +53,9 @@ export default function AdminProducts() {
   const [confirmingId, setConfirmingId] = useState<bigint | null>(null);
   const [stateErrorId, setStateErrorId] = useState<bigint | null>(null);
   const [deleteErrorId, setDeleteErrorId] = useState<bigint | null>(null);
+  const [previewedDraftIds, setPreviewedDraftIds] = useState<Set<string>>(
+    () => new Set(),
+  );
 
   const products = data ?? [];
   const sorted = [...products].sort((a, b) => {
@@ -195,10 +198,16 @@ export default function AdminProducts() {
             {sorted.map((product, i) => {
               const isPublished = product.state === "published";
               const rawImageUrl = product.imageUrl?.trim() ?? "";
-              const imageUrl =
-                rawImageUrl && !productImageUrlError(rawImageUrl)
-                  ? rawImageUrl
-                  : null;
+              let imageUrl: string | null = null;
+              if (rawImageUrl && !productImageUrlError(rawImageUrl)) {
+                try {
+                  imageUrl = new URL(rawImageUrl).toString();
+                } catch {
+                  imageUrl = null;
+                }
+              }
+              const previewAllowed =
+                isPublished || previewedDraftIds.has(String(product.id));
               const link = safeProductLink(product.link);
               return (
                 <li
@@ -208,7 +217,7 @@ export default function AdminProducts() {
                 >
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div className="flex min-w-0 gap-4">
-                      {imageUrl ? (
+                      {imageUrl && previewAllowed ? (
                         <img
                           src={imageUrl}
                           alt={`${product.name} logo`}
@@ -220,6 +229,20 @@ export default function AdminProducts() {
                           }}
                           className="h-12 w-12 shrink-0 rounded-sm border border-border object-cover"
                         />
+                      ) : imageUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewedDraftIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(String(product.id));
+                              return next;
+                            })
+                          }
+                          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-sm border border-dashed border-border font-mono text-[10px] leading-tight text-muted-foreground transition-colors hover:border-primary hover:text-primary"
+                        >
+                          Preview
+                        </button>
                       ) : (
                         <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-sm border border-dashed border-border font-mono text-xs text-muted-foreground">
                           —

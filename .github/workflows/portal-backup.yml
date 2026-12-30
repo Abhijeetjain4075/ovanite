@@ -65,6 +65,7 @@ jobs:
     timeout-minutes: 30
     env:
       RAW_BACKUP_S3_PREFIX: ${{ vars.OVANITE_BACKUP_S3_PREFIX || 'ovanite-backups' }}
+      OVANITE_BACKUP_SSE_KMS_KEY_ID: ${{ vars.OVANITE_BACKUP_SSE_KMS_KEY_ID }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,9 +148,11 @@ jobs:
           node-version: 22
       - name: Export submissions and package them
         env:
+          INTAKE_API_ORIGIN: ${{ vars.OVANITE_INTAKE_URL }}
           INTAKE_ADMIN_TOKEN: ${{ secrets.INTAKE_ADMIN_TOKEN }}
         run: |
           set -euo pipefail
+          : "${INTAKE_API_ORIGIN:?Set repository variable OVANITE_INTAKE_URL before enabling intake backups}"
           umask 077
           stamp="$(date -u +%Y%m%dT%H%M%SZ)"
           outdir="$RUNNER_TEMP/intake-export"

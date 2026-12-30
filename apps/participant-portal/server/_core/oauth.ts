@@ -4,9 +4,13 @@ import { describeOperationalFailure } from "./redact";
 import { parse as parseCookieHeader } from "cookie";
 import type { Express, Request, Response } from "express";
 import * as db from "../db";
+import { CRON_OPEN_ID_PREFIX } from "../portal/access";
 import { getSessionCookieOptions } from "./cookies";
 import { ENV } from "./env";
 import { sdk } from "./sdk";
+
+const UNSAFE_PROFILE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
+const BASIC_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 function getQueryParam(req: Request, key: string): string | undefined {
   const value = req.query[key];
@@ -94,34 +98,41 @@ export function registerOAuthRoutes(app: Express) {
       const tokenResponse = await sdk.exchangeCodeForToken(code, state);
       const userInfo = await sdk.getUserInfo(tokenResponse.accessToken);
 
-      if (!userInfo.openId) {
-        res.status(400).json({ error: "openId missing from user info" });
+      if (
+        typeof userInfo.openId !== "string" ||
+        !userInfo.openId ||
+        userInfo.openId !== userInfo.openId.trim() ||
+        UNSAFE_PROFILE_CHARS.test(userInfo.openId)
+      ) {
+        res.status(400).json({ error: "openId missing or invalid in user info" });
         return;
       }
-      if (userInfo.openId.startsWith("cron:")) {
+      if (userInfo.openId.startsWith(CRON_OPEN_ID_PREFIX) || userInfo.openId.startsWith("cron:")) {
         res.status(403).json({ error: "Forbidden identity" });
         return;
       }
-      if (typeof (userInfo as { projectId?: unknown }).projectId === "string" &&
-          (userInfo as { projectId?: string }).projectId !== ENV.appId) {
+      const userProjectId = (userInfo as { projectId?: unknown }).projectId;
+      if (ENV.appId && (typeof userProjectId !== "string" || userProjectId !== ENV.appId)) {
         res.status(403).json({ error: "OAuth project mismatch" });
         return;
       }
+      const rawName = userInfo.name;
+      const rawEmail = userInfo.email;
       const loginMethod = userInfo.loginMethod ?? userInfo.platform ?? null;
       if (
         userInfo.openId.length > 64 ||
-        (userInfo.name && userInfo.name.length > 255) ||
-        (userInfo.email && userInfo.email.length > 320) ||
-        (loginMethod && loginMethod.length > 64)
+        (rawName !== undefined && rawName !== null && (typeof rawName !== "string" || rawName.length > 255 || UNSAFE_PROFILE_CHARS.test(rawName))) ||
+        (rawEmail !== undefined && rawEmail !== null && (typeof rawEmail !== "string" || rawEmail.length > 320 || UNSAFE_PROFILE_CHARS.test(rawEmail) || (rawEmail.length > 0 && !BASIC_EMAIL_PATTERN.test(rawEmail.trim())))) ||
+        (loginMethod !== null && (typeof loginMethod !== "string" || loginMethod.length > 64 || UNSAFE_PROFILE_CHARS.test(loginMethod)))
       ) {
-        res.status(400).json({ error: "User profile field exceeds allowed length" });
+        res.status(400).json({ error: "User profile field is invalid" });
         return;
       }
 
       await db.upsertUser({
         openId: userInfo.openId,
-        name: userInfo.name || null,
-        email: userInfo.email ?? null,
+        name: rawName || null,
+        email: rawEmail ? rawEmail.trim() : null,
         loginMethod,
         lastSignedIn: new Date(),
       });

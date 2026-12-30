@@ -16,12 +16,13 @@
  * Everything is written mode 0600 inside 0700 folders because submissions are
  * personal data; `intake-export/` is ignored by git and must never be served.
  */
-import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, parse as parsePath, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createSupabaseMirror } from "../src/mirror-supabase.js";
-import { DEFAULT_LIMITS, createZip, extractArchive } from "./archive.mjs";
+import { DEFAULT_LIMITS, createZip, extractArchive, sanitizeDisplayText } from "./archive.mjs";
 
 export const DEFAULT_ORIGIN = "https://ovanite-intake-gn5iks.freebuff.site";
 export const MIN_TOKEN_LENGTH = 32;
@@ -224,6 +225,72 @@ async function listAllSubmissions({
  *
  * `mirror` is injected so the whole walk is testable without a network.
  */
+const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+const SAFE_OBJECT_KEY_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function validateObjectKey(rawKey) {
+  const key = String(rawKey ?? "");
+  if (!key || key.length > 512 || key.startsWith("/") || key.includes("\\")) {
+    throw new Error("Refusing attachment with invalid objectKey.");
+  }
+  const parts = key.split("/");
+  if (parts.length < 2) {
+    throw new Error("Refusing attachment with unexpected objectKey layout.");
+  }
+  for (const part of parts) {
+    if (!part || part === "." || part === ".." || !SAFE_OBJECT_KEY_SEGMENT.test(part)) {
+      throw new Error("Refusing attachment with unsafe objectKey segment.");
+    }
+  }
+  return key;
+}
+
+function safeContentType(rawType) {
+  const cleaned = String(rawType ?? "").split(";", 1)[0].trim().toLowerCase();
+  if (/^(?:application|text|image)\/[a-z0-9][a-z0-9.+-]*$/.test(cleaned)) {
+    return cleaned;
+  }
+  return "application/octet-stream";
+}
+
+async function readResponseBytesBounded(response, maxBytes, label) {
+  const declared = Number(response.headers?.get?.("content-length") ?? "NaN");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error(`Attachment ${label} exceeds the ${maxBytes}-byte download limit.`);
+  }
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`Attachment ${label} exceeds the ${maxBytes}-byte download limit.`);
+    }
+    return bytes;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Attachment ${label} exceeds the ${maxBytes}-byte download limit.`);
+      }
+      chunks.push(new Uint8Array(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let pos = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return merged;
+}
+
 export async function syncMirror({
   origin = DEFAULT_ORIGIN,
   allowLocalHttp = false,
@@ -260,6 +327,9 @@ export async function syncMirror({
     if (page.length === 0) break;
     for (const row of page) {
       const reference = String(row.id ?? "");
+      if (!UUID_PATTERN.test(reference)) {
+        throw new Error(`Refusing submission with non-UUID reference "${sanitizeDisplayText(reference)}".`);
+      }
       const listing = await readJson(
         await fetcher(
           `${base}/api/files?submission=${encodeURIComponent(reference)}`,
@@ -272,29 +342,47 @@ export async function syncMirror({
       const objects = [];
       const rows = [];
       for (const file of files) {
+        const fileId = String(file.id ?? "");
+        if (!UUID_PATTERN.test(fileId)) {
+          throw new Error(`Refusing attachment with non-UUID id for ${reference}.`);
+        }
+        const objectKey = validateObjectKey(file.objectKey);
+        const contentType = safeContentType(file.contentType);
         const response = await fetcher(
-          `${base}/api/files/${encodeURIComponent(String(file.id))}`,
+          `${base}/api/files/${encodeURIComponent(fileId)}`,
           { headers: { authorization: `Bearer ${token}` }, cache: "no-store", redirect: "error" },
         );
         if (!response.ok) {
           throw new Error(
-            `Downloading ${file.name} of ${reference} failed with HTTP ${response.status}.`,
+            `Downloading ${sanitizeDisplayText(file.name)} of ${reference} failed with HTTP ${response.status}.`,
           );
         }
-        const bytes = new Uint8Array(await response.arrayBuffer());
+        const bytes = await readResponseBytesBounded(
+          response,
+          MAX_DOWNLOAD_BYTES,
+          sanitizeDisplayText(file.name ?? fileId),
+        );
+        const actualDigest = createHash("sha256").update(bytes).digest("hex");
+        const expectedDigest = String(file.digest ?? "").trim().toLowerCase();
+        if (expectedDigest && !/^[0-9a-f]{64}$/.test(expectedDigest)) {
+          throw new Error(`Attachment ${fileId} of ${reference} has a malformed digest.`);
+        }
+        if (expectedDigest && expectedDigest !== actualDigest) {
+          throw new Error(`Attachment ${fileId} of ${reference} failed SHA-256 verification.`);
+        }
         objects.push({
-          key: String(file.objectKey ?? ""),
+          key: objectKey,
           bytes,
-          contentType: file.contentType ?? "application/octet-stream",
+          contentType,
         });
         rows.push({
-          id: String(file.id),
+          id: fileId,
           submissionId: reference,
-          objectKey: String(file.objectKey ?? ""),
-          name: String(file.name ?? "attachment"),
-          size: Number(file.size ?? bytes.length),
-          contentType: String(file.contentType ?? "application/octet-stream"),
-          digest: String(file.digest ?? ""),
+          objectKey,
+          name: sanitizeDisplayText(file.name ?? "attachment"),
+          size: bytes.byteLength,
+          contentType,
+          digest: expectedDigest || actualDigest,
           createdAt: String(file.createdAt ?? row.created_at ?? row.createdAt),
           reviewStatus: file.reviewStatus ?? "pending",
           reviewedAt: file.reviewedAt ?? null,
@@ -338,12 +426,31 @@ export async function syncMirror({
   return totals;
 }
 
+async function assertNoSymlinkAncestors(targetDir) {
+  const absolute = resolve(targetDir);
+  const { root } = parsePath(absolute);
+  const relativeParts = absolute.slice(root.length).split(sep).filter(Boolean);
+  let current = root;
+  for (const part of relativeParts) {
+    current = join(current, part);
+    const info = await lstat(current).catch((error) =>
+      error?.code === "ENOENT" ? null : Promise.reject(error),
+    );
+    if (!info) break;
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error(`Refusing to write inside non-directory or symlink: "${current}".`);
+    }
+  }
+}
+
 async function writePrivateFile(path, data) {
-  const parent = dirname(path);
+  const parent = dirname(resolve(path));
+  await assertNoSymlinkAncestors(parent);
   await mkdir(parent, { recursive: true, mode: 0o700 });
-  const parentInfo = await lstat(parent);
-  if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink()) {
-    throw new Error(`Refusing to write inside non-directory or symlink: "${parent}".`);
+  await assertNoSymlinkAncestors(parent);
+  const resolvedParent = await realpath(parent);
+  if (resolvedParent !== parent) {
+    throw new Error(`Refusing to write through redirected directory: "${parent}".`);
   }
   const existing = await lstat(path).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error)));
   if (existing?.isSymbolicLink()) {
@@ -590,7 +697,7 @@ function printTable(rows) {
     return;
   }
   const cell = (value, width) =>
-    String(value ?? "").replace(/\s+/g, " ").slice(0, width);
+    sanitizeDisplayText(value).replace(/\s+/g, " ").slice(0, width);
   const files = (count) =>
     count === null || count === undefined ? "?" : String(count);
   console.log(

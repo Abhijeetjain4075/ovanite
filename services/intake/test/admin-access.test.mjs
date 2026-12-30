@@ -616,9 +616,9 @@ describe("admin access control on a live local intake server", () => {
         headers: options.method && options.method !== "GET" ? adminHeaders(B) : {},
       });
 
-    // Viewer: read-only, and never an owner-console session.
+    // Viewer: read-only, and never an owner-console session or candidate PII reader.
     assert.equal((await as(viewerCookie, "/api/admin/careers/overview")).status, 200);
-    assert.equal((await as(viewerCookie, "/api/admin/careers/applications")).status, 200);
+    assert.equal((await as(viewerCookie, "/api/admin/careers/applications")).status, 403);
     assert.equal((await as(viewerCookie, "/api/admin/careers/staff")).status, 403);
     assert.equal(
       (await as(viewerCookie, "/api/admin/careers/staff", {
@@ -636,6 +636,7 @@ describe("admin access control on a live local intake server", () => {
 
     // Editor: workflow only; no staff, audit, privacy, export, decisions or erasure.
     assert.equal((await as(editorCookie, "/api/admin/careers/overview")).status, 200);
+    assert.equal((await as(editorCookie, "/api/admin/careers/applications")).status, 200);
     assert.equal((await as(editorCookie, "/api/admin/careers/staff")).status, 403);
     assert.equal((await as(editorCookie, "/api/admin/careers/audit")).status, 403);
     assert.equal((await as(editorCookie, "/api/admin/careers/privacy")).status, 403);

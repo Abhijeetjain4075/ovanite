@@ -33,8 +33,8 @@ export function createRateLimiter(
     throw new Error("Rate limiter capacity must reserve one overflow bucket per surface.");
   }
 
-  const buckets = new Map<string, { ruleName: string; hits: number[] }>();
-  const overflowKeys = new Map<string, string>();
+  const perSurfaceCap = Math.max(2, Math.floor(maxTrackedKeys / Math.max(1, ruleEntries.length)));
+  const surfaces = new Map<string, { buckets: Map<string, number[]>; overflowKey: string; lastSweepAt: number }>();
 
   for (const [ruleName, rule] of ruleEntries) {
     if (!Number.isSafeInteger(rule.windowMs) || rule.windowMs <= 0 ||
@@ -42,15 +42,19 @@ export function createRateLimiter(
       throw new Error(`Invalid rate-limit rule: ${ruleName}`);
     }
     const overflowKey = `${ruleName}:\u0000overflow`;
-    overflowKeys.set(ruleName, overflowKey);
-    buckets.set(overflowKey, { ruleName, hits: [] });
+    const buckets = new Map<string, number[]>();
+    buckets.set(overflowKey, []);
+    surfaces.set(ruleName, { buckets, overflowKey, lastSweepAt: Number.NEGATIVE_INFINITY });
   }
 
-  // Sweep a fixed number of oldest buckets per overflow request. New keys
-  // are attacker-controlled, so a full-map scan here would turn the limiter
-  // itself into an O(capacity × window) CPU denial-of-service primitive.
-  function pruneStaleBuckets(at: number, budget = 128) {
-    const candidates: Array<[string, { ruleName: string; hits: number[] }]> = [];
+  // Sweep a fixed number of oldest buckets per overflow request. Inspect the
+  // newest hit (hits[hits.length - 1]) so an actively hammering bucket whose
+  // oldest hit expired is never mistakenly evicted and reset.
+  function pruneStaleBuckets(ruleName: string, rule: RateLimitRule, at: number, budget = 128) {
+    const surface = surfaces.get(ruleName);
+    if (!surface) return;
+    const { buckets, overflowKey } = surface;
+    const candidates: Array<[string, number[]]> = [];
     const iterator = buckets.entries();
     for (let scanned = 0; scanned < budget; scanned += 1) {
       const next = iterator.next();
@@ -58,61 +62,60 @@ export function createRateLimiter(
       candidates.push(next.value);
     }
 
-    for (const [bucketKey, bucket] of candidates) {
-      if (overflowKeys.get(bucket.ruleName) === bucketKey) {
+    const cutoff = at - rule.windowMs;
+    for (const [bucketKey, hits] of candidates) {
+      if (bucketKey === overflowKey) {
         buckets.delete(bucketKey);
-        buckets.set(bucketKey, bucket);
+        buckets.set(bucketKey, hits);
         continue;
       }
-      const rule = rules[bucket.ruleName];
-      const oldestHit = bucket.hits[0];
-      if (!rule || oldestHit === undefined || oldestHit <= at - rule.windowMs) {
+      const newestHit = hits[hits.length - 1];
+      if (newestHit === undefined || newestHit <= cutoff) {
         buckets.delete(bucketKey);
       } else {
-        // Rotate active buckets so later bounded sweeps make forward progress.
         buckets.delete(bucketKey);
-        buckets.set(bucketKey, bucket);
+        buckets.set(bucketKey, hits);
       }
     }
   }
 
-  function remember(bucketKey: string, ruleName: string, hits: number[]) {
+  function remember(buckets: Map<string, number[]>, bucketKey: string, hits: number[]) {
     if (buckets.has(bucketKey)) buckets.delete(bucketKey);
-    if (buckets.size >= maxTrackedKeys) {
+    if (buckets.size >= perSurfaceCap) {
       throw new Error("Rate limiter capacity invariant violated.");
     }
-    buckets.set(bucketKey, { ruleName, hits });
+    buckets.set(bucketKey, hits);
   }
 
-  let lastSweepAt = Number.NEGATIVE_INFINITY;
   const SWEEP_INTERVAL_MS = 60_000;
 
   return {
     check(key: string, ruleName: string, at: number = performance.now()): RateLimitDecision {
       const rule = rules[ruleName];
-      if (!rule) throw new Error(`Unknown rate-limit rule: ${ruleName}`);
+      const surface = surfaces.get(ruleName);
+      if (!rule || !surface) throw new Error(`Unknown rate-limit rule: ${ruleName}`);
       if (!Number.isFinite(at)) throw new Error("Rate-limit clock value must be finite.");
 
-      if (at - lastSweepAt >= SWEEP_INTERVAL_MS) {
-        lastSweepAt = at;
-        pruneStaleBuckets(at);
+      if (at - surface.lastSweepAt >= SWEEP_INTERVAL_MS) {
+        surface.lastSweepAt = at;
+        pruneStaleBuckets(ruleName, rule, at);
       }
 
-      const requestedKey = JSON.stringify([ruleName, key]);
-      if (!buckets.has(requestedKey) && buckets.size >= maxTrackedKeys) {
-        pruneStaleBuckets(at);
+      const { buckets, overflowKey } = surface;
+      if (!buckets.has(key) && buckets.size >= perSurfaceCap) {
+        pruneStaleBuckets(ruleName, rule, at);
       }
-      const bucketKey = buckets.has(requestedKey) || buckets.size < maxTrackedKeys
-        ? requestedKey
-        : overflowKeys.get(ruleName)!;
+      const bucketKey = buckets.has(key) || buckets.size < perSurfaceCap
+        ? key
+        : overflowKey;
       const windowStart = at - rule.windowMs;
-      const previous = buckets.get(bucketKey)?.hits ?? [];
+      const previous = buckets.get(bucketKey) ?? [];
       const hits = previous.filter(timestamp => timestamp > windowStart);
 
       if (hits.length >= rule.max) {
         const oldest = hits[0] ?? at;
         const waitMs = oldest + rule.windowMs - at;
-        remember(bucketKey, ruleName, hits);
+        remember(buckets, bucketKey, hits);
         return {
           allowed: false,
           retryAfterSeconds: Math.max(1, Math.ceil(waitMs / 1000)),
@@ -121,7 +124,7 @@ export function createRateLimiter(
       }
 
       hits.push(at);
-      remember(bucketKey, ruleName, hits);
+      remember(buckets, bucketKey, hits);
       return {
         allowed: true,
         retryAfterSeconds: 0,
@@ -130,10 +133,10 @@ export function createRateLimiter(
     },
 
     reset() {
-      lastSweepAt = Number.NEGATIVE_INFINITY;
-      buckets.clear();
-      for (const [ruleName, overflowKey] of overflowKeys) {
-        buckets.set(overflowKey, { ruleName, hits: [] });
+      for (const surface of surfaces.values()) {
+        surface.lastSweepAt = Number.NEGATIVE_INFINITY;
+        surface.buckets.clear();
+        surface.buckets.set(surface.overflowKey, []);
       }
     },
   };
@@ -153,17 +156,23 @@ function normalizeRequestPath(path: string): string {
 
 /**
  * Classify every API route consistently with Express's default
- * case-insensitive routing. Only the cheap liveness endpoint bypasses
- * limits; readiness and similarly prefixed paths remain rate-limited.
+ * case-insensitive routing. Only GET/HEAD on the cheap liveness endpoint
+ * bypass limits; readiness and similarly prefixed paths remain rate-limited.
  */
 export function rateLimitClass(method: string, path: string): RateLimitClass | null {
   const normalizedPath = normalizeRequestPath(path);
+  const normalizedMethod = method.toUpperCase();
   if (normalizedPath === "/manus-storage" || normalizedPath.startsWith("/manus-storage/")) {
     return "read";
   }
-  if (!normalizedPath.startsWith("/api/")) return null;
+  if (normalizedPath !== "/api" && !normalizedPath.startsWith("/api/")) return null;
 
-  if (normalizedPath === "/api/health/live" || normalizedPath === "/api/health/live/") return null;
+  if (
+    (normalizedMethod === "GET" || normalizedMethod === "HEAD") &&
+    (normalizedPath === "/api/health/live" || normalizedPath === "/api/health/live/")
+  ) {
+    return null;
+  }
 
   if (normalizedPath === "/api/assessment/callback" ||
       normalizedPath.startsWith("/api/assessment/callback/")) {
@@ -178,7 +187,6 @@ export function rateLimitClass(method: string, path: string): RateLimitClass | n
     return "auth";
   }
 
-  const normalizedMethod = method.toUpperCase();
   if (normalizedMethod === "GET" || normalizedMethod === "HEAD" || normalizedMethod === "OPTIONS") {
     return "read";
   }
@@ -207,10 +215,49 @@ export const DEFAULT_RATE_LIMITS: Record<RateLimitClass, RateLimitRule> = {
   write: { windowMs: 60_000, max: 120 },
 };
 
+function expandIpv6(address: string): string[] | null {
+  let raw = address.toLowerCase();
+  const mappedMatch = raw.match(/^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (mappedMatch) {
+    const octets = mappedMatch.slice(2).map(Number);
+    if (octets.some(o => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    raw = `${mappedMatch[1]}${hi}:${lo}`;
+  }
+  const halves = raw.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (groups.length !== 8 || groups.some(g => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map(g => g.padStart(4, "0"));
+}
+
+export function normalizeClientAddress(raw: string): string {
+  const cleaned = raw.trim().replace(/^\[|\]$/g, "").split("%", 1)[0] ?? "";
+  if (!cleaned) return "unknown";
+  if (!cleaned.includes(":")) return cleaned;
+  const groups = expandIpv6(cleaned);
+  if (!groups) return "unknown";
+  // Unwrap IPv4-mapped IPv6 addresses so ::ffff:192.0.2.1 shares a bucket with 192.0.2.1.
+  if (
+    groups[0] === "0000" && groups[1] === "0000" && groups[2] === "0000" &&
+    groups[3] === "0000" && groups[4] === "0000" && groups[5] === "ffff"
+  ) {
+    const hi = parseInt(groups[6], 16);
+    const lo = parseInt(groups[7], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return `${groups.slice(0, 4).join(":")}::/64`;
+}
+
 export function clientKey(req: Request): string {
   // Express's req.ip observes only proxies selected by the explicit trust
   // configuration. Never parse X-Forwarded-For directly.
-  return req.ip || req.socket?.remoteAddress || "unknown";
+  return normalizeClientAddress(req.ip || req.socket?.remoteAddress || "");
 }
 
 export function createRateLimitMiddleware(

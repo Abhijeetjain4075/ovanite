@@ -120,13 +120,13 @@ export const TRANSITION_PERMISSIONS = {
   decision_pending: "application:transition",
   hold: "application:transition",
   declined: "application:decision",
-  withdrawn: "application:transition",
+  withdrawn: "application:decision",
   offer: "application:decision",
   offer_accepted: "application:decision",
   offer_declined: "application:decision",
   onboarding_in_progress: "application:decision",
   joined: "application:decision",
-  closed: "application:transition",
+  closed: "application:decision",
 };
 
 export const STAGE_LABELS = {

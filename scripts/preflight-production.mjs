@@ -141,28 +141,47 @@ function hasSufficientSecretEntropy(secret) {
 
 function hasTlsDatabaseParam(databaseUrl) {
   const params = databaseUrl.searchParams;
-  const sslAccept = (params.get("sslaccept") ?? "").toLowerCase();
+  const sslAcceptValues = params.getAll("sslaccept").map(v => v.trim().toLowerCase());
+  const sslModeValues = [...params.getAll("ssl-mode"), ...params.getAll("sslmode")].map(v => v.trim().toLowerCase());
+  const sslValues = params.getAll("ssl").map(v => v.trim());
+
+  if (sslAcceptValues.length > 1 || sslModeValues.length > 1 || sslValues.length > 1) {
+    return false;
+  }
+
+  const sslAccept = sslAcceptValues[0] ?? "";
   if (sslAccept && sslAccept !== "strict") return false;
-  const sslMode = (params.get("ssl-mode") ?? params.get("sslmode") ?? "").toLowerCase();
-  if (sslMode === "disabled" || sslMode === "disable" || sslMode === "preferred") return false;
-  if (["required", "require", "verify_ca", "verify_identity", "verify-full"].includes(sslMode)) return true;
-  const ssl = (params.get("ssl") ?? "").trim();
-  const sslLower = ssl.toLowerCase();
-  if (sslLower === "false" || sslLower === "0" || sslLower === "disabled") return false;
-  if (ssl.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(ssl);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-      for (const [key, val] of Object.entries(parsed)) {
-        if (key.toLowerCase() === "rejectunauthorized" && val === false) return false;
+
+  const sslMode = sslModeValues[0] ?? "";
+  const validSslMode = sslMode === "required" || sslMode === "require" || sslMode === "verify_identity" || sslMode === "verify-full";
+  if (sslMode && !validSslMode) return false;
+
+  let validSsl = false;
+  if (sslValues.length === 1) {
+    const ssl = sslValues[0];
+    const sslLower = ssl.toLowerCase();
+    if (sslLower === "false" || sslLower === "0" || sslLower === "disabled" || sslLower === "") {
+      return false;
+    }
+    if (ssl.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(ssl);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+        for (const [key, val] of Object.entries(parsed)) {
+          if (key.toLowerCase() === "rejectunauthorized" && val !== true) return false;
+        }
+        validSsl = true;
+      } catch {
+        return false;
       }
-      return true;
-    } catch {
+    } else if (sslLower === "true" || sslLower === "1" || sslLower === "required") {
+      validSsl = true;
+    } else {
       return false;
     }
   }
-  if (sslLower === "true" || sslLower === "1" || sslLower === "required") return true;
-  return sslAccept === "strict";
+
+  return validSsl || validSslMode || sslAccept === "strict";
 }
 
 function isCanonicalPrincipal(value) {
@@ -182,7 +201,19 @@ function checkFrontendRuntimeConfig() {
     fail(id, describe(error));
     return;
   }
-  const problems = findDeployabilityProblems(config);
+  const problems = [...findDeployabilityProblems(config)];
+  for (const field of ["backend_host", "ii_derivation_origin", "storage_gateway_url", "intake_api_origin"]) {
+    const raw = config[field];
+    if (typeof raw !== "string" || !raw || raw === "undefined") continue;
+    try {
+      const parsed = new URL(raw);
+      if (isPlaceholderHost(parsed.hostname)) {
+        problems.push(`${field} must not target localhost, a private IP, or a placeholder host`);
+      }
+    } catch {
+      // Handled by findDeployabilityProblems.
+    }
+  }
   if (problems.length > 0) {
     fail(id, problems.join(" | "));
   } else {
@@ -244,6 +275,10 @@ async function checkOwnerPrincipal() {
   }
   if (!isCanonicalPrincipal(principal)) {
     fail(id, `ownerPrincipalText is not a canonical IC principal: ${principal}`);
+    return;
+  }
+  if (principal === "aaaaa-aa" || principal === "2vxsx-fae") {
+    fail(id, `ownerPrincipalText must not be the reserved IC pseudo-principal ${principal}.`);
     return;
   }
   if (envPrincipal && envPrincipal !== principal) {
@@ -336,7 +371,7 @@ function checkPortalRuntimeConfig() {
   if (!metricsToken) {
     warn(`${id}.metrics`, "METRICS_TOKEN is unset; /api/metrics stays disabled (404).");
   } else if (!hasSufficientSecretEntropy(metricsToken)) {
-    warn(`${id}.metrics`, "METRICS_TOKEN is short or low-entropy; generate at least 32 random characters.");
+    fail(`${id}.metrics`, "METRICS_TOKEN is short or low-entropy; generate at least 32 random characters.");
   }
 
   const assessmentVars = [

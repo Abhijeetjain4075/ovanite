@@ -33,10 +33,12 @@ const TAR_BLOCK = 512;
 
 const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 
+const UNSAFE_NAME_CHARS = /[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/;
+
 /** One path segment list, or `null` when the name would escape the destination. */
 export function safeEntryPath(name) {
   if (typeof name !== "string") return null;
-  if (name.includes("\0")) return null;
+  if (UNSAFE_NAME_CHARS.test(name)) return null;
   const normalised = name.replace(/\\/g, "/");
   if (normalised.startsWith("/")) return null;
   if (/^[A-Za-z]:/.test(normalised)) return null;
@@ -44,12 +46,21 @@ export function safeEntryPath(name) {
   for (const part of normalised.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") return null;
+    if (part.includes(":")) return null;
+    if (/[<>:"|?*]/.test(part)) return null;
     if (/[. ]$/.test(part)) return null;
     if (WINDOWS_RESERVED_NAME.test(part)) return null;
     parts.push(part);
   }
   if (parts.length === 0) return null;
   return parts.join("/");
+}
+
+export function sanitizeDisplayText(value) {
+  return String(value ?? "").replace(
+    /[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g,
+    "",
+  );
 }
 
 function assertWithinLimits(entries, limits) {
@@ -310,13 +321,18 @@ function tarChecksum(header) {
  * length counts its own digits. A malformed record is refused rather than
  * guessed at, because guessing here means writing a file at the wrong path.
  */
-export function parsePaxRecords(data, label = "pax header") {
+const MAX_PAX_KEYS = 128;
+const MAX_TAR_META_BYTES = 64 * 1024;
+const MAX_TOTAL_TAR_META_BYTES = 4 * 1024 * 1024;
+const MAX_TAR_NOTICES = 200;
+
+export function parsePaxRecords(data, label = "pax header", maxKeys = MAX_PAX_KEYS) {
   const records = new Map();
   let offset = 0;
   while (offset < data.length) {
     if (data.subarray(offset).every((byte) => byte === 0)) break; // block padding
     const space = data.indexOf(0x20, offset);
-    const malformed = () => new Error(`"${label}" has an unreadable pax record.`);
+    const malformed = () => new Error(`"${sanitizeDisplayText(label)}" has an unreadable pax record.`);
     if (space <= offset) throw malformed();
     const lengthText = data.toString("utf8", offset, space);
     if (!/^\d+$/.test(lengthText)) throw malformed();
@@ -329,7 +345,11 @@ export function parsePaxRecords(data, label = "pax header") {
     if (record.endsWith("\n")) record = record.slice(0, -1);
     const equals = record.indexOf("=");
     if (equals <= 0) throw malformed();
-    records.set(record.slice(0, equals), record.slice(equals + 1));
+    const key = record.slice(0, equals);
+    if (!records.has(key) && records.size >= maxKeys) {
+      throw new Error(`"${sanitizeDisplayText(label)}" has too many PAX header keys.`);
+    }
+    records.set(key, record.slice(equals + 1));
     offset += length;
   }
   return records;
@@ -358,8 +378,19 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
   const globalPax = new Map();
   let pending = { path: null, linkPath: null, size: null };
   let total = 0;
+  let totalMetaBytes = 0;
   let offset = 0;
   let zeroBlocks = 0;
+
+  const pushNotice = (path, reason) => {
+    if (notices.length >= MAX_TAR_NOTICES) {
+      throw new Error("That tar archive generated too many skipped-entry notices.");
+    }
+    notices.push({
+      path: sanitizeDisplayText(path).slice(0, 512),
+      reason: sanitizeDisplayText(reason).slice(0, 256),
+    });
+  };
 
   const resetPending = () => {
     pending = { path: null, linkPath: null, size: null };
@@ -400,7 +431,7 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
     const typeflag = String.fromCharCode(header[156] || 0);
     const headerSize = parseTarNumber(header, 124, 12);
     if (!Number.isFinite(headerSize) || headerSize < 0) {
-      throw new Error(`"${headerName}" declares a size that cannot be read.`);
+      throw new Error(`"${sanitizeDisplayText(headerName)}" declares a size that cannot be read.`);
     }
 
     const isFile = typeflag === "0" || typeflag === "\0" || typeflag === "7";
@@ -416,7 +447,7 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
     const dataEnd = dataStart + size;
     if (!Number.isSafeInteger(size) || dataEnd > buffer.length) {
       throw new Error(
-        `"${pending.path ?? globalPath ?? headerName}" is larger than the archive holds.`,
+        `"${sanitizeDisplayText(pending.path ?? globalPath ?? headerName)}" is larger than the archive holds.`,
       );
     }
     offset = dataStart + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
@@ -425,17 +456,14 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
       pending.path ?? globalPath ?? (prefix ? `${prefix}/${headerName}` : headerName);
     const effectiveLinkPath = pending.linkPath ?? globalLinkPath;
 
-    const MAX_TAR_META_BYTES = 1024 * 1024;
     if (typeflag === "L" || typeflag === "K") {
-      if (size > Math.min(MAX_TAR_META_BYTES, limits.maxEntryBytes)) {
-        throw new Error(`"${effectiveName}" metadata exceeds the safety limit.`);
+      totalMetaBytes += size;
+      if (size > Math.min(MAX_TAR_META_BYTES, limits.maxEntryBytes) || totalMetaBytes > MAX_TOTAL_TAR_META_BYTES) {
+        throw new Error(`"${sanitizeDisplayText(effectiveName)}" metadata exceeds the safety limit.`);
       }
       const value = readTarString(buffer, dataStart, size);
       if (!value) {
-        notices.push({
-          path: effectiveName,
-          reason: "an empty long-name header was ignored",
-        });
+        pushNotice(effectiveName, "an empty long-name header was ignored");
         continue;
       }
       if (typeflag === "L") pending.path = value;
@@ -444,20 +472,19 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
     }
 
     if (typeflag === "x" || typeflag === "g") {
-      if (size > Math.min(MAX_TAR_META_BYTES, limits.maxEntryBytes)) {
-        throw new Error(`"${effectiveName}" metadata exceeds the safety limit.`);
+      totalMetaBytes += size;
+      if (size > Math.min(MAX_TAR_META_BYTES, limits.maxEntryBytes) || totalMetaBytes > MAX_TOTAL_TAR_META_BYTES) {
+        throw new Error(`"${sanitizeDisplayText(effectiveName)}" metadata exceeds the safety limit.`);
       }
       const records = parsePaxRecords(
         buffer.subarray(dataStart, dataEnd),
         effectiveName,
+        MAX_PAX_KEYS,
       );
-      if (records.size > 128) {
-        throw new Error(`"${effectiveName}" has too many PAX header keys.`);
-      }
       for (const key of records.keys()) {
         if (key.startsWith("GNU.sparse")) {
           throw new Error(
-            `"${effectiveName}" is a sparse file, which cannot be extracted faithfully.`,
+            `"${sanitizeDisplayText(effectiveName)}" is a sparse file, which cannot be extracted faithfully.`,
           );
         }
       }
@@ -466,27 +493,30 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
       }
       if (typeflag === "g") {
         for (const [key, value] of records) {
-          if (!globalPax.has(key) && globalPax.size >= 128) {
-            throw new Error(`"${effectiveName}" exceeds global PAX key limit.`);
+          if (!globalPax.has(key) && globalPax.size >= MAX_PAX_KEYS) {
+            throw new Error(`"${sanitizeDisplayText(effectiveName)}" exceeds global PAX key limit.`);
           }
           globalPax.set(key, value);
         }
         continue;
       }
-      const merged = new Map([...globalPax, ...records]);
-      if (merged.has("path")) pending.path = merged.get("path");
-      if (merged.has("linkpath")) pending.linkPath = merged.get("linkpath");
-      if (merged.has("size")) {
-        pending.size = parseStrictPaxSize(merged.get("size"), effectiveName);
+      if (records.has("path")) pending.path = records.get("path");
+      else if (globalPath !== null && pending.path === null) pending.path = globalPath;
+      if (records.has("linkpath")) pending.linkPath = records.get("linkpath");
+      else if (globalLinkPath !== null && pending.linkPath === null) pending.linkPath = globalLinkPath;
+      if (records.has("size")) {
+        pending.size = parseStrictPaxSize(records.get("size"), effectiveName);
+      } else if (globalSize !== null && pending.size === null) {
+        pending.size = globalSize;
       }
       continue;
     }
 
     if (typeflag === "1" || typeflag === "2") {
       const kind = typeflag === "1" ? "hard link" : "symbolic link";
-      const target = effectiveLinkPath ? ` to "${effectiveLinkPath}"` : "";
+      const target = effectiveLinkPath ? ` to "${sanitizeDisplayText(effectiveLinkPath)}"` : "";
       throw new Error(
-        `"${effectiveName}" is a link (${kind}${target}), which is never extracted.`,
+        `"${sanitizeDisplayText(effectiveName)}" is a link (${kind}${target}), which is never extracted.`,
       );
     }
 
@@ -497,21 +527,20 @@ export function extractTar(buffer, limits = DEFAULT_LIMITS, notices = []) {
 
     if (typeflag === "S") {
       throw new Error(
-        `"${effectiveName}" is a sparse file, which cannot be extracted faithfully.`,
+        `"${sanitizeDisplayText(effectiveName)}" is a sparse file, which cannot be extracted faithfully.`,
       );
     }
     if (REFUSED_TAR_TYPES.has(typeflag)) {
       throw new Error(
-        `"${effectiveName}" is a GNU incremental entry, which is not supported.`,
+        `"${sanitizeDisplayText(effectiveName)}" is a GNU incremental entry, which is not supported.`,
       );
     }
     if (!isFile) {
-      notices.push({
-        path: effectiveName,
-        reason:
-          SKIPPED_TAR_TYPES.get(typeflag) ??
+      pushNotice(
+        effectiveName,
+        SKIPPED_TAR_TYPES.get(typeflag) ??
           `an entry of type "${typeflag}" is not a file`,
-      });
+      );
       resetPending();
       continue;
     }

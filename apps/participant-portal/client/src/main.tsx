@@ -61,9 +61,9 @@ const trpcClient = trpc.createClient({
       url: "/api/trpc",
       transformer: superjson,
       headers() {
-        // Preview auto-login fallback is restricted to development builds only;
+        // Preview auto-login fallback requires an explicit opt-in dev flag;
         // production relies exclusively on HttpOnly session cookies.
-        if (!import.meta.env.DEV) return {};
+        if (!import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEV_BEARER_FALLBACK !== "true") return {};
         try {
           const raw = sessionStorage.getItem("manus-cookie");
           if (raw) {

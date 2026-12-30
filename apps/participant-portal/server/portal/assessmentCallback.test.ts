@@ -89,10 +89,28 @@ describe("assessment callback contract", () => {
       report: { ...validReport, summary: { ...validReport.summary, totalFindings: 1, high: 1, vulnerabilities: 1, gateStatus: "blocked" }, findings: [finding] },
     }).success).toBe(true);
 
-    expect(assessmentCallbackSchema.safeParse({
+    const insecureRefParsed = assessmentCallbackSchema.safeParse({
       ...validCallback,
-      report: { ...validReport, findings: [{ ...finding, referenceUrl: "http://example.com/advisory" }] },
-    }).success).toBe(false);
+      report: { ...validReport, summary: { ...validReport.summary, totalFindings: 1, high: 1, vulnerabilities: 1, gateStatus: "blocked" }, findings: [{ ...finding, referenceUrl: "http://example.com/advisory" }] },
+    });
+    expect(insecureRefParsed.success).toBe(true);
+    if (insecureRefParsed.success) {
+      expect(insecureRefParsed.data.report?.findings[0]?.referenceUrl).toBeUndefined();
+    }
+
+    const sanitizedParsed = assessmentCallbackSchema.safeParse({
+      ...validCallback,
+      report: {
+        ...validReport,
+        summary: { ...validReport.summary, totalFindings: 1, high: 1, vulnerabilities: 1, gateStatus: "blocked" },
+        findings: [{ ...finding, title: "Bad\u202e\u0000Title", message: "x".repeat(2000) }],
+      },
+    });
+    expect(sanitizedParsed.success).toBe(true);
+    if (sanitizedParsed.success) {
+      expect(sanitizedParsed.data.report?.findings[0]?.title).toBe("BadTitle");
+      expect(sanitizedParsed.data.report?.findings[0]?.message.length).toBe(1500);
+    }
 
     expect(assessmentCallbackSchema.safeParse({
       ...validCallback,

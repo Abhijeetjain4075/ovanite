@@ -52,6 +52,35 @@ import { ensureSchema } from "./schema.js";
 import { createD1Store } from "./store-d1.js";
 
 const DEFAULT_ALLOWED_ORIGINS = ["https://ovanite.vercel.app"];
+const HEALTHZ_CACHE_TTL_MS = 60_000;
+let healthzCache = { expiresAt: 0, mirrorState: "not_configured" };
+let healthzInFlight = null;
+
+async function cachedHealthz(store, mirror) {
+  const now = Date.now();
+  if (healthzCache.expiresAt > now) {
+    return healthzCache.mirrorState;
+  }
+  if (!healthzInFlight) {
+    healthzInFlight = (async () => {
+      await store.ping();
+      let mirrorState = "not_configured";
+      if (mirror) {
+        try {
+          await mirror.ping();
+          mirrorState = "ok";
+        } catch {
+          mirrorState = "unavailable";
+        }
+      }
+      healthzCache = { expiresAt: Date.now() + HEALTHZ_CACHE_TTL_MS, mirrorState };
+      return mirrorState;
+    })().finally(() => {
+      healthzInFlight = null;
+    });
+  }
+  return healthzInFlight;
+}
 
 function allowedOrigins(env) {
   const configured = (env.ALLOWED_ORIGINS ?? "")
@@ -344,7 +373,9 @@ export default {
     }
 
     const rateSalt = resolveRateSalt(env);
+    const trustCfConnectingIp = String(env.TRUST_CF_CONNECTING_IP ?? "1").trim() !== "0";
     const trustForwardedFor = String(env.TRUST_X_FORWARDED_FOR ?? "").trim() === "1";
+    const forwardedHops = Math.max(1, Math.trunc(Number(env.TRUST_X_FORWARDED_FOR_HOPS) || 1));
     const trimmedToken =
       typeof env.INTAKE_ADMIN_TOKEN === "string"
         ? env.INTAKE_ADMIN_TOKEN.trim()
@@ -357,7 +388,9 @@ export default {
       storeName: "d1",
       token: trimmedToken,
       rateSalt,
+      trustCfConnectingIp,
       trustForwardedFor,
+      forwardedHops,
       now: Date.now(),
       requestId,
       // Only present when the runtime can keep the isolate alive after the
@@ -379,7 +412,9 @@ export default {
       attachments,
       now: Date.now(),
       rateSalt,
+      trustCfConnectingIp,
       trustForwardedFor,
+      forwardedHops,
       allowedOrigins: allowlist,
       requestId,
     };
@@ -389,19 +424,13 @@ export default {
       await ensureRecruitmentSchema(env.DB);
 
       if (url.pathname === "/healthz") {
-        await store.ping();
-        // The mirror is pinged too, so a daily health check keeps the free-plan
-        // project from being paused for inactivity. A missing mirror is
-        // reported, not hidden, and does not make the service unhealthy.
-        let mirrorState = "not_configured";
-        if (mirror) {
-          try {
-            await mirror.ping();
-            mirrorState = "ok";
-          } catch {
-            mirrorState = "unavailable";
-          }
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return Response.json(
+            { ok: false, error: "method_not_allowed" },
+            { status: 405, headers: { ...cors, ...SECURITY_HEADERS, allow: "GET, HEAD" } },
+          );
         }
+        const mirrorState = await cachedHealthz(store, mirror);
         return Response.json(
           { ok: true, store: "d1", mirror: mirrorState },
           { headers: { ...cors, ...SECURITY_HEADERS } },
@@ -481,7 +510,9 @@ export default {
           store,
           now: Date.now(),
           rateSalt,
+          trustCfConnectingIp,
           trustForwardedFor,
+          forwardedHops,
           allowedOrigins: allowlist,
           requestId,
         });
@@ -511,7 +542,9 @@ export default {
                 mirror,
                 now: Date.now(),
                 rateSalt,
+                trustCfConnectingIp,
                 trustForwardedFor,
+                forwardedHops,
                 allowedOrigins: allowlist,
                 requestId,
                 waitUntil: operatorDeps.waitUntil,

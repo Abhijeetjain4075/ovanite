@@ -134,7 +134,9 @@ export async function resolveAdminAuth(env = {}) {
 
 function requestAddress(request, deps) {
   return clientAddressFrom(request, {
+    trustCfConnectingIp: deps?.trustCfConnectingIp === true,
     trustForwardedFor: deps?.trustForwardedFor === true,
+    forwardedHops: deps?.forwardedHops,
   });
 }
 
@@ -143,6 +145,12 @@ async function clientKey(request, deps, scope) {
     `${deps.rateSalt ?? "ovanite-intake"}:${scope}:${requestAddress(request, deps)}`,
   );
   return fingerprint;
+}
+
+const GLOBAL_LOGIN_LIMIT = { windowMs: 15 * 60 * 1000, max: 30 };
+
+async function totpSecretFingerprint(secret) {
+  return (await sha256Hex(`totp-fp:${String(secret ?? "")}`)).slice(0, 32);
 }
 
 function requireAdminOrigin(request) {
@@ -201,6 +209,13 @@ async function authorizeAdmin(request, deps) {
   ) {
     return json(401, { ok: false, error: "unauthorized" });
   }
+  if (typeof deps.store.getAdminState === "function") {
+    const storedFp = await deps.store.getAdminState("totp_secret_fp");
+    const currentFp = await totpSecretFingerprint(deps.adminAuth.totpSecret);
+    if (storedFp && !(await constantTimeEqual(storedFp, currentFp))) {
+      return json(401, { ok: false, error: "unauthorized" });
+    }
+  }
   return null;
 }
 
@@ -231,9 +246,11 @@ export async function handleAdminLogin(request, deps) {
     Math.floor(now / LOGIN_LIMIT.windowMs) * LOGIN_LIMIT.windowMs;
   const key = await clientKey(request, deps, "admin-login");
   const bucket = `${key}:${windowStart}`;
-  // Reserve a slot atomically before checking the credentials, so concurrent
-  // guesses cannot all pass the check before any failure is counted. The slot
-  // is released only when the login succeeds.
+  const globalWindowStart =
+    Math.floor(now / GLOBAL_LOGIN_LIMIT.windowMs) * GLOBAL_LOGIN_LIMIT.windowMs;
+  const globalBucket = `admin-login-global:${globalWindowStart}`;
+  // Reserve both per-IP and global owner-account slots atomically before
+  // checking credentials so distributed guessing cannot bypass the limit.
   const reservation = await reserveRateSlot(
     deps.store,
     bucket,
@@ -251,9 +268,28 @@ export async function handleAdminLogin(request, deps) {
       },
     );
   }
+  const globalReservation = await reserveRateSlot(
+    deps.store,
+    globalBucket,
+    globalWindowStart,
+    GLOBAL_LOGIN_LIMIT.max,
+  );
+  if (!globalReservation.allowed) {
+    await releaseRateSlot(deps.store, bucket, reservation);
+    return json(
+      429,
+      { ok: false, error: "rate_limited" },
+      {
+        "retry-after": String(
+          retryAfterSeconds(globalWindowStart, GLOBAL_LOGIN_LIMIT.windowMs, now),
+        ),
+      },
+    );
+  }
 
   const failed = async () => {
     await recordRateFailure(deps.store, bucket, windowStart, reservation);
+    await recordRateFailure(deps.store, globalBucket, globalWindowStart, globalReservation);
     console.warn(
       JSON.stringify({
         level: "warn",
@@ -298,6 +334,12 @@ export async function handleAdminLogin(request, deps) {
   if (typeof deps.store.createAdminSession !== "function") {
     return json(503, { ok: false, error: "unavailable" });
   }
+  if (typeof deps.store.setAdminState === "function") {
+    await deps.store.setAdminState(
+      "totp_secret_fp",
+      await totpSecretFingerprint(deps.adminAuth.totpSecret),
+    );
+  }
   await deps.store.createAdminSession(
     hash,
     deps.adminAuth.ownerEmail,
@@ -317,6 +359,7 @@ export async function handleAdminLogin(request, deps) {
     }),
   );
   await releaseRateSlot(deps.store, bucket, reservation);
+  await releaseRateSlot(deps.store, globalBucket, globalReservation);
   return json(
     200,
     { ok: true, email: deps.adminAuth.ownerEmail },

@@ -43,6 +43,13 @@
       "when": 1795600000000,
       "tag": "0005_audit_chain_state_lock",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1798600000000,
+      "tag": "0006_identity_collation_and_active_repo_unique",
+      "breakpoints": true
     }
   ]
 }

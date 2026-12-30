@@ -431,7 +431,8 @@ export function createRecruitmentStore(db) {
       await run(
         `INSERT INTO rec_vacancy_event
           (id, vacancy_id, action, from_status, to_status, actor_email, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_vacancy WHERE id = ?)`,
         entry.id,
         entry.vacancyId,
         entry.action,
@@ -440,6 +441,7 @@ export function createRecruitmentStore(db) {
         entry.actorEmail,
         entry.note ?? null,
         entry.createdAt,
+        entry.vacancyId,
       );
     },
     async listVacancyEvents(vacancyId) {
@@ -471,8 +473,11 @@ export function createRecruitmentStore(db) {
                availability, compensation_expectation, consent, status,
                dedupe_hash, created_at, updated_at, source_origin, ip_hash,
                request_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
-                     'submitted', ?, ?, ?, ?, ?, ?)`,
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
+                    'submitted', ?, ?, ?, ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM rec_vacancy WHERE id = ? AND status = 'published'
+             )`,
           )
           .bind(
             record.id,
@@ -497,13 +502,15 @@ export function createRecruitmentStore(db) {
             record.sourceOrigin ?? null,
             record.ipHash,
             record.requestId ?? null,
+            record.vacancyId,
           ),
         ...artifacts.map((row) =>
           db
             .prepare(
               `INSERT INTO rec_application_artifact
                 (id, application_id, object_key, name, size, content_type, digest, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?
+               WHERE EXISTS (SELECT 1 FROM rec_application WHERE id = ?)`,
             )
             .bind(
               row.id,
@@ -514,10 +521,12 @@ export function createRecruitmentStore(db) {
               row.contentType,
               row.digest,
               row.createdAt,
+              record.id,
             ),
         ),
       ];
-      await db.batch(statements);
+      const results = await db.batch(statements);
+      return Number(results?.[0]?.meta?.changes ?? 0) > 0;
     },
     async findApplicationByDedupe(vacancyId, dedupeHash) {
       const row = await one(
@@ -601,7 +610,8 @@ export function createRecruitmentStore(db) {
         `INSERT INTO rec_application_event
           (id, application_id, action, from_status, to_status, actor_type,
            actor_email, note, internal_note, candidate_visible, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_application WHERE id = ?)`,
         entry.id,
         entry.applicationId,
         entry.action,
@@ -613,6 +623,7 @@ export function createRecruitmentStore(db) {
         entry.internalNote ?? null,
         entry.candidateVisible === false ? 0 : 1,
         entry.createdAt,
+        entry.applicationId,
       );
     },
     async listApplicationEvents(applicationId, { includeInternal = true } = {}) {
@@ -834,7 +845,8 @@ export function createRecruitmentStore(db) {
           (id, application_id, template_id, rubric_version_id, route, status,
            invited_by, invited_at, due_at, submitted_at, submission_summary,
            completed_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_application WHERE id = ?)`,
         record.id,
         record.applicationId,
         record.templateId,
@@ -846,6 +858,7 @@ export function createRecruitmentStore(db) {
         record.dueAt ?? null,
         record.createdAt,
         record.createdAt,
+        record.applicationId,
       );
     },
     async findRunById(id) {
@@ -866,23 +879,31 @@ export function createRecruitmentStore(db) {
       );
       return rows.map(runFromRow);
     },
-    async updateRun(id, fields, nowIso) {
-      const current = await this.findRunById(id);
-      if (!current) return null;
-      const next = { ...current, ...fields };
-      await run(
-        `UPDATE rec_assessment_run
-            SET status = ?, due_at = ?, submitted_at = ?, submission_summary = ?,
-                completed_at = ?, updated_at = ?
-          WHERE id = ?`,
-        next.status,
-        next.dueAt ?? null,
-        next.submittedAt ?? null,
-        next.submissionSummary ?? null,
-        next.completedAt ?? null,
-        nowIso,
-        id,
-      );
+    async updateRun(id, fields, nowIso, options = {}) {
+      const updates = [];
+      const values = [];
+      const map = {
+        status: "status",
+        dueAt: "due_at",
+        submittedAt: "submitted_at",
+        submissionSummary: "submission_summary",
+        completedAt: "completed_at",
+      };
+      for (const [key, column] of Object.entries(map)) {
+        if (Object.hasOwn(fields, key)) {
+          updates.push(`${column} = ?`);
+          values.push(fields[key] ?? null);
+        }
+      }
+      updates.push("updated_at = ?");
+      values.push(nowIso, id);
+      let sql = `UPDATE rec_assessment_run SET ${updates.join(", ")} WHERE id = ?`;
+      if (options.expectedStatus !== undefined) {
+        sql += " AND status = ?";
+        values.push(options.expectedStatus);
+      }
+      const result = await run(sql, ...values);
+      if (Number(result?.meta?.changes ?? 0) === 0) return null;
       return this.findRunById(id);
     },
 
@@ -891,13 +912,15 @@ export function createRecruitmentStore(db) {
       await run(
         `INSERT INTO rec_reviewer_assignment
           (id, run_id, reviewer_email, assignment_role, assigned_by, assigned_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, 'assigned')`,
+         SELECT ?, ?, ?, ?, ?, ?, 'assigned'
+         WHERE EXISTS (SELECT 1 FROM rec_assessment_run WHERE id = ?)`,
         record.id,
         record.runId,
         record.reviewerEmail,
         record.assignmentRole ?? "reviewer",
         record.assignedBy,
         record.assignedAt,
+        record.runId,
       );
     },
     async findAssignment(runId, reviewerEmail) {
@@ -943,29 +966,57 @@ export function createRecruitmentStore(db) {
 
     // ---------- scorecards ----------
     async insertScorecard(record) {
-      const insertStmt = db
-        .prepare(
-          `INSERT INTO rec_scorecard
-            (id, run_id, rubric_version_id, reviewer_email, revision, supersedes_id,
-             status, ratings, evidence, notes, total, scoring_version,
-             submitted_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
-          record.id,
-          record.runId,
-          record.rubricVersionId,
-          record.reviewerEmail,
-          record.revision,
-          record.supersedesId ?? null,
-          JSON.stringify(record.ratings),
-          JSON.stringify(record.evidence),
-          record.notes ?? null,
-          record.total,
-          record.scoringVersion,
-          record.createdAt,
-          record.createdAt,
-        );
+      const insertStmt = record.supersedesId
+        ? db
+            .prepare(
+              `INSERT INTO rec_scorecard
+                (id, run_id, rubric_version_id, reviewer_email, revision, supersedes_id,
+                 status, ratings, evidence, notes, total, scoring_version,
+                 submitted_at, created_at)
+               SELECT ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?
+               WHERE EXISTS (SELECT 1 FROM rec_assessment_run WHERE id = ?)`,
+            )
+            .bind(
+              record.id,
+              record.runId,
+              record.rubricVersionId,
+              record.reviewerEmail,
+              record.revision,
+              record.supersedesId,
+              JSON.stringify(record.ratings),
+              JSON.stringify(record.evidence),
+              record.notes ?? null,
+              record.total,
+              record.scoringVersion,
+              record.createdAt,
+              record.createdAt,
+              record.runId,
+            )
+        : db
+            .prepare(
+              `INSERT INTO rec_scorecard
+                (id, run_id, rubric_version_id, reviewer_email, revision, supersedes_id,
+                 status, ratings, evidence, notes, total, scoring_version,
+                 submitted_at, created_at)
+               SELECT ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?
+               WHERE EXISTS (SELECT 1 FROM rec_assessment_run WHERE id = ?)`,
+            )
+            .bind(
+              record.id,
+              record.runId,
+              record.rubricVersionId,
+              record.reviewerEmail,
+              record.revision,
+              null,
+              JSON.stringify(record.ratings),
+              JSON.stringify(record.evidence),
+              record.notes ?? null,
+              record.total,
+              record.scoringVersion,
+              record.createdAt,
+              record.createdAt,
+              record.runId,
+            );
       if (record.supersedesId) {
         await db.batch([
           db
@@ -1005,7 +1056,8 @@ export function createRecruitmentStore(db) {
         `INSERT INTO rec_critical_gate
           (id, run_id, code, finding, evidence, severity, verification,
            reviewer_email, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_assessment_run WHERE id = ?)`,
         record.id,
         record.runId,
         record.code,
@@ -1016,6 +1068,7 @@ export function createRecruitmentStore(db) {
         record.reviewerEmail,
         record.createdAt,
         record.createdAt,
+        record.runId,
       );
     },
     async listGates(runId) {
@@ -1030,20 +1083,29 @@ export function createRecruitmentStore(db) {
         await one("SELECT * FROM rec_critical_gate WHERE id = ?", id),
       );
     },
-    async updateGate(id, fields, nowIso) {
-      const current = await this.findGateById(id);
-      if (!current) return null;
-      const next = { ...current, ...fields };
-      await run(
-        `UPDATE rec_critical_gate
-            SET status = ?, resolution_note = ?, adjudication_note = ?, updated_at = ?
-          WHERE id = ?`,
-        next.status,
-        next.resolutionNote ?? null,
-        next.adjudicationNote ?? null,
-        nowIso,
-        id,
-      );
+    async updateGate(id, fields, nowIso, options = {}) {
+      const updates = [];
+      const values = [];
+      const map = {
+        status: "status",
+        resolutionNote: "resolution_note",
+        adjudicationNote: "adjudication_note",
+      };
+      for (const [key, column] of Object.entries(map)) {
+        if (Object.hasOwn(fields, key)) {
+          updates.push(`${column} = ?`);
+          values.push(fields[key] ?? null);
+        }
+      }
+      updates.push("updated_at = ?");
+      values.push(nowIso, id);
+      let sql = `UPDATE rec_critical_gate SET ${updates.join(", ")} WHERE id = ?`;
+      if (options.expectedStatus !== undefined) {
+        sql += " AND status = ?";
+        values.push(options.expectedStatus);
+      }
+      const result = await run(sql, ...values);
+      if (Number(result?.meta?.changes ?? 0) === 0) return null;
       return this.findGateById(id);
     },
 
@@ -1053,7 +1115,8 @@ export function createRecruitmentStore(db) {
         `INSERT INTO rec_adjudication
           (id, run_id, adjudicator_email, rationale, resolved_scorecard_ids,
            resolved_gate_ids, outcome, final_score, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_assessment_run WHERE id = ?)`,
         record.id,
         record.runId,
         record.adjudicatorEmail,
@@ -1063,6 +1126,7 @@ export function createRecruitmentStore(db) {
         record.outcome,
         record.finalScore ?? null,
         record.createdAt,
+        record.runId,
       );
     },
     async listAdjudications(runId) {
@@ -1089,7 +1153,8 @@ export function createRecruitmentStore(db) {
         `INSERT INTO rec_interview
           (id, application_id, stage, scheduled_at, interviewer_email, status,
            created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, 'scheduled', ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_application WHERE id = ?)`,
         record.id,
         record.applicationId,
         record.stage,
@@ -1097,6 +1162,7 @@ export function createRecruitmentStore(db) {
         record.interviewerEmail,
         record.createdAt,
         record.createdAt,
+        record.applicationId,
       );
     },
     async findInterviewById(id) {
@@ -1111,17 +1177,26 @@ export function createRecruitmentStore(db) {
       );
       return rows.map(interviewFromRow);
     },
-    async updateInterview(id, fields, nowIso) {
-      const current = await this.findInterviewById(id);
-      if (!current) return null;
-      const next = { ...current, ...fields };
-      await run(
-        "UPDATE rec_interview SET status = ?, scheduled_at = ?, updated_at = ? WHERE id = ?",
-        next.status,
-        next.scheduledAt ?? null,
-        nowIso,
-        id,
-      );
+    async updateInterview(id, fields, nowIso, options = {}) {
+      const updates = [];
+      const values = [];
+      if (Object.hasOwn(fields, "status")) {
+        updates.push("status = ?");
+        values.push(fields.status);
+      }
+      if (Object.hasOwn(fields, "scheduledAt")) {
+        updates.push("scheduled_at = ?");
+        values.push(fields.scheduledAt ?? null);
+      }
+      updates.push("updated_at = ?");
+      values.push(nowIso, id);
+      let sql = `UPDATE rec_interview SET ${updates.join(", ")} WHERE id = ?`;
+      if (options.expectedStatus !== undefined) {
+        sql += " AND status = ?";
+        values.push(options.expectedStatus);
+      }
+      const result = await run(sql, ...values);
+      if (Number(result?.meta?.changes ?? 0) === 0) return null;
       return this.findInterviewById(id);
     },
     async insertFeedback(record) {
@@ -1129,7 +1204,8 @@ export function createRecruitmentStore(db) {
         `INSERT INTO rec_interview_feedback
           (id, interview_id, interviewer_email, criteria, strengths, concerns,
            follow_up, recommendation, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_interview WHERE id = ?)`,
         record.id,
         record.interviewId,
         record.interviewerEmail,
@@ -1139,6 +1215,7 @@ export function createRecruitmentStore(db) {
         record.followUp ?? null,
         record.recommendation,
         record.createdAt,
+        record.interviewId,
       );
     },
     async listFeedback(interviewId) {
@@ -1154,13 +1231,15 @@ export function createRecruitmentStore(db) {
       await run(
         `INSERT INTO rec_decision
           (id, application_id, recommendation, rationale, approver_email, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_application WHERE id = ?)`,
         record.id,
         record.applicationId,
         record.recommendation,
         record.rationale,
         record.approverEmail,
         record.createdAt,
+        record.applicationId,
       );
     },
     async listDecisions(applicationId) {
@@ -1182,7 +1261,8 @@ export function createRecruitmentStore(db) {
         `INSERT INTO rec_offer
           (id, application_id, version, compensation_amount, compensation_currency,
            engagement_type, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, 'draft', ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_application WHERE id = ?)`,
         record.id,
         record.applicationId,
         record.version,
@@ -1191,6 +1271,7 @@ export function createRecruitmentStore(db) {
         record.engagementType ?? null,
         record.createdAt,
         record.createdAt,
+        record.applicationId,
       );
     },
     async findOfferById(id) {
@@ -1203,21 +1284,30 @@ export function createRecruitmentStore(db) {
       );
       return rows.map(offerFromRow);
     },
-    async updateOffer(id, fields, nowIso) {
-      const current = await this.findOfferById(id);
-      if (!current) return null;
-      const next = { ...current, ...fields };
-      await run(
-        `UPDATE rec_offer
-            SET status = ?, issued_by = ?, issued_at = ?, responded_at = ?, updated_at = ?
-          WHERE id = ?`,
-        next.status,
-        next.issuedBy ?? null,
-        next.issuedAt ?? null,
-        next.respondedAt ?? null,
-        nowIso,
-        id,
-      );
+    async updateOffer(id, fields, nowIso, options = {}) {
+      const updates = [];
+      const values = [];
+      const map = {
+        status: "status",
+        issuedBy: "issued_by",
+        issuedAt: "issued_at",
+        respondedAt: "responded_at",
+      };
+      for (const [key, column] of Object.entries(map)) {
+        if (Object.hasOwn(fields, key)) {
+          updates.push(`${column} = ?`);
+          values.push(fields[key] ?? null);
+        }
+      }
+      updates.push("updated_at = ?");
+      values.push(nowIso, id);
+      let sql = `UPDATE rec_offer SET ${updates.join(", ")} WHERE id = ?`;
+      if (options.expectedStatus !== undefined) {
+        sql += " AND status = ?";
+        values.push(options.expectedStatus);
+      }
+      const result = await run(sql, ...values);
+      if (Number(result?.meta?.changes ?? 0) === 0) return null;
       return this.findOfferById(id);
     },
 
@@ -1227,7 +1317,8 @@ export function createRecruitmentStore(db) {
         `INSERT INTO rec_communication
           (id, application_id, template, subject, body, channel, delivery_status,
            failure_reason, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM rec_application WHERE id = ?)`,
         record.id,
         record.applicationId,
         record.template,
@@ -1238,6 +1329,7 @@ export function createRecruitmentStore(db) {
         record.failureReason ?? null,
         record.createdBy ?? null,
         record.createdAt,
+        record.applicationId,
       );
     },
     async listCommunications(applicationId) {
@@ -1579,6 +1671,9 @@ export function createRecruitmentStore(db) {
         bucket,
         windowStart,
       );
+      if (Math.random() < 0.05) {
+        await run("DELETE FROM intake_rate WHERE window_start < ?", windowStart - 48 * 60 * 60 * 1000).catch(() => {});
+      }
       return Number(row?.count ?? 1);
     },
     async claimRateToken(bucket, windowStart, max) {
@@ -1592,6 +1687,9 @@ export function createRecruitmentStore(db) {
         windowStart,
         max,
       );
+      if (Math.random() < 0.05) {
+        await run("DELETE FROM intake_rate WHERE window_start < ?", windowStart - 48 * 60 * 60 * 1000).catch(() => {});
+      }
       if (!row) return { allowed: false, count: Number(max) };
       const count = Number(row.count);
       return { allowed: count <= Number(max), count };

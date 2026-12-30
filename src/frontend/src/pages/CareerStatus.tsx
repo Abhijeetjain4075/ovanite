@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 
 import { Breadcrumbs } from "@/components/layout/Breadcrumbs";
 import { Container } from "@/components/layout/Container";
@@ -57,6 +57,7 @@ function ListBlock({ title, items }: { title: string; items: string[] }) {
  */
 export default function CareerStatus() {
   const location = useLocation();
+  const navigate = useNavigate();
   const state = location.state as LocationState;
   const open = isCareersOpen();
   const submittingRef = useRef(false);
@@ -73,8 +74,9 @@ export default function CareerStatus() {
   useEffect(() => {
     if (state?.reference) {
       setReference(state.reference);
+      navigate(location.pathname, { replace: true, state: null });
     }
-  }, [state?.reference]);
+  }, [location.pathname, navigate, state?.reference]);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();

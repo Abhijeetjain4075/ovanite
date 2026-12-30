@@ -391,6 +391,10 @@ class SDKServer {
 
     if (session.openId.startsWith(CRON_OPEN_ID_PREFIX)) {
       const userInfo = await this.getUserInfoWithJwt(sessionToken ?? "");
+      const projectId = (userInfo as { projectId?: unknown }).projectId;
+      if (ENV.appId && typeof projectId === "string" && projectId !== ENV.appId) {
+        throw ForbiddenError("Cron session project mismatch");
+      }
       if (userInfo.openId !== session.openId) {
         throw ForbiddenError("Cron session identity mismatch");
       }
@@ -409,6 +413,10 @@ class SDKServer {
     if (!user) {
       try {
         const userInfo = await this.getUserInfoWithJwt(sessionToken ?? "");
+        const projectId = (userInfo as { projectId?: unknown }).projectId;
+        if (ENV.appId && typeof projectId === "string" && projectId !== ENV.appId) {
+          throw ForbiddenError("OAuth project mismatch");
+        }
         if (userInfo.openId !== sessionUserId) {
           throw ForbiddenError("OAuth identity mismatch");
         }

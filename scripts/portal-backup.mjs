@@ -16,8 +16,8 @@
  * drizzle migration table recorded at least one applied migration.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, realpathSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, createWriteStream, realpathSync } from "node:fs";
+import { chmod, mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { basename, dirname, resolve } from "node:path";
 import { Transform } from "node:stream";
@@ -92,14 +92,28 @@ export function parseMysqlUrl(value) {
   };
 }
 
-async function hashFile(path) {
-  const hash = createHash("sha256");
-  let bytes = 0;
-  for await (const chunk of createReadStream(path)) {
-    hash.update(chunk);
-    bytes += chunk.length;
+const MAX_LINE_PREFIX_BYTES = 4096;
+const NOFOLLOW_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+
+async function readBoundedSidecar(path) {
+  const handle = await open(path, NOFOLLOW_FLAGS);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_SIDECAR_BYTES) {
+      throw new Error("too large");
+    }
+    const buf = Buffer.alloc(MAX_SIDECAR_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const { bytesRead } = await handle.read(buf, total, buf.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_SIDECAR_BYTES) throw new Error("too large");
+    return buf.subarray(0, total);
+  } finally {
+    await handle.close();
   }
-  return { sha256: hash.digest("hex"), bytes };
 }
 
 function parseSidecar(content, expectedFilename) {
@@ -123,133 +137,197 @@ export async function verifyPortalBackup(filePath, expectedSha256, { maxUncompre
   let migrationsRecorded = false;
   let dumpCompleted = false;
   let checksumSource = null;
+  let gzipOk = false;
 
+  let handle;
   try {
-    const info = await stat(file);
-    if (!info.isFile()) problems.push({ code: "not_a_file", message: "The backup path is not a regular file." });
-  } catch {
+    handle = await open(file, NOFOLLOW_FLAGS);
+  } catch (error) {
+    if (error?.code === "ELOOP") {
+      return { ok: false, file, problems: [{ code: "not_a_file", message: "The backup path must not be a symlink." }] };
+    }
     return { ok: false, file, problems: [{ code: "missing_file", message: "The backup file does not exist." }] };
   }
 
-  let expected = expectedSha256 ? String(expectedSha256).trim().toLowerCase() : null;
-  if (expected) {
-    if (!/^[a-f0-9]{64}$/.test(expected)) {
-      problems.push({ code: "invalid_checksum", message: "--sha256 must be a 64-character hex digest." });
-      expected = null;
-    } else {
-      checksumSource = "argument";
-    }
-  }
   try {
-    const sidecarRaw = await readFile(`${file}.sha256`);
-    if (sidecarRaw.length > MAX_SIDECAR_BYTES) throw new Error("too large");
-    const sidecar = parseSidecar(sidecarRaw.toString("utf8"), file);
-    if (expected && sidecar !== expected) {
-      problems.push({ code: "checksum_mismatch", message: "The supplied digest does not match the .sha256 sidecar." });
-    } else if (!expected) {
-      expected = sidecar;
-      checksumSource = "sidecar";
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      return { ok: false, file, problems: [{ code: "not_a_file", message: "The backup path is not a regular file." }] };
     }
-  } catch (error) {
-    if (error?.code === "ENOENT") {
-      if (!expected) {
-        problems.push({ code: "checksum_missing", message: "No .sha256 sidecar or --sha256 digest was provided." });
+
+    let expected = expectedSha256 ? String(expectedSha256).trim().toLowerCase() : null;
+    if (expected) {
+      if (!/^[a-f0-9]{64}$/.test(expected)) {
+        problems.push({ code: "invalid_checksum", message: "--sha256 must be a 64-character hex digest." });
+        expected = null;
+      } else {
+        checksumSource = "argument";
       }
-    } else {
-      problems.push({ code: "checksum_invalid", message: "The .sha256 sidecar could not be read or is malformed." });
     }
-  }
-
-  try {
-    const hashed = await hashFile(file);
-    sha256 = hashed.sha256;
-    compressedBytes = hashed.bytes;
-    if (expected && sha256 !== expected) {
-      problems.push({ code: "checksum_mismatch", message: "The archive SHA-256 does not match the expected digest." });
-    }
-  } catch {
-    problems.push({ code: "read_failed", message: "The backup file could not be read." });
-  }
-
-  if (!file.endsWith(".sql.gz")) {
-    problems.push({ code: "unexpected_extension", message: "A portal backup must be a .sql.gz archive." });
-  }
-
-  let gzipOk = false;
-  try {
-    const decoder = new StringDecoder("utf8");
-    let pending = "";
-    const processLine = (rawLine) => {
-      const line = rawLine.trim();
-      const createMatch = line.match(/^CREATE TABLE (?:IF NOT EXISTS )?`([A-Za-z0-9_]+)`/i);
-      if (createMatch) {
-        currentTable = createMatch[1];
-        if (!tables.has(currentTable)) tables.set(currentTable, new Set());
-        return;
+    try {
+      const sidecarRaw = await readBoundedSidecar(`${file}.sha256`);
+      const sidecar = parseSidecar(sidecarRaw.toString("utf8"), file);
+      if (expected && sidecar !== expected) {
+        problems.push({ code: "checksum_mismatch", message: "The supplied digest does not match the .sha256 sidecar." });
+      } else if (!expected) {
+        expected = sidecar;
+        checksumSource = "sidecar";
       }
-      if (currentTable) {
-        if (/^\)\s*(?:ENGINE=|;|$)/i.test(line) || line.startsWith(") ENGINE")) {
-          currentTable = null;
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        if (!expected) {
+          problems.push({ code: "checksum_missing", message: "No .sha256 sidecar or --sha256 digest was provided." });
+        }
+      } else {
+        problems.push({ code: "checksum_invalid", message: "The .sha256 sidecar could not be read or is malformed." });
+      }
+    }
+
+    if (!file.endsWith(".sql.gz")) {
+      problems.push({ code: "unexpected_extension", message: "A portal backup must be a .sql.gz archive." });
+    }
+
+    // Hash the archive from the exact opened descriptor first so tampered or
+    // checksum-less archives are never decompressed.
+    const hash = createHash("sha256");
+    const chunkBuf = Buffer.alloc(64 * 1024);
+    let readPos = 0;
+    try {
+      while (true) {
+        const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, readPos);
+        if (bytesRead === 0) break;
+        const slice = chunkBuf.subarray(0, bytesRead);
+        hash.update(slice);
+        compressedBytes += bytesRead;
+        readPos += bytesRead;
+      }
+      sha256 = hash.digest("hex");
+      if (expected && sha256 !== expected) {
+        problems.push({ code: "checksum_mismatch", message: "The archive SHA-256 does not match the expected digest." });
+      }
+    } catch {
+      problems.push({ code: "read_failed", message: "The backup file could not be read." });
+    }
+
+    if (problems.length > 0) {
+      return {
+        ok: false,
+        file,
+        compressedBytes,
+        uncompressedBytes,
+        sha256,
+        checksumSource,
+        tables: [],
+        problems,
+      };
+    }
+
+    try {
+      const decoder = new StringDecoder("utf8");
+      let pending = "";
+      let discardingLine = false;
+      const processLine = (rawLine) => {
+        const line = rawLine.trim();
+        const createMatch = line.match(/^CREATE TABLE (?:IF NOT EXISTS )?`([A-Za-z0-9_]+)`/i);
+        if (createMatch) {
+          currentTable = createMatch[1];
+          if (!tables.has(currentTable)) tables.set(currentTable, new Set());
           return;
         }
-        const columnMatch = line.match(/^`([A-Za-z0-9_]+)`\s+/);
-        if (columnMatch) tables.get(currentTable).add(columnMatch[1]);
-      }
-      if (/^INSERT INTO `__drizzle_migrations`/i.test(line)) migrationsRecorded = true;
-      if (/^--\s*Dump completed on\b/i.test(line)) dumpCompleted = true;
-    };
-    const scan = new Transform({
-      transform(chunk, _encoding, callback) {
-        uncompressedBytes += chunk.length;
-        if (uncompressedBytes > maxUncompressedBytes) {
-          const error = new Error("backup_too_large");
-          error.code = "BACKUP_TOO_LARGE";
-          callback(error);
-          return;
+        if (currentTable) {
+          if (/^\)\s*(?:ENGINE=|;|$)/i.test(line) || line.startsWith(") ENGINE")) {
+            currentTable = null;
+            return;
+          }
+          const columnMatch = line.match(/^`([A-Za-z0-9_]+)`\s+/);
+          if (columnMatch) tables.get(currentTable).add(columnMatch[1]);
         }
-        pending += decoder.write(chunk);
-        const lines = pending.split(/\r?\n/);
-        pending = lines.pop() ?? "";
-        for (const line of lines) processLine(line);
-        callback();
-      },
-      flush(callback) {
-        pending += decoder.end();
-        if (pending) processLine(pending);
-        callback();
-      },
-    });
-    await pipeline(createReadStream(file), createGunzip(), scan);
-    gzipOk = true;
-  } catch (error) {
-    if (error?.code === "BACKUP_TOO_LARGE") {
-      problems.push({ code: "backup_too_large", message: "The decompressed backup exceeded the safety byte limit." });
-    } else {
-      problems.push({ code: "gzip_invalid", message: "The archive is not valid gzip data." });
+        if (/^INSERT INTO `__drizzle_migrations`/i.test(line)) migrationsRecorded = true;
+        if (/^--\s*Dump completed on\b/i.test(line)) dumpCompleted = true;
+      };
+      const feedText = (text) => {
+        let start = 0;
+        while (start < text.length) {
+          const nl = text.indexOf("\n", start);
+          if (nl === -1) {
+            if (!discardingLine) {
+              const remainder = text.slice(start);
+              if (pending.length + remainder.length > MAX_LINE_PREFIX_BYTES) {
+                pending = (pending + remainder).slice(0, MAX_LINE_PREFIX_BYTES);
+                discardingLine = true;
+              } else {
+                pending += remainder;
+              }
+            }
+            break;
+          }
+          if (!discardingLine) {
+            const segment = text.slice(start, nl);
+            const combined = pending.length + segment.length > MAX_LINE_PREFIX_BYTES
+              ? (pending + segment).slice(0, MAX_LINE_PREFIX_BYTES)
+              : pending + segment;
+            processLine(combined);
+          } else {
+            processLine(pending);
+          }
+          pending = "";
+          discardingLine = false;
+          start = nl + 1;
+        }
+      };
+      const scan = new Transform({
+        transform(chunk, _encoding, callback) {
+          uncompressedBytes += chunk.length;
+          if (uncompressedBytes > maxUncompressedBytes) {
+            const error = new Error("backup_too_large");
+            error.code = "BACKUP_TOO_LARGE";
+            callback(error);
+            return;
+          }
+          feedText(decoder.write(chunk));
+          callback();
+        },
+        flush(callback) {
+          feedText(decoder.end());
+          if (pending) processLine(pending);
+          callback();
+        },
+      });
+      const sourceStream = handle.createReadStream({ start: 0, autoClose: false });
+      await pipeline(sourceStream, createGunzip(), scan);
+      gzipOk = true;
+    } catch (error) {
+      if (error?.code === "BACKUP_TOO_LARGE") {
+        problems.push({ code: "backup_too_large", message: "The decompressed backup exceeded the safety byte limit." });
+      } else {
+        problems.push({ code: "gzip_invalid", message: "The archive is not valid gzip data." });
+      }
     }
-  }
 
-  const missingTables = REQUIRED_PORTAL_TABLES.filter(table => !tables.has(table));
-  if (missingTables.length > 0) {
-    problems.push({ code: "missing_tables", message: `Missing required tables: ${missingTables.join(", ")}.` });
-  }
-  const auditColumns = tables.get("portal_audit_events") ?? new Set();
-  const missingAuditColumns = REQUIRED_AUDIT_COLUMNS.filter(column => !auditColumns.has(column));
-  if (!missingTables.includes("portal_audit_events") && missingAuditColumns.length > 0) {
-    problems.push({
-      code: "missing_audit_columns",
-      message: `portal_audit_events is missing hash-chain columns: ${missingAuditColumns.join(", ")}.`,
-    });
-  }
-  const chainColumns = tables.get("portal_audit_chain_state");
-  if (chainColumns && !chainColumns.has("tipHash")) {
-    problems.push({ code: "missing_chain_state_column", message: "portal_audit_chain_state is missing tipHash." });
-  }
-  if (!missingTables.includes("__drizzle_migrations") && !migrationsRecorded) {
-    problems.push({ code: "missing_migrations", message: "No applied migration row was found in __drizzle_migrations." });
-  }
-  if (gzipOk && !dumpCompleted) {
-    problems.push({ code: "dump_incomplete", message: "The dump is missing the '-- Dump completed on' completion trailer." });
+    const missingTables = REQUIRED_PORTAL_TABLES.filter(table => !tables.has(table));
+    if (missingTables.length > 0) {
+      problems.push({ code: "missing_tables", message: `Missing required tables: ${missingTables.join(", ")}.` });
+    }
+    const auditColumns = tables.get("portal_audit_events") ?? new Set();
+    const missingAuditColumns = REQUIRED_AUDIT_COLUMNS.filter(column => !auditColumns.has(column));
+    if (!missingTables.includes("portal_audit_events") && missingAuditColumns.length > 0) {
+      problems.push({
+        code: "missing_audit_columns",
+        message: `portal_audit_events is missing hash-chain columns: ${missingAuditColumns.join(", ")}.`,
+      });
+    }
+    const chainColumns = tables.get("portal_audit_chain_state");
+    if (chainColumns && !chainColumns.has("tipHash")) {
+      problems.push({ code: "missing_chain_state_column", message: "portal_audit_chain_state is missing tipHash." });
+    }
+    if (!missingTables.includes("__drizzle_migrations") && !migrationsRecorded) {
+      problems.push({ code: "missing_migrations", message: "No applied migration row was found in __drizzle_migrations." });
+    }
+    if (gzipOk && !dumpCompleted) {
+      problems.push({ code: "dump_incomplete", message: "The dump is missing the '-- Dump completed on' completion trailer." });
+    }
+  } finally {
+    await handle.close();
   }
 
   return {

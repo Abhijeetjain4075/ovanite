@@ -86,6 +86,8 @@ function safeWebUrl(required = false) {
       const url = new URL(value);
       if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password) {
         ctx.addIssue({ code: "custom", message: "Use a public http or https URL without embedded credentials." });
+      } else if (normalizeWebUrl(value).length > 2048) {
+        ctx.addIssue({ code: "custom", message: "URL is too long after normalization." });
       }
     } catch {
       ctx.addIssue({ code: "custom", message: "Enter a complete URL beginning with https:// or http://." });
@@ -122,7 +124,7 @@ export function parsePublicGitHubRepository(value: string): { owner: string; nam
 
 export const submissionDataSchema = z.object({
   participantName: text(180).min(1, "Enter your name."),
-  participantEmail: z.string().trim().email("Enter a valid email address.").max(320),
+  participantEmail: z.string().trim().email("Enter a valid email address.").max(320).refine(noUnsafeChars, "Remove unsupported control or invisible characters."),
   country: text(120).min(1, "Select or enter your country."),
   profileUrl: safeWebUrl(),
   projectName: text(180).min(1, "Enter a project name."),

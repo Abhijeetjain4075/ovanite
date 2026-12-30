@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 
 import { syncMirror } from "../scripts/export-submissions.mjs";
@@ -6,10 +7,15 @@ import { syncMirror } from "../scripts/export-submissions.mjs";
 const BASE = "https://intake.example.test";
 const TOKEN = "t".repeat(40);
 const FILE_BYTES = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+const FILE_DIGEST = createHash("sha256").update(FILE_BYTES).digest("hex");
+const ID_0 = "10000000-0000-4000-8000-000000000000";
+const ID_1 = "10000000-0000-4000-8000-000000000001";
+const ID_2 = "10000000-0000-4000-8000-000000000002";
+const FILE_ID_1 = "20000000-0000-4000-8000-000000000001";
 
 const rows = [
   {
-    id: "ref-0",
+    id: ID_0,
     kind: "participant",
     name: "Ada Lovelace",
     email: "ada@example.test",
@@ -19,7 +25,7 @@ const rows = [
     source_origin: "https://ovanite.vercel.app",
   },
   {
-    id: "ref-1",
+    id: ID_1,
     kind: "contact",
     name: "Grace Hopper",
     email: "grace@example.test",
@@ -28,7 +34,7 @@ const rows = [
     source_origin: null,
   },
   {
-    id: "ref-2",
+    id: ID_2,
     kind: "waitlist",
     name: "Katherine Johnson",
     email: "katherine@example.test",
@@ -56,24 +62,24 @@ function createOperatorServer() {
       const submission = url.searchParams.get("submission");
       return Response.json({
         ok: true,
-        count: submission === "ref-0" ? 1 : 0,
+        count: submission === ID_0 ? 1 : 0,
         files:
-          submission === "ref-0"
+          submission === ID_0
             ? [
                 {
-                  id: "file-1",
+                  id: FILE_ID_1,
                   name: "release.zip",
                   size: FILE_BYTES.length,
                   contentType: "application/zip",
                   createdAt: "2026-11-29T12:00:00.000Z",
                   objectKey: "intake/2026/11/key.zip",
-                  digest: "d".repeat(64),
+                  digest: FILE_DIGEST,
                 },
               ]
             : [],
       });
     }
-    if (url.pathname === "/api/files/file-1") {
+    if (url.pathname === `/api/files/${FILE_ID_1}`) {
       return new Response(FILE_BYTES, { status: 200 });
     }
     return new Response("unexpected", { status: 404 });
@@ -119,11 +125,11 @@ describe("syncMirror", () => {
     assert.deepEqual(result.skipped, []);
 
     assert.equal(mirror.stored.length, 3);
-    const withFile = mirror.stored.find((payload) => payload.record.id === "ref-0");
+    const withFile = mirror.stored.find((payload) => payload.record.id === ID_0);
     assert.equal(withFile.objects.length, 1);
     assert.equal(withFile.objects[0].key, "intake/2026/11/key.zip");
     assert.deepEqual(withFile.objects[0].bytes, FILE_BYTES);
-    assert.equal(withFile.files[0].digest, "d".repeat(64));
+    assert.equal(withFile.files[0].digest, FILE_DIGEST);
     assert.equal(withFile.files[0].objectKey, "intake/2026/11/key.zip");
 
     // The address digest and request id are not part of the operator projection,

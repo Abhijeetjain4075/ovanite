@@ -189,10 +189,20 @@ export function createSupabaseClient({
   }
 
   function objectPath(objectKey) {
-    const segments = String(objectKey)
-      .split("/")
-      .filter(Boolean)
-      .map((segment) => encodeURIComponent(segment));
+    const raw = String(objectKey ?? "");
+    if (!raw || raw.length > 512 || raw.startsWith("/") || raw.includes("\\")) {
+      throw new Error("Invalid mirror object key.");
+    }
+    const rawSegments = raw.split("/");
+    if (rawSegments.length < 2) {
+      throw new Error("Invalid mirror object key layout.");
+    }
+    const segments = rawSegments.map((segment) => {
+      if (!segment || segment === "." || segment === ".." || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(segment)) {
+        throw new Error("Invalid mirror object key segment.");
+      }
+      return encodeURIComponent(segment);
+    });
     return `/storage/v1/object/${encodeURIComponent(bucket)}/${segments.join("/")}`;
   }
 
@@ -279,10 +289,12 @@ export function createSupabaseClient({
         json: {},
       });
       const data = await response.json().catch(() => null);
-      return {
-        objects: Number(data?.objects ?? 0),
-        bytes: Number(data?.bytes ?? 0),
-      };
+      const objects = Number(data?.objects);
+      const bytes = Number(data?.bytes);
+      if (!data || typeof data !== "object" || !Number.isFinite(objects) || objects < 0 || !Number.isFinite(bytes) || bytes < 0) {
+        throw new Error("mirror_usage_invalid");
+      }
+      return { objects, bytes };
     },
 
     countRecords() {
@@ -337,48 +349,54 @@ export function createSupabaseMirror({
     async store({ record, files = [], objects = [] }) {
       await client.upsertRecords([toRecordRow(record)]);
 
-      // Read usage before inserting `intake_file` rows so the current
-      // submission's bytes are not counted twice against the quota.
+      // Fail closed on quota check errors so unknown usage never bypasses quotaBytes.
       let used = null;
-      if (objects.length > 0) {
-        try {
-          used = (await client.usage()).bytes;
-        } catch {
-          used = null;
-        }
-      }
       const skipped = [];
       const uploadedKeys = new Set();
       let uploaded = 0;
       let bytes = 0;
       if (objects.length > 0) {
-        for (const object of objects) {
-          if (used !== null && used + object.bytes.length > limit) {
-            skipped.push(object.key);
-            continue;
-          }
-          await client.uploadObject(
-            object.key,
-            object.bytes,
-            object.contentType,
-          );
-          uploaded += 1;
-          bytes += object.bytes.length;
-          uploadedKeys.add(object.key);
-          if (used !== null) used += object.bytes.length;
-          log({
-            event: "intake_mirror_object_stored",
-            key: object.key,
-            bytes: object.bytes.length,
-          });
+        try {
+          const reported = (await client.usage()).bytes;
+          used = Number.isFinite(reported) && reported >= 0 ? reported : null;
+        } catch {
+          used = null;
         }
-      }
-      const filesToRecord =
-        objects.length > 0
-          ? files.filter((file) => uploadedKeys.has(file.objectKey ?? file.object_key ?? file.key))
-          : files;
-      if (filesToRecord.length > 0) {
-        await client.upsertFiles(filesToRecord.map(toFileRow));
+        try {
+          for (const object of objects) {
+            if (used === null || used + object.bytes.length > limit) {
+              skipped.push(object.key);
+              continue;
+            }
+            await client.uploadObject(
+              object.key,
+              object.bytes,
+              object.contentType,
+            );
+            uploaded += 1;
+            bytes += object.bytes.length;
+            uploadedKeys.add(object.key);
+            used += object.bytes.length;
+            log({
+              event: "intake_mirror_object_stored",
+              key: object.key,
+              bytes: object.bytes.length,
+            });
+          }
+          const filesToRecord = files.filter((file) =>
+            uploadedKeys.has(file.objectKey ?? file.object_key ?? file.key),
+          );
+          if (filesToRecord.length > 0) {
+            await client.upsertFiles(filesToRecord.map(toFileRow));
+          }
+        } catch (error) {
+          for (const key of uploadedKeys) {
+            await client.deleteObject(key).catch(() => {});
+          }
+          throw error;
+        }
+      } else if (files.length > 0) {
+        await client.upsertFiles(files.map(toFileRow));
       }
       return { uploaded, bytes, skipped };
     },

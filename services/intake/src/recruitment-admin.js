@@ -127,7 +127,9 @@ function sessionCookie(token, maxAgeSeconds) {
 
 function requestAddress(request, deps) {
   return clientAddressFrom(request, {
+    trustCfConnectingIp: deps?.trustCfConnectingIp === true,
     trustForwardedFor: deps?.trustForwardedFor === true,
+    forwardedHops: deps?.forwardedHops,
   });
 }
 
@@ -359,8 +361,9 @@ function findFreshAdjudication({ adjudications, cards, gates }) {
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const adjudication = ordered[index];
     const outcome = String(adjudication.outcome ?? "").toLowerCase();
-    // Only permitting outcomes can clear confirmed/open gates or flags for hire/offer decisions.
-    if (!ADJUDICATION_PERMITTING_OUTCOMES.has(outcome)) continue;
+    // A newer non-permitting adjudication (decline, hold, reviewed) supersedes
+    // any older permitting outcome rather than falling through to it.
+    if (!ADJUDICATION_PERMITTING_OUTCOMES.has(outcome)) return null;
     const createdAt = Date.parse(adjudication.createdAt);
     const hasGateList = Array.isArray(adjudication.resolvedGateIds);
     // Allow same-millisecond adjudications only when explicit gate IDs are recorded.
@@ -394,9 +397,9 @@ function findFreshAdjudication({ adjudications, cards, gates }) {
 }
 
 /**
- * Evaluates all non-cancelled runs for an application so a confirmed gate or
- * adjudication requirement on a secondary (or unscored) run can never be
- * masked by an earlier clean run.
+ * Evaluates all runs for an application so a confirmed or open critical gate
+ * (even on a cancelled run) or adjudication requirement on a secondary run
+ * can never be masked by another clean run.
  */
 async function evaluateApplicationRuns(rec, applicationId) {
   const runs = await rec.listRunsByApplication(applicationId);
@@ -405,12 +408,25 @@ async function evaluateApplicationRuns(rec, applicationId) {
   const unresolvedOpen = [];
   const unresolvedRunFlags = [];
   for (const run of runs) {
-    if (run.status === "cancelled") continue;
-    const cards = await rec.listScorecards(run.id, { activeOnly: true });
     const gates = await rec.listGates(run.id);
-    const adjudications = await rec.listAdjudications(run.id);
     const confirmed = gates.filter((gate) => gate.status === "confirmed");
     const open = gates.filter((gate) => gate.status === "open");
+    if (run.status === "cancelled") {
+      if (confirmed.length > 0) unresolvedConfirmed.push(...confirmed);
+      if (open.length > 0) {
+        unresolvedOpen.push(...open);
+        for (const gate of open) {
+          unresolvedRunFlags.push({
+            code: "open_critical_gate",
+            gate: gate.code,
+            detail: `Critical gate ${gate.code} is still open on a cancelled run and must be resolved before hiring decisions.`,
+          });
+        }
+      }
+      continue;
+    }
+    const cards = await rec.listScorecards(run.id, { activeOnly: true });
+    const adjudications = await rec.listAdjudications(run.id);
     const adjudication = findFreshAdjudication({ adjudications, cards, gates });
     if (confirmed.length > 0 && !adjudication) {
       unresolvedConfirmed.push(...confirmed);
@@ -1035,7 +1051,7 @@ async function handleApplications(request, deps, url, segments) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return methodNotAllowed("GET");
     }
-    const auth = await authorize(request, deps, "read");
+    const auth = await authorize(request, deps, "application:read");
     if (auth.denied) return auth.denied;
     const status = cleanString(url.searchParams.get("status"));
     if (status && !APPLICATION_STATUSES.includes(status)) {
@@ -1489,10 +1505,18 @@ async function handleApplications(request, deps, url, segments) {
 function cookieSafeFileName(name) {
   const cleaned = String(name ?? "attachment")
     // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
-    .replace(/[\u0000-\u001f\u007f"\\]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff"\\;/]/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return cleaned || "attachment";
+}
+
+function asciiFallbackFileName(name) {
+  const ascii = name
+    .replace(/[^\x20-\x7e]/g, "_")
+    .replace(/["\\;/]/g, "")
+    .trim();
+  return ascii || "attachment";
 }
 
 async function handleArtifactFile(request, deps, artifactId) {
@@ -1512,13 +1536,25 @@ async function handleArtifactFile(request, deps, artifactId) {
     return json(400, { ok: false, error: "not_previewable" });
   }
   let body = null;
+  let actualLength = null;
   const object = await deps.attachments.get(artifact.objectKey);
   if (object) {
     body = object.body;
+    if (Number.isFinite(Number(object.size)) && Number(object.size) >= 0) {
+      actualLength = Number(object.size);
+    }
   } else if (deps.mirror) {
     try {
       const mirrored = await deps.mirror.getObject(artifact.objectKey);
-      if (mirrored) body = mirrored.body;
+      if (mirrored) {
+        body = mirrored.body;
+        const headerLen = mirrored.headers?.get?.("content-length");
+        if (headerLen !== null && headerLen !== undefined && /^\d+$/.test(headerLen.trim())) {
+          actualLength = Number(headerLen.trim());
+        } else if (Number.isFinite(Number(mirrored.size)) && Number(mirrored.size) >= 0) {
+          actualLength = Number(mirrored.size);
+        }
+      }
     } catch {
       body = null;
     }
@@ -1529,16 +1565,18 @@ async function handleArtifactFile(request, deps, artifactId) {
     inline,
   });
   const safeName = cookieSafeFileName(artifact.name);
+  const asciiName = asciiFallbackFileName(safeName);
   const disposition = inline ? "inline" : "attachment";
-  return new Response(body, {
-    headers: {
-      "content-type": artifact.contentType,
-      "content-length": String(artifact.size),
-      "content-disposition": `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
-      ...BASE_HEADERS,
-      "content-security-policy": "default-src 'none'; sandbox",
-    },
-  });
+  const headers = {
+    "content-type": artifact.contentType,
+    "content-disposition": `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    ...BASE_HEADERS,
+    "content-security-policy": "default-src 'none'; sandbox",
+  };
+  if (actualLength !== null) {
+    headers["content-length"] = String(actualLength);
+  }
+  return new Response(body, { headers });
 }
 
 async function handleRuns(request, deps, segments) {
@@ -1548,7 +1586,7 @@ async function handleRuns(request, deps, segments) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return methodNotAllowed("GET");
     }
-    const auth = await authorize(request, deps, "read");
+    const auth = await authorize(request, deps, "application:read");
     if (auth.denied) return auth.denied;
     const detail = await buildRunDetail(deps.rec, runId);
     if (!detail) return json(404, { ok: false, error: "not_found" });
@@ -1603,7 +1641,10 @@ async function handleRuns(request, deps, segments) {
       fields.submittedAt = nowIso;
     }
     if (target === "completed") fields.completedAt = nowIso;
-    await deps.rec.updateRun(runId, fields, nowIso);
+    const updatedRun = await deps.rec.updateRun(runId, fields, nowIso, { expectedStatus: run.status });
+    if (!updatedRun) {
+      return json(409, { ok: false, error: "conflict" });
+    }
     if (target === "submitted") {
       const application = await deps.rec.findApplicationById(run.applicationId);
       if (
@@ -1742,22 +1783,30 @@ async function handleRuns(request, deps, segments) {
     const notes = cleanString(read.body.notes).slice(0, 4000);
     const nowIso = new Date(deps.now).toISOString();
     const scorecardId = crypto.randomUUID();
-    await deps.rec.insertScorecard({
-      id: scorecardId,
-      runId,
-      rubricVersionId: run.rubricVersionId,
-      reviewerEmail: auth.actor.email,
-      revision,
-      supersedesId,
-      ratings: checked.ratings,
-      evidence: checked.evidence,
-      notes: notes || null,
-      total: score.total,
-      scoringVersion: score.scoringVersion,
-      createdAt: nowIso,
-    });
+    try {
+      await deps.rec.insertScorecard({
+        id: scorecardId,
+        runId,
+        rubricVersionId: run.rubricVersionId,
+        reviewerEmail: auth.actor.email,
+        revision,
+        supersedesId,
+        ratings: checked.ratings,
+        evidence: checked.evidence,
+        notes: notes || null,
+        total: score.total,
+        scoringVersion: score.scoringVersion,
+        createdAt: nowIso,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (/constraint failed|UNIQUE|rec_scorecard_active_unique/i.test(message)) {
+        return json(409, { ok: false, error: "amendment_conflict" });
+      }
+      throw error;
+    }
     if (run.status === "submitted") {
-      await deps.rec.updateRun(runId, { status: "reviewing" }, nowIso);
+      await deps.rec.updateRun(runId, { status: "reviewing" }, nowIso, { expectedStatus: "submitted" });
     }
     await audit(deps, auth.actor, "scorecard_submitted", "run", runId, {
       scorecardId,
@@ -1777,6 +1826,9 @@ async function handleRuns(request, deps, segments) {
     if (read.error) return read.error;
     const run = await deps.rec.findRunById(runId);
     if (!run) return json(404, { ok: false, error: "not_found" });
+    if (run.status === "cancelled") {
+      return json(409, { ok: false, error: "run_cancelled" });
+    }
     // Assignment is required for every reviewer, including the owner.
     const assignment = await deps.rec.findAssignment(runId, auth.actor.email);
     if (!assignment) {
@@ -1924,7 +1976,7 @@ async function handleGatesUpdate(request, deps, gateId) {
       allowed: GATE_TRANSITIONS[gate.status] ?? [],
     });
   }
-  if (!auth.actor.isOwner && gate.status !== "open" && status !== gate.status) {
+  if (!auth.actor.isOwner && (gate.status !== "open" || gate.reviewerEmail !== auth.actor.email)) {
     return json(403, { ok: false, error: "forbidden" });
   }
   const hasResolutionNote = Object.hasOwn(read.body, "resolutionNote");
@@ -1952,7 +2004,11 @@ async function handleGatesUpdate(request, deps, gateId) {
       adjudicationNote,
     },
     nowIso,
+    { expectedStatus: gate.status },
   );
+  if (!updated) {
+    return json(409, { ok: false, error: "conflict" });
+  }
   await audit(deps, auth.actor, "critical_gate_updated", "run", gate.runId, {
     gateId,
     code: gate.code,
@@ -1973,6 +2029,12 @@ async function handleInterviews(request, deps, interviewId, action) {
   if (read.error) return read.error;
   const nowIso = new Date(deps.now).toISOString();
   if (action === "feedback") {
+    if (interview.status !== "scheduled" && interview.status !== "completed") {
+      return json(409, { ok: false, error: "interview_cancelled" });
+    }
+    if (!auth.actor.isOwner && interview.interviewerEmail !== auth.actor.email) {
+      return json(403, { ok: false, error: "forbidden" });
+    }
     const recommendation = cleanString(read.body.recommendation);
     if (!["advance", "hold", "not_progressing"].includes(recommendation)) {
       return json(400, { ok: false, error: "invalid_recommendation" });
@@ -2008,10 +2070,24 @@ async function handleInterviews(request, deps, interviewId, action) {
     });
   }
   if (action === "complete") {
-    if (interview.status === "completed") {
-      return json(409, { ok: false, error: "already_completed" });
+    if (!auth.actor.isOwner && interview.interviewerEmail !== auth.actor.email) {
+      return json(403, { ok: false, error: "forbidden" });
     }
-    await deps.rec.updateInterview(interviewId, { status: "completed" }, nowIso);
+    if (interview.status !== "scheduled") {
+      return json(409, {
+        ok: false,
+        error: interview.status === "completed" ? "already_completed" : "invalid_transition",
+      });
+    }
+    const updatedInterview = await deps.rec.updateInterview(
+      interviewId,
+      { status: "completed" },
+      nowIso,
+      { expectedStatus: "scheduled" },
+    );
+    if (!updatedInterview) {
+      return json(409, { ok: false, error: "conflict" });
+    }
     const application = await deps.rec.findApplicationById(interview.applicationId);
     if (application && application.status === "interview_scheduled") {
       await deps.rec.updateApplicationStatus(application.id, "interview_completed", nowIso);
@@ -2032,7 +2108,7 @@ async function handleInterviews(request, deps, interviewId, action) {
     await audit(deps, auth.actor, "interview_completed", "interview", interviewId, null);
     return json(200, {
       ok: true,
-      interview: await deps.rec.findInterviewById(interviewId),
+      interview: updatedInterview,
     });
   }
   return null;
@@ -2069,7 +2145,11 @@ async function handleOffers(request, deps, offerId, action) {
       offerId,
       { status: "issued", issuedBy: auth.actor.email, issuedAt: nowIso },
       nowIso,
+      { expectedStatus: "draft" },
     );
+    if (!updated) {
+      return json(409, { ok: false, error: "conflict" });
+    }
     await deps.rec.updateApplicationStatus(application.id, "offer", nowIso);
     await deps.rec.insertApplicationEvent({
       id: crypto.randomUUID(),
@@ -2108,7 +2188,11 @@ async function handleOffers(request, deps, offerId, action) {
       offerId,
       { status: offerStatus, respondedAt: nowIso },
       nowIso,
+      { expectedStatus: "issued" },
     );
+    if (!updated) {
+      return json(409, { ok: false, error: "conflict" });
+    }
     await deps.rec.updateApplicationStatus(application.id, applicationStatus, nowIso);
     await deps.rec.insertApplicationEvent({
       id: crypto.randomUUID(),
@@ -2239,8 +2323,11 @@ async function handleStaff(request, deps, url, segments) {
         if (typeof deps.rec.deleteStaffTokens === "function") {
           await deps.rec.deleteStaffTokens(existing.id);
         }
-        await deps.rec.updateStaffStatus(existing.id, "active", null);
+        if (typeof deps.store.deleteAdminSessionsByEmail === "function") {
+          await deps.store.deleteAdminSessionsByEmail(existing.email);
+        }
         await deps.rec.setStaffRole(existing.id, role);
+        await deps.rec.updateStaffStatus(existing.id, "active", null);
       } else {
         await deps.rec.insertStaff({
           id,

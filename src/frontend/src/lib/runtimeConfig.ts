@@ -92,6 +92,10 @@ function describeHttpsUrl(
   if (parsed.username || parsed.password) {
     return `${key} must not contain URL credentials.`;
   }
+  const host = parsed.hostname.toLowerCase();
+  if (host.includes("localhost") && host !== "localhost") {
+    return `${key} must not use a hostname containing "localhost".`;
+  }
   if (
     options.originOnly &&
     (parsed.origin !== value ||

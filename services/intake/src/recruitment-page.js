@@ -1373,23 +1373,39 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     viewRoot.appendChild(section);
   }
 
-  async function boot() {
-    var hash = window.location.hash || "";
-    var match = hash.match(/reviewer=([A-Za-z0-9_-]+)/);
-    if (match) {
-      var token = match[1];
-      if (window.history && window.history.replaceState) {
-        window.history.replaceState(null, "", window.location.pathname);
-      }
+  var sessionEpoch = 0;
+
+  function clearSessionState(message) {
+    sessionEpoch += 1;
+    me = null;
+    cached = { vacancies: null };
+    viewRoot.textContent = "";
+    sessionEmail.textContent = "";
+    sessionRole.textContent = "";
+    showGate(message || "");
+  }
+
+  function showReviewerConfirm(token) {
+    clearSessionState("You have a reviewer invitation link. Click below to accept it and start your session.");
+    var btn = h("button", { type: "button", className: "primary", text: "Accept reviewer invitation" });
+    var holder = h("div", { className: "invite-confirm" }, btn);
+    btn.addEventListener("click", async function () {
+      btn.disabled = true;
       var exchanged = await api("/api/admin/careers/reviewer/exchange", { method: "POST", body: { token: token } });
+      holder.remove();
       if (!exchanged.ok) {
-        showGate(exchanged.status === 429 ? "Too many attempts. Wait a few minutes and try again." : "This invitation link is invalid, used or expired. Ask the owner for a new link.");
+        clearSessionState(exchanged.status === 429 ? "Too many attempts. Wait a few minutes and try again." : "This invitation link is invalid, used or expired. Ask the owner for a new link.");
         return;
       }
-    }
+      await loadMeAndStart();
+    });
+    gateView.appendChild(holder);
+  }
+
+  async function loadMeAndStart() {
     var result = await api("/api/admin/careers/me");
     if (!result.ok || !result.data || !result.data.actor) {
-      showGate(result.status === 404 ? "Recruitment dashboard is not configured on this deployment." : "");
+      clearSessionState(result.status === 404 ? "Recruitment dashboard is not configured on this deployment." : "");
       return;
     }
     me = result.data;
@@ -1401,21 +1417,44 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     switchTabWhenReady();
   }
 
+  async function boot() {
+    var hash = window.location.hash || "";
+    var match = hash.match(/^#reviewer=([A-Za-z0-9_-]{16,200})$/);
+    if (match) {
+      var token = match[1];
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, "", window.location.pathname);
+      }
+      showReviewerConfirm(token);
+      return;
+    }
+    await loadMeAndStart();
+  }
+
   async function switchTabWhenReady() {
+    var epoch = sessionEpoch;
     // Load vacancies once so the applications filter can use them.
     if (!cached.vacancies && can("read")) {
       var result = await api("/api/admin/careers/vacancies");
+      if (epoch !== sessionEpoch) return;
+      if (result.status === 401) {
+        clearSessionState("Your session ended. Sign in again.");
+        return;
+      }
       if (result.ok && result.data) cached.vacancies = result.data.vacancies || [];
     }
+    if (epoch !== sessionEpoch) return;
     await switchTab(state.tab);
   }
 
   byId("refresh-button").addEventListener("click", function () { cached.vacancies = null; void switchTab(state.tab); });
   byId("logout-button").addEventListener("click", async function () {
-    await api("/api/admin/logout", { method: "POST", body: {} });
-    me = null;
-    viewRoot.textContent = "";
-    showGate("Signed out.");
+    var res = await api("/api/admin/logout", { method: "POST", body: {} });
+    if (!res.ok && res.status !== 401) {
+      viewRoot.prepend(h("p", { className: "error", text: "Could not end session on the server. Please retry." }));
+      return;
+    }
+    clearSessionState("Signed out.");
   });
 
   void boot();

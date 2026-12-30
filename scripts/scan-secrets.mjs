@@ -65,12 +65,12 @@ export const CREDENTIAL_PATTERNS = [
   { label: "slack-webhook", pattern: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]{16,}/ },
   { label: "discord-webhook", pattern: /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/ },
   { label: "r2-endpoint", pattern: /https?:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\b/i },
-  { label: "bearer-literal", pattern: /Bearer\s+[A-Za-z0-9._+/=-]{24,}/ },
+  { label: "bearer-literal", pattern: /Bearer\s+[A-Za-z0-9._+/=-]{24,}/i },
   { label: "basic-auth-header", pattern: /Authorization\s*:\s*Basic\s+[A-Za-z0-9+/=]{12,}/i },
   {
     label: "database-url-password",
     pattern:
-      /\b(?:postgres(?:ql)?|mysql2?|mongodb(?:\+srv)?):\/\/(?!user:(?:pass|secret)@10\.0\.0\.5(?:[/?#'"`:\s]|$))[^:\s/'"`]+:[^@\s/'"`]+@(?!localhost(?::\d+)?(?:[/?#'"`\s]|$)|127\.0\.0\.1(?::\d+)?(?:[/?#'"`\s]|$)|host(?:[/?#'"`\s:]|$)|db(?:[/?#'"`\s:]|$)|[^@\s/'"`]*\.(?:invalid|test|internal|example)(?::\d+)?(?:[/?#'"`\s]|$)|example\.(?:com|org|net)(?::\d+)?(?:[/?#'"`\s]|$))(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)/i,
+      /\b(?:postgres(?:ql)?|mysql2?|mongodb(?:\+srv)?):\/\/(?!user:(?:pass|secret)@(?:10\.0\.0\.5|db\.internal)(?:[/?#'"`:\s]|$)|root:hunter2@db\.internal(?:[/?#'"`:\s]|$))[^:\s/'"`]+:[^@\s/'"`]+@(?!localhost(?::\d+)?(?:[/?#'"`\s]|$)|127\.0\.0\.1(?::\d+)?(?:[/?#'"`\s]|$)|host(?:[/?#'"`\s:]|$)|db(?:[/?#'"`\s:]|$)|[^@\s/'"`]*\.(?:invalid|test|example)(?::\d+)?(?:[/?#'"`\s]|$)|example\.(?:com|org|net)(?::\d+)?(?:[/?#'"`\s]|$))(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)/i,
   },
   { label: "jwt", pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./ },
 ];
@@ -102,22 +102,40 @@ function gitBuffer(cwd, args, input) {
 
 /**
  * Walks a `git cat-file --batch` stream. Blobs come back as raw bytes so a
- * binary file cannot be mis-decoded into a false negative.
+ * binary file cannot be mis-decoded into a false negative, and non-blob
+ * payloads are always framed strictly so commit/tree/tag content cannot spoof
+ * batch headers or loop backwards.
  */
 function* parseBatch(buffer) {
   let offset = 0;
   while (offset < buffer.length) {
     const newline = buffer.indexOf(0x0a, offset);
-    if (newline === -1) return;
+    if (newline === -1) {
+      throw new Error("Malformed git cat-file --batch output: missing header terminator.");
+    }
     const header = buffer.toString("utf8", offset, newline);
     offset = newline + 1;
-    const [sha, type, sizeText] = header.split(" ");
-    if (type !== "blob") continue;
+    const parts = header.split(" ");
+    const [sha, type, sizeText] = parts;
+    if (type === "missing") continue;
+    if (parts.length !== 3 || !/^\d+$/.test(sizeText ?? "")) {
+      throw new Error(`Malformed git cat-file --batch header for ${sha || "unknown"}.`);
+    }
     const size = Number(sizeText);
-    if (!Number.isFinite(size)) continue;
+    if (!Number.isSafeInteger(size) || size < 0 || offset + size > buffer.length) {
+      throw new Error(`Malformed or truncated git cat-file --batch payload for ${sha || "unknown"}.`);
+    }
     const body = buffer.subarray(offset, offset + size);
-    offset += size + 1;
-    yield { sha, body };
+    offset += size;
+    if (offset < buffer.length) {
+      if (buffer[offset] !== 0x0a) {
+        throw new Error(`Malformed git cat-file --batch terminator for ${sha || "unknown"}.`);
+      }
+      offset += 1;
+    }
+    if (type === "blob" || type === "commit" || type === "tag") {
+      yield { sha, type, body };
+    }
   }
 }
 

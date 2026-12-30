@@ -13,8 +13,10 @@ export const CRON_OPEN_ID_PREFIX = "cron_";
  * cron_ scheduled-task identities fail closed to participant.
  */
 export function resolvePortalRole(user: Pick<User, "openId" | "portalRole" | "role">): PortalRole {
-  const openId = (user.openId ?? "").trim();
-  if (!openId || openId.startsWith(CRON_OPEN_ID_PREFIX)) return "participant";
+  const openId = typeof user.openId === "string" ? user.openId : "";
+  if (!openId || openId !== openId.trim() || openId.startsWith(CRON_OPEN_ID_PREFIX)) {
+    return "participant";
+  }
   const ownerOpenId = ENV.ownerOpenId.trim();
   if (ownerOpenId && !ownerOpenId.startsWith(CRON_OPEN_ID_PREFIX) && openId === ownerOpenId) {
     return "owner";

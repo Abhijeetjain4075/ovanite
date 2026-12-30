@@ -46,19 +46,17 @@ export default defineConfig(({ mode }) => ({
     emptyOutDir: true,
   },
   server: {
-    host: true,
+    host: process.env.VITE_DEV_HOST?.trim() || "127.0.0.1",
     allowedHosts: [
-      ".manuspre.computer",
-      ".manus.computer",
-      ".manus-asia.computer",
-      ".manuscomputer.ai",
-      ".manusvm.computer",
       "localhost",
       "127.0.0.1",
+      ...(process.env.VITE_DEV_ALLOWED_HOST?.trim()
+        ? [process.env.VITE_DEV_ALLOWED_HOST.trim()]
+        : []),
     ],
     fs: {
       strict: true,
-      deny: ["**/.*"],
+      deny: ["**/.*", "**/.*/**", "*.{crt,pem}", "**/.git/**", ".env", ".env.*"],
     },
   },
 }));

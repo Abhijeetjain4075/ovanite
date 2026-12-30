@@ -165,14 +165,18 @@ export type AuditChainVerification =
  * started the chain, a null-hash row is corruption and cannot reset genesis.
  * V1 and V2 are independently verifiable for backward-compatible migrations.
  */
-export function verifyAuditChain(rows: AuditEventRecord[]): AuditChainVerification {
-  let expectedPrevHash: string | null = null;
+export function verifyAuditChain(
+  rows: AuditEventRecord[],
+  initialPrevHash: string | null = null,
+): AuditChainVerification {
+  let expectedPrevHash: string | null = initialPrevHash;
+  let chainStarted = initialPrevHash !== null;
   let hashedEvents = 0;
   let legacyEvents = 0;
 
   for (const row of rows) {
     if (row.hash == null) {
-      if (hashedEvents > 0) {
+      if (chainStarted) {
         return { valid: false, brokenAtId: row.id, reason: "unhashed_after_chain_started" };
       }
       if (row.prevHash != null) {
@@ -200,6 +204,7 @@ export function verifyAuditChain(rows: AuditEventRecord[]): AuditChainVerificati
       return { valid: false, brokenAtId: row.id, reason: "hash_mismatch" };
     }
     expectedPrevHash = row.hash;
+    chainStarted = true;
     hashedEvents += 1;
   }
 

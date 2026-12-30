@@ -16,12 +16,30 @@ rules:
     pattern-either:
       - pattern: new Function(...)
       - pattern: Function(...)
+      - pattern: globalThis.Function(...)
+      - pattern: window.Function(...)
+      - pattern: self.Function(...)
+      - pattern: global.Function(...)
+      - pattern: new globalThis.Function(...)
+      - pattern: new window.Function(...)
+      - pattern: globalThis["Function"](...)
+      - pattern: $FN.constructor(...)
 
   - id: ovanite-js-indirect-eval
     languages: [javascript, typescript]
     severity: ERROR
     message: Indirect eval executes strings as code in the global scope.
-    pattern: (0, eval)(...)
+    pattern-either:
+      - pattern: ($ANY, eval)(...)
+      - pattern: eval?.(...)
+      - pattern: globalThis.eval(...)
+      - pattern: window.eval(...)
+      - pattern: self.eval(...)
+      - pattern: global.eval(...)
+      - pattern: globalThis["eval"](...)
+      - pattern: window["eval"](...)
+      - pattern: self["eval"](...)
+      - pattern: global["eval"](...)
 
   - id: ovanite-js-timer-string
     languages: [javascript, typescript]
@@ -86,12 +104,12 @@ rules:
       - pattern: child_process.execSync(...)
       - pattern: child_process.execFile(...)
       - pattern: child_process.execFileSync(...)
+      - pattern: child_process.spawn(...)
+      - pattern: child_process.spawnSync(...)
       - pattern: exec(...)
       - pattern: execSync(...)
-      - pattern: 'execFile(..., {..., shell: true, ...})'
-      - pattern: 'execFileSync(..., {..., shell: true, ...})'
-      - pattern: 'spawn(..., {..., shell: true, ...})'
-      - pattern: 'spawnSync(..., {..., shell: true, ...})'
+      - pattern: execFile(...)
+      - pattern: execFileSync(...)
       - pattern: spawn(...)
       - pattern: spawnSync(...)
 
@@ -99,17 +117,15 @@ rules:
     languages: [javascript, typescript]
     severity: WARNING
     message: Constructing SQL queries with template interpolation or concatenation can enable SQL injection; use parameterized queries.
-    pattern-either:
-      - pattern: '$DB.query(`SELECT ... ${...} ...`, ...)'
-      - pattern: '$DB.query(`INSERT ... ${...} ...`, ...)'
-      - pattern: '$DB.query(`UPDATE ... ${...} ...`, ...)'
-      - pattern: '$DB.query(`DELETE ... ${...} ...`, ...)'
-      - pattern: '$DB.execute(`SELECT ... ${...} ...`, ...)'
-      - pattern: '$DB.query("SELECT " + $VALUE, ...)'
-      - pattern: '$DB.query("INSERT " + $VALUE, ...)'
-      - pattern: '$DB.query("UPDATE " + $VALUE, ...)'
-      - pattern: '$DB.query("DELETE " + $VALUE, ...)'
-      - pattern: '$DB.execute("SELECT " + $VALUE, ...)'
+    patterns:
+      - pattern-either:
+          - pattern: '$DB.query($SQL + $VALUE, ...)'
+          - pattern: '$DB.execute($SQL + $VALUE, ...)'
+          - pattern: '$DB.query(`$SQL${$VALUE}...`, ...)'
+          - pattern: '$DB.execute(`$SQL${$VALUE}...`, ...)'
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: '(?is)^["''`\s]*(select|insert|update|delete)\b'
 
   - id: ovanite-js-ssrf-fetch
     languages: [javascript, typescript]
@@ -165,8 +181,13 @@ rules:
     message: yaml.load/unsafe_load without SafeLoader can execute arbitrary code; use yaml.safe_load.
     pattern-either:
       - pattern: yaml.unsafe_load(...)
-      - pattern: yaml.load(...)
-    pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - pattern: yaml.unsafe_load_all(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - patterns:
+          - pattern: yaml.load_all(...)
+          - pattern-not: yaml.load_all(..., Loader=yaml.SafeLoader, ...)
 
   - id: ovanite-python-subprocess-shell
     languages: [python]
@@ -190,15 +211,27 @@ rules:
     languages: [python]
     severity: WARNING
     message: Formatting SQL strings can introduce SQL injection; use bound parameters.
-    pattern-either:
-      - pattern: $CUR.execute(f"SELECT ...")
-      - pattern: $CUR.execute("SELECT ...".format(...))
+    patterns:
+      - pattern-either:
+          - pattern: '$CUR.execute(f"$SQL{$VALUE}...", ...)'
+          - pattern: '$CUR.executemany(f"$SQL{$VALUE}...", ...)'
+          - pattern: '$CUR.execute($SQL.format(...), ...)'
+          - pattern: '$CUR.executemany($SQL.format(...), ...)'
+          - pattern: '$CUR.execute($SQL % $VALUE, ...)'
+          - pattern: '$CUR.executemany($SQL % $VALUE, ...)'
+          - pattern: '$CUR.execute($SQL + $VALUE, ...)'
+          - pattern: '$CUR.executemany($SQL + $VALUE, ...)'
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: '(?is)^["''\s]*(select|insert|update|delete)\b'
 
   - id: ovanite-go-exec-command
     languages: [go]
     severity: WARNING
     message: Review command construction for untrusted input before execution.
-    pattern: exec.Command(...)
+    pattern-either:
+      - pattern: exec.Command(...)
+      - pattern: exec.CommandContext(...)
 
   - id: ovanite-java-runtime-exec
     languages: [java]

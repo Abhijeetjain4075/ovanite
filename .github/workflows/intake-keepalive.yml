@@ -44,10 +44,14 @@ jobs:
             }
           ' "$base"
           body="$(curl -sS --fail --proto '=https' --max-filesize 65536 --max-time 20 --retry 3 --retry-delay 5 "${base}/healthz")"
-          store="$(printf '%s' "$body" | jq -r '.store // "unknown"')"
-          mirror="$(printf '%s' "$body" | jq -r '.mirror // "unknown"')"
+          store="$(printf '%s' "$body" | jq -r 'if (.store | type) == "string" and (.store | test("^[a-z0-9_-]{1,32}$")) then .store else "invalid" end')"
+          mirror="$(printf '%s' "$body" | jq -r 'if (.mirror | type) == "string" and (.mirror | test("^[a-z0-9_-]{1,32}$")) then .mirror else "invalid" end')"
           echo "healthz store=${store} mirror=${mirror}"
           printf '%s' "$body" | jq -e '.ok == true' >/dev/null
+          if [ "$store" = "invalid" ] || [ "$mirror" = "invalid" ]; then
+            echo "Intake healthz returned unexpected store or mirror status token." >&2
+            exit 1
+          fi
           if [ "$mirror" = "unavailable" ]; then
             echo "Intake mirror reported unavailable." >&2
             exit 1

@@ -45,11 +45,62 @@ export function parsePrometheusText(text) {
     const value = Number(rawValue);
     if (!Number.isFinite(value) || value < 0) continue;
     const labels = {};
-    const labelPattern = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"/g;
-    let labelMatch;
-    while ((labelMatch = labelPattern.exec(labelText)) !== null) {
-      labels[labelMatch[1]] = labelMatch[2].replace(/\\([\\n"])/g, (_m, ch) => (ch === "n" ? "\n" : ch));
+    let cursor = 0;
+    let labelsValid = true;
+    while (cursor < labelText.length) {
+      while (cursor < labelText.length && (labelText[cursor] === " " || labelText[cursor] === "\t")) cursor += 1;
+      if (cursor >= labelText.length) break;
+      const keyStart = cursor;
+      if (!/[a-zA-Z_]/.test(labelText[cursor])) {
+        labelsValid = false;
+        break;
+      }
+      cursor += 1;
+      while (cursor < labelText.length && /[a-zA-Z0-9_]/.test(labelText[cursor])) cursor += 1;
+      const key = labelText.slice(keyStart, cursor);
+      while (cursor < labelText.length && (labelText[cursor] === " " || labelText[cursor] === "\t")) cursor += 1;
+      if (labelText[cursor] !== "=" || labelText[cursor + 1] !== "\"") {
+        labelsValid = false;
+        break;
+      }
+      cursor += 2;
+      let val = "";
+      let closed = false;
+      while (cursor < labelText.length) {
+        const ch = labelText[cursor];
+        if (ch === "\\") {
+          const next = labelText[cursor + 1];
+          if (next === undefined) {
+            labelsValid = false;
+            break;
+          }
+          val += next === "n" ? "\n" : next;
+          cursor += 2;
+          continue;
+        }
+        if (ch === "\"") {
+          cursor += 1;
+          closed = true;
+          break;
+        }
+        val += ch;
+        cursor += 1;
+      }
+      if (!closed) {
+        labelsValid = false;
+        break;
+      }
+      labels[key] = val;
+      while (cursor < labelText.length && (labelText[cursor] === " " || labelText[cursor] === "\t")) cursor += 1;
+      if (cursor < labelText.length) {
+        if (labelText[cursor] !== ",") {
+          labelsValid = false;
+          break;
+        }
+        cursor += 1;
+      }
     }
+    if (!labelsValid) continue;
     samples.push({ name, labels, value });
   }
   return samples;
@@ -216,7 +267,7 @@ async function readStreamWithLimit(stream, maxBytes) {
 function requestWithSafeLookup(urlString, { method = "GET", headers = {}, body = null, timeoutMs = 10_000, allowInsecureLocal = false } = {}) {
   const url = new URL(urlString);
   const client = url.protocol === "https:" ? https : http;
-  const lookup = createSafeLookup({ allowInsecureLocal, resolveImpl: dns.lookup });
+  const lookup = createSafeLookup({ allowInsecureLocal, loopbackOnly: allowInsecureLocal, resolveImpl: dns.lookup });
   return new Promise((resolveReq, rejectReq) => {
     const req = client.request(
       url,
@@ -342,13 +393,16 @@ function resolveBaseUrl(raw, allowInsecureLocal) {
   }
   const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   const isLoopback = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
-  if (parsed.protocol === "http:" && !(allowInsecureLocal && isLoopback)) {
-    throw new Error("The portal base URL must use https. Use --allow-insecure-local only for loopback tests.");
-  }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error("The portal base URL must use https.");
   }
-  if (net.isIP(hostname) && isDisallowedIp(hostname, { allowLoopback: allowInsecureLocal })) {
+  if (allowInsecureLocal && !isLoopback) {
+    throw new Error("--allow-insecure-local may only be used against loopback hosts (localhost, 127.0.0.1, [::1]).");
+  }
+  if (parsed.protocol === "http:" && !(allowInsecureLocal && isLoopback)) {
+    throw new Error("The portal base URL must use https. Use --allow-insecure-local only for loopback tests.");
+  }
+  if (net.isIP(hostname) && !allowInsecureLocal && isDisallowedIp(hostname, { allowLoopback: false })) {
     throw new Error("The portal base URL must not target a non-public IP address.");
   }
   return parsed.origin;

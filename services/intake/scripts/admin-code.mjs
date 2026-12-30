@@ -12,8 +12,9 @@
  *   node services/intake/scripts/admin-code.mjs \
  *     --token-file ~/.config/ovanite/intake-admin-token
  *
- * With a dedicated authenticator secret:
- *   ADMIN_TOTP_SECRET=<base32> node services/intake/scripts/admin-code.mjs
+ * With a dedicated authenticator secret file (recommended):
+ *   node services/intake/scripts/admin-code.mjs \
+ *     --totp-secret-file ~/.config/ovanite/intake-totp-secret
  */
 import { readFile } from "node:fs/promises";
 
@@ -31,13 +32,17 @@ function argument(argv, name) {
 
 const argv = process.argv.slice(2);
 const tokenFile = argument(argv, "--token-file");
+const totpSecretFile = argument(argv, "--totp-secret-file");
 const token = tokenFile
   ? (await readFile(tokenFile, "utf8")).trim()
   : (process.env.INTAKE_ADMIN_TOKEN ?? "").trim();
+const totpSecret = totpSecretFile
+  ? (await readFile(totpSecretFile, "utf8")).trim()
+  : process.env.ADMIN_TOTP_SECRET;
 
 try {
   const secret = await resolveTotpSecret({
-    totpSecret: process.env.ADMIN_TOTP_SECRET,
+    totpSecret,
     token,
     allowTokenDerived: process.env.ALLOW_TOKEN_DERIVED_TOTP === "1",
   });

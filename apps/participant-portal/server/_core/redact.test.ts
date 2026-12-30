@@ -26,7 +26,7 @@ describe("describeDatabaseError", () => {
   });
 
   it("rejects unsafe names and non-object throws", () => {
-    expect(describeDatabaseError({ name: "mysql://root:hunter2@db.internal/prod" }))
+    expect(describeDatabaseError({ name: "mysql://root:hunter2@db.example/prod" }))
       .toEqual({ name: "Error", code: null, category: "unknown" });
     expect(describeDatabaseError("boom")).toEqual({ name: "Error", code: null, category: "unknown" });
   });
@@ -48,9 +48,9 @@ describe("safe logging helpers", () => {
 
   it("redacts operational exception messages", () => {
     const log = describeOperationalFailure("oauth_sync",
-      Object.assign(new Error("https://db.internal/token?secret=abc"), { code: "ETIMEDOUT" }));
+      Object.assign(new Error("https://db.example/token?secret=abc"), { code: "ETIMEDOUT" }));
     expect(log).toBe("[Operation] oauth_sync failed (name=Error, code=ETIMEDOUT, category=timeout)");
-    expect(log).not.toContain("db.internal");
+    expect(log).not.toContain("db.example");
     expect(log).not.toContain("secret=abc");
   });
 });

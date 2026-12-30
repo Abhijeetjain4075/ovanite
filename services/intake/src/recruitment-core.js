@@ -32,7 +32,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const MAX_MULTIPART_BYTES = MAX_TOTAL_BYTES + 512 * 1024;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_PATTERN = /^[0-9+()\-.\s]{5,40}$/;
-const REFERENCE_PATTERN = /^OVA-\d{4}-[A-Z]{2,5}-[A-Z0-9]{8}$/;
+const REFERENCE_PATTERN = /^OVA-\d{4}-[A-Z]{2,5}-[A-Z0-9]{8,20}$/;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REFERENCE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -42,6 +42,8 @@ const SUBMIT_LIMITS = [
   { bucket: "day", windowMs: 24 * 60 * 60 * 1000, max: 20 },
 ];
 const STATUS_LIMIT = { windowMs: 60 * 60 * 1000, max: 30 };
+const STATUS_TARGET_LIMIT = { windowMs: 60 * 60 * 1000, max: 15 };
+const PUBLIC_VACANCY_LIMIT = { windowMs: 60 * 1000, max: 120 };
 
 const BASE_HEADERS = {
   "cache-control": "no-store",
@@ -87,9 +89,33 @@ function isHttpsUrl(value) {
 
 function requestAddress(request, deps) {
   return clientAddressFrom(request, {
+    trustCfConnectingIp: deps?.trustCfConnectingIp === true,
     trustForwardedFor: deps?.trustForwardedFor === true,
+    forwardedHops: deps?.forwardedHops,
   });
 }
+
+async function limitPublicVacancyRead(request, deps) {
+  if (typeof deps?.store?.takeRateToken !== "function") return null;
+  const now = Number.isFinite(deps.now) ? deps.now : Date.now();
+  const windowStart = Math.floor(now / PUBLIC_VACANCY_LIMIT.windowMs) * PUBLIC_VACANCY_LIMIT.windowMs;
+  const fingerprint = await sha256Hex(
+    `${deps.rateSalt ?? "ovanite-intake"}:careers-vacancies:${requestAddress(request, deps)}`,
+  );
+  const count = await deps.store.takeRateToken(`${fingerprint}:vacancies:${windowStart}`, windowStart);
+  if (count > PUBLIC_VACANCY_LIMIT.max) {
+    return json(
+      429,
+      { ok: false, error: "rate_limited" },
+      { "retry-after": String(retryAfterSeconds(windowStart, PUBLIC_VACANCY_LIMIT.windowMs, now)) },
+    );
+  }
+  return null;
+}
+
+const PUBLIC_CACHE_HEADERS = {
+  "cache-control": "public, max-age=30, stale-while-revalidate=60",
+};
 
 function methodNotAllowed(allow) {
   return json(405, { ok: false, error: "method_not_allowed" }, { allow });
@@ -129,12 +155,18 @@ export async function handlePublicVacancies(request, deps) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return methodNotAllowed("GET");
   }
+  const limited = await limitPublicVacancyRead(request, deps);
+  if (limited) return limited;
   const vacancies = await deps.store.listPublishedVacancies();
-  return json(200, {
-    ok: true,
-    count: vacancies.length,
-    vacancies: vacancies.map(publicVacancy),
-  });
+  return json(
+    200,
+    {
+      ok: true,
+      count: vacancies.length,
+      vacancies: vacancies.map(publicVacancy),
+    },
+    PUBLIC_CACHE_HEADERS,
+  );
 }
 
 /** GET /api/careers/vacancies/<slug> — only a published vacancy resolves. */
@@ -142,6 +174,8 @@ export async function handlePublicVacancyDetail(request, deps) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return methodNotAllowed("GET");
   }
+  const limited = await limitPublicVacancyRead(request, deps);
+  if (limited) return limited;
   const slug =
     new URL(request.url).pathname.split("/").filter(Boolean).pop() ?? "";
   if (!/^[a-z0-9-]{2,80}$/.test(slug)) {
@@ -151,7 +185,7 @@ export async function handlePublicVacancyDetail(request, deps) {
   if (!vacancy || vacancy.status !== "published") {
     return json(404, { ok: false, error: "not_found" });
   }
-  return json(200, { ok: true, vacancy: publicVacancy(vacancy) });
+  return json(200, { ok: true, vacancy: publicVacancy(vacancy) }, PUBLIC_CACHE_HEADERS);
 }
 
 export function validateApplicationInput(body) {
@@ -290,11 +324,11 @@ async function readApplicationRequest(request) {
   return { body: bounded.value, files: [] };
 }
 
-/** Non-sequential, non-predictable reference: OVA-YYYY-CODE-XXXXXXXX. */
+/** Non-sequential, non-predictable reference: OVA-YYYY-CODE-XXXXXXXXXXXXXXXX (80 bits). */
 export function generateReference(vacancyCode, now = Date.now()) {
   const year = new Date(now).getUTCFullYear();
   const code = String(vacancyCode ?? "GEN").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 5) || "GEN";
-  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
   let random = "";
   for (const byte of bytes) random += REFERENCE_ALPHABET[byte % REFERENCE_ALPHABET.length];
   return `OVA-${year}-${code}-${random}`;
@@ -466,7 +500,6 @@ export async function handleApplicationSubmit(request, deps) {
     return json(200, {
       ok: true,
       status: "duplicate",
-      reference: existing.reference,
     });
   }
 
@@ -502,7 +535,7 @@ export async function handleApplicationSubmit(request, deps) {
       });
     }
 
-    await store.insertApplication(
+    const inserted = await store.insertApplication(
       {
         id: applicationId,
         reference,
@@ -528,6 +561,16 @@ export async function handleApplicationSubmit(request, deps) {
       },
       artifacts,
     );
+    if (inserted === false) {
+      for (const key of storedKeys) {
+        try {
+          await attachments.delete(key);
+        } catch {
+          // Best-effort cleanup when vacancy closed during upload.
+        }
+      }
+      return json(404, { ok: false, error: "vacancy_not_open" });
+    }
   } catch (error) {
     for (const key of storedKeys) {
       try {
@@ -543,7 +586,6 @@ export async function handleApplicationSubmit(request, deps) {
         return json(200, {
           ok: true,
           status: "duplicate",
-          reference: raced.reference,
         });
       }
     }
@@ -638,12 +680,33 @@ export async function handleApplicationStatus(request, deps) {
     return json(400, { ok: false, error: "invalid" });
   }
 
+  const targetRefHash = await sha256Hex(`${rateSalt}:careers-status-ref:${reference}`);
+  const targetEmailHash = await sha256Hex(`${rateSalt}:careers-status-email:${email.toLowerCase()}`);
+  if (typeof store.readRateToken === "function") {
+    const refUsed = Number(await store.readRateToken(`${targetRefHash}:${windowStart}`));
+    const emailUsed = Number(await store.readRateToken(`${targetEmailHash}:${windowStart}`));
+    if (
+      (Number.isFinite(refUsed) && refUsed >= STATUS_TARGET_LIMIT.max) ||
+      (Number.isFinite(emailUsed) && emailUsed >= STATUS_TARGET_LIMIT.max)
+    ) {
+      return json(
+        429,
+        { ok: false, error: "rate_limited" },
+        { "retry-after": String(retryAfterSeconds(windowStart, STATUS_TARGET_LIMIT.windowMs, now)) },
+      );
+    }
+  }
+
   const application = await store.findApplicationByReference(reference);
   const emailMatches = await constantTimeEqual(
     email.toLowerCase(),
     application ? String(application.email ?? "").toLowerCase() : "\u0000none",
   );
   if (!application || !emailMatches) {
+    if (typeof store.takeRateToken === "function") {
+      await store.takeRateToken(`${targetRefHash}:${windowStart}`, windowStart);
+      await store.takeRateToken(`${targetEmailHash}:${windowStart}`, windowStart);
+    }
     return json(404, { ok: false, error: "not_found" });
   }
 

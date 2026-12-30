@@ -183,16 +183,18 @@ describe("createSupabaseClient", () => {
     const fake = createFakeSupabase();
     const client = createSupabaseClient({ url: PROJECT_URL, serviceKey: KEY, fetcher: fake.fetcher });
     const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
-    await client.uploadObject("intake/2026/11/a b.zip", bytes, "application/zip");
+    await client.uploadObject("intake/2026/11/a_b.zip", bytes, "application/zip");
     const call = fake.calls.at(-1);
     assert.equal(call.method, "POST");
     assert.equal(
       call.url.pathname,
-      "/storage/v1/object/intake-attachments/intake/2026/11/a%20b.zip",
+      "/storage/v1/object/intake-attachments/intake/2026/11/a_b.zip",
     );
     assert.equal(call.headers["x-upsert"], "true");
     assert.equal(call.headers["cache-control"], "max-age=0, no-store");
-    assert.deepEqual(fake.objects.get("intake/2026/11/a b.zip").bytes, bytes);
+    assert.deepEqual(fake.objects.get("intake/2026/11/a_b.zip").bytes, bytes);
+    await assert.rejects(() => client.uploadObject("intake/2026/11/a b.zip", bytes, "application/zip"), /Invalid mirror object key/);
+    await assert.rejects(() => client.uploadObject("intake/../secret.zip", bytes, "application/zip"), /Invalid mirror object key/);
   });
 
   it("treats a missing object as absent and deletes idempotently", async () => {

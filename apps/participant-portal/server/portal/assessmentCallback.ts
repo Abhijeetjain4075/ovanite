@@ -15,34 +15,50 @@ const MIN_CALLBACK_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const MAX_REPORT_BYTES = 450_000;
 
+const UNSAFE_TEXT_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+
+function cleanFindingText(max: number) {
+  return z.string().transform(value =>
+    value.replace(UNSAFE_TEXT_RE, "").trim().slice(0, max),
+  );
+}
+
+function isSafeReferenceUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+    return url.protocol === "https:" && !url.username && !url.password &&
+      (url.port === "" || url.port === "443") &&
+      Boolean(host) && !host.endsWith(".") &&
+      host !== "localhost" && !host.endsWith(".localhost") &&
+      !host.endsWith(".local") && !host.endsWith(".internal") &&
+      !host.endsWith(".home.arpa") && host !== "home.arpa" &&
+      isIP(bare) === 0;
+  } catch {
+    return false;
+  }
+}
+
 const countSchema = z.number().int().min(0).max(1000000000);
 const findingSchema = z.object({
-  tool: z.string().trim().min(1).max(40),
+  tool: cleanFindingText(40).refine(value => value.length >= 1, "Finding tool is required."),
   type: z.enum(["vulnerability", "secret", "misconfiguration", "license", "other"]),
   severity: z.enum(["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]),
-  ruleId: z.string().trim().max(200),
-  title: z.string().trim().max(500),
-  message: z.string().trim().max(1500),
-  path: z.string().trim().max(1024),
+  ruleId: cleanFindingText(200),
+  title: cleanFindingText(500),
+  message: cleanFindingText(1500),
+  path: cleanFindingText(1024),
   line: z.number().int().min(1).max(100000000).optional(),
-  packageName: z.string().trim().max(200).optional(),
-  installedVersion: z.string().trim().max(100).optional(),
-  fixedVersion: z.string().trim().max(100).optional(),
-  referenceUrl: z.string().url().max(2048).refine(value => {
-    try {
-      const url = new URL(value);
-      const host = url.hostname.toLowerCase();
-      const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-      return url.protocol === "https:" && !url.username && !url.password &&
-        (url.port === "" || url.port === "443") &&
-        Boolean(host) && !host.endsWith(".") &&
-        host !== "localhost" && !host.endsWith(".localhost") &&
-        !host.endsWith(".local") && !host.endsWith(".internal") &&
-        isIP(bare) === 0;
-    } catch {
-      return false;
-    }
-  }, "References must use public HTTPS URLs without embedded credentials.").optional(),
+  packageName: cleanFindingText(200).optional(),
+  installedVersion: cleanFindingText(100).optional(),
+  fixedVersion: cleanFindingText(100).optional(),
+  referenceUrl: z.string().optional().transform(value => {
+    if (typeof value !== "string") return undefined;
+    const cleaned = value.replace(UNSAFE_TEXT_RE, "").trim();
+    if (!cleaned || cleaned.length > 2048) return undefined;
+    return isSafeReferenceUrl(cleaned) ? cleaned : undefined;
+  }),
 }).strict();
 
 const reportSchema = z.object({
