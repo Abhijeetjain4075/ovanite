@@ -23,6 +23,7 @@ export type SessionPayload = {
   openId: string;
   appId: string;
   name: string;
+  sv?: number;
 };
 
 const EXCHANGE_TOKEN_PATH = `/webdev.v1.WebDevAuthPublicService/ExchangeToken`;
@@ -250,13 +251,14 @@ class SDKServer {
    */
   async createSessionToken(
     openId: string,
-    options: { expiresInMs?: number; name?: string } = {}
+    options: { expiresInMs?: number; name?: string; sessionVersion?: number } = {}
   ): Promise<string> {
     return this.signSession(
       {
         openId,
         appId: ENV.appId,
         name: options.name || "",
+        sv: options.sessionVersion ?? 1,
       },
       options
     );
@@ -270,11 +272,16 @@ class SDKServer {
     const expiresInMs = options.expiresInMs ?? SESSION_LIFETIME_MS;
     const expirationSeconds = Math.floor((issuedAt + expiresInMs) / 1000);
     const secretKey = this.getSessionSecret();
+    const sv = payload.sv ?? 1;
+    if (!Number.isSafeInteger(sv) || sv < 1) {
+      throw new Error("Session version must be a positive integer");
+    }
 
     return new SignJWT({
       openId: payload.openId,
       appId: payload.appId,
       name: payload.name,
+      sv,
     })
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setIssuedAt(Math.floor(issuedAt / 1000))
@@ -284,7 +291,7 @@ class SDKServer {
 
   async verifySession(
     cookieValue: string | undefined | null
-  ): Promise<{ openId: string; appId: string; name: string } | null> {
+  ): Promise<{ openId: string; appId: string; name: string; sv?: number } | null> {
     if (!cookieValue) {
       return null;
     }
@@ -300,14 +307,17 @@ class SDKServer {
         requiredClaims: ["exp", "iat"],
         clockTolerance: SESSION_CLOCK_SKEW_SECONDS,
       });
-      const { openId, appId, name, iat, exp } = payload as Record<string, unknown>;
+      const { openId, appId, name, iat, exp, sv } = payload as Record<string, unknown>;
       const nowSeconds = Math.floor(Date.now() / 1000);
       const maxLifetimeSeconds = SESSION_LIFETIME_MS / 1000 + SESSION_CLOCK_SKEW_SECONDS;
+      const validSv =
+        sv === undefined || (typeof sv === "number" && Number.isSafeInteger(sv) && sv >= 1);
 
       if (
         !isNonEmptyString(openId) ||
         (!isNonEmptyString(appId) || appId !== ENV.appId) ||
         typeof name !== "string" ||
+        !validSv ||
         typeof iat !== "number" ||
         !Number.isFinite(iat) ||
         typeof exp !== "number" ||
@@ -324,6 +334,7 @@ class SDKServer {
         openId,
         appId,
         name,
+        ...(typeof sv === "number" ? { sv } : {}),
       };
     } catch (error) {
       console.warn(describeOperationalFailure("auth_session_verify", error));
@@ -392,7 +403,7 @@ class SDKServer {
     if (session.openId.startsWith(CRON_OPEN_ID_PREFIX)) {
       const userInfo = await this.getUserInfoWithJwt(sessionToken ?? "");
       const projectId = (userInfo as { projectId?: unknown }).projectId;
-      if (ENV.appId && typeof projectId === "string" && projectId !== ENV.appId) {
+      if (ENV.appId && (typeof projectId !== "string" || projectId !== ENV.appId)) {
         throw ForbiddenError("Cron session project mismatch");
       }
       if (userInfo.openId !== session.openId) {
@@ -414,7 +425,7 @@ class SDKServer {
       try {
         const userInfo = await this.getUserInfoWithJwt(sessionToken ?? "");
         const projectId = (userInfo as { projectId?: unknown }).projectId;
-        if (ENV.appId && typeof projectId === "string" && projectId !== ENV.appId) {
+        if (ENV.appId && (typeof projectId !== "string" || projectId !== ENV.appId)) {
           throw ForbiddenError("OAuth project mismatch");
         }
         if (userInfo.openId !== sessionUserId) {
@@ -436,6 +447,14 @@ class SDKServer {
 
     if (!user) {
       throw ForbiddenError("User not found");
+    }
+
+    if (
+      typeof session.sv !== "number" ||
+      !Number.isSafeInteger(session.sv) ||
+      session.sv !== user.sessionVersion
+    ) {
+      throw ForbiddenError("Session revoked");
     }
 
     // lastSignedIn is updated at OAuth sign-in, not on every API call.
@@ -462,6 +481,7 @@ function buildCronUser(
     loginMethod: null,
     role: "user",
     portalRole: "participant",
+    sessionVersion: 1,
     createdAt: now,
     updatedAt: now,
     lastSignedIn: now,

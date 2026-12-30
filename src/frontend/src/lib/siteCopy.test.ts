@@ -82,6 +82,12 @@ describe("safeHref", () => {
     expect(safeHref("JAVASCRIPT:alert(1)", "/products")).toBe("/products");
     expect(safeHref("data:text/html,<script>", "/products")).toBe("/products");
     expect(safeHref("/\\evil.example", "/products")).toBe("/products");
+    expect(safeHref("/%2f/evil.example", "/products")).toBe("/products");
+    expect(safeHref("/%5cevil.example", "/products")).toBe("/products");
+    expect(safeHref("/%2e%2e/admin", "/products")).toBe("/products");
+    expect(safeHref("/a/../admin", "/products")).toBe("/products");
+    expect(safeHref("/./products", "/products")).toBe("/products");
+    expect(safeHref("/products%00", "/products")).toBe("/products");
     expect(safeHref("products", "/products")).toBe("/products");
   });
 

@@ -206,8 +206,7 @@ export default function AdminProducts() {
                   imageUrl = null;
                 }
               }
-              const previewAllowed =
-                isPublished || previewedDraftIds.has(String(product.id));
+              const previewAllowed = previewedDraftIds.has(String(product.id));
               const link = safeProductLink(product.link);
               return (
                 <li

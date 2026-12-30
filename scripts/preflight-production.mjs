@@ -185,6 +185,9 @@ function hasTlsDatabaseParam(databaseUrl) {
 }
 
 function isCanonicalPrincipal(value) {
+  if (value === "2vxsx-fae" || value === "aaaaa-aa") {
+    return false;
+  }
   try {
     return Principal.fromText(value).toText() === value;
   } catch {

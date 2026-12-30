@@ -22,6 +22,7 @@ export const users = mysqlTable("users", {
   portalRole: mysqlEnum("portalRole", ["participant", "owner", "editor", "viewer"])
     .default("participant")
     .notNull(),
+  sessionVersion: int("sessionVersion").default(1).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
@@ -88,6 +89,9 @@ export const submissions = mysqlTable(
     index("submissions_participant_idx").on(table.participantId, table.status),
     index("submissions_status_created_idx").on(table.status, table.createdAt),
     index("submissions_category_idx").on(table.category),
+    // Note: migration 0006 replaces this index with a stored generated column
+    // `activeRepositoryKey` (NULL when status = 'withdrawn') and unique index
+    // `submissions_active_repository_key_uq` so withdrawn entries release the repo.
     uniqueIndex("submissions_repository_key_uq").on(table.repositoryKey),
   ],
 );

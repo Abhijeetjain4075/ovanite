@@ -600,14 +600,31 @@ export async function exportSubmissions({
       );
       if (!response.ok) {
         throw new Error(
-          `Downloading ${file.name} of ${reference} failed with HTTP ${response.status}.`,
+          `Downloading ${sanitizeDisplayText(file.name)} of ${reference} failed with HTTP ${response.status}.`,
         );
       }
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const bytes = await readResponseBytesBounded(
+        response,
+        MAX_DOWNLOAD_BYTES,
+        sanitizeDisplayText(file.name ?? file.id),
+      );
+      const actualDigest = createHash("sha256").update(bytes).digest("hex");
+      const expectedDigest =
+        typeof file.digest === "string" ? file.digest.trim().toLowerCase() : "";
+      if (expectedDigest && actualDigest !== expectedDigest) {
+        throw new Error(
+          `SHA-256 mismatch for ${sanitizeDisplayText(file.name ?? file.id)} of ${reference}.`,
+        );
+      }
       const name = disambiguateFileName(file.name, usedNames);
       const relative = join("attachments", reference, name);
       await writePrivateFile(resolveInsideRoot(root, relative), bytes);
-      const saved = { name: file.name, size: file.size, path: relative };
+      const saved = {
+        name: file.name,
+        size: bytes.length,
+        digest: actualDigest,
+        path: relative,
+      };
       downloaded.push({ name, bytes });
 
       if (extract) {

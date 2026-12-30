@@ -414,18 +414,18 @@ export function createRecruitmentStore(db) {
       if (Number(result?.meta?.changes ?? 0) === 0) return null;
       return this.findVacancyById(id);
     },
-    async updateVacancyStatus(id, status, publishedAt, actorEmail, nowIso) {
-      await run(
-        `UPDATE rec_vacancy
+    async updateVacancyStatus(id, status, publishedAt, actorEmail, nowIso, options = {}) {
+      let sql = `UPDATE rec_vacancy
             SET status = ?, published_at = COALESCE(?, published_at),
                 updated_by = ?, updated_at = ?, version = version + 1
-          WHERE id = ?`,
-        status,
-        publishedAt ?? null,
-        actorEmail,
-        nowIso,
-        id,
-      );
+          WHERE id = ?`;
+      const params = [status, publishedAt ?? null, actorEmail, nowIso, id];
+      if (options.expectedStatus !== undefined) {
+        sql += " AND status = ?";
+        params.push(options.expectedStatus);
+      }
+      const result = await run(sql, ...params);
+      return Number(result?.meta?.changes ?? 0) > 0;
     },
     async insertVacancyEvent(entry) {
       await run(
@@ -584,13 +584,14 @@ export function createRecruitmentStore(db) {
       );
       return { rows: rows.map(applicationFromRow), total: Number(totalRow?.total ?? 0) };
     },
-    async updateApplicationStatus(id, status, nowIso) {
-      const result = await run(
-        "UPDATE rec_application SET status = ?, updated_at = ? WHERE id = ?",
-        status,
-        nowIso,
-        id,
-      );
+    async updateApplicationStatus(id, status, nowIso, options = {}) {
+      let sql = "UPDATE rec_application SET status = ?, updated_at = ? WHERE id = ?";
+      const params = [status, nowIso, id];
+      if (options.expectedStatus !== undefined) {
+        sql += " AND status = ?";
+        params.push(options.expectedStatus);
+      }
+      const result = await run(sql, ...params);
       return Number(result?.meta?.changes ?? 0) > 0;
     },
     async listApplicationArtifacts(applicationId) {
@@ -1389,20 +1390,26 @@ export function createRecruitmentStore(db) {
         createdAt: row.created_at,
       };
     },
-    async updatePrivacyRequest(id, fields, nowIso) {
+    async updatePrivacyRequest(id, fields, nowIso, options = {}) {
       const current = await this.findPrivacyRequestById(id);
       if (!current) return null;
       const next = { ...current, ...fields };
-      await run(
-        `UPDATE rec_privacy_request
+      let sql = `UPDATE rec_privacy_request
             SET status = ?, resolution_note = ?, updated_at = ?, completed_at = ?
-          WHERE id = ?`,
+          WHERE id = ?`;
+      const params = [
         next.status,
         next.resolutionNote ?? null,
         nowIso,
         next.completedAt ?? null,
         id,
-      );
+      ];
+      if (options.expectedStatus !== undefined) {
+        sql += " AND status = ?";
+        params.push(options.expectedStatus);
+      }
+      const result = await run(sql, ...params);
+      if (Number(result?.meta?.changes ?? 0) === 0) return null;
       return this.findPrivacyRequestById(id);
     },
 

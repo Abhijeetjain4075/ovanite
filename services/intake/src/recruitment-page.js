@@ -371,7 +371,7 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     var result = await api(path, options);
     if (button) button.disabled = false;
     if (result.status === 401) {
-      showGate("Your session ended. Sign in again.");
+      clearSessionState("Your session ended. Sign in again.");
       return null;
     }
     if (!result.ok) {
@@ -635,8 +635,9 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     if (filter.status) params.push("status=" + encodeURIComponent(filter.status));
     if (filter.vacancyId) params.push("vacancyId=" + encodeURIComponent(filter.vacancyId));
     if (filter.q) params.push("q=" + encodeURIComponent(filter.q));
+    var epoch = sessionEpoch;
     var result = await call("/api/admin/careers/applications?limit=200" + (params.length ? "&" + params.join("&") : ""));
-    if (!result) return;
+    if (!result || epoch !== sessionEpoch || !me) return;
     var apps = result.data.applications || [];
     var layout = h("div", { className: "apps-layout" });
     var list = h("div", { className: "stack" });
@@ -1379,6 +1380,8 @@ export const RECRUITMENT_PAGE_JS = `(() => {
     sessionEpoch += 1;
     me = null;
     cached = { vacancies: null };
+    state.selectedApplicationId = null;
+    clearMessages();
     viewRoot.textContent = "";
     sessionEmail.textContent = "";
     sessionRole.textContent = "";
@@ -1449,7 +1452,13 @@ export const RECRUITMENT_PAGE_JS = `(() => {
 
   byId("refresh-button").addEventListener("click", function () { cached.vacancies = null; void switchTab(state.tab); });
   byId("logout-button").addEventListener("click", async function () {
-    var res = await api("/api/admin/logout", { method: "POST", body: {} });
+    var res;
+    try {
+      res = await api("/api/admin/logout", { method: "POST", body: {} });
+    } catch (_err) {
+      viewRoot.prepend(h("p", { className: "error", text: "Could not end session on the server. Please retry." }));
+      return;
+    }
     if (!res.ok && res.status !== 401) {
       viewRoot.prepend(h("p", { className: "error", text: "Could not end session on the server. Please retry." }));
       return;

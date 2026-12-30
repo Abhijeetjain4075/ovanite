@@ -1,3 +1,5 @@
+import { parseMysqlPoolOptions } from "../db";
+
 export type PortalRuntimeEnv = Record<string, string | undefined>;
 
 export type PortalReadinessResult = {
@@ -22,12 +24,8 @@ function hasValidHttpsUrl(value: string): boolean {
 function hasValidMysqlUrl(value: string): boolean {
   if (!value) return false;
   try {
-    const parsed = new URL(value);
-    return (
-      (parsed.protocol === "mysql:" || parsed.protocol === "mysql2:") &&
-      Boolean(parsed.hostname) &&
-      Boolean(parsed.pathname.replace(/^\//, ""))
-    );
+    parseMysqlPoolOptions(value, process.env.NODE_ENV === "production");
+    return true;
   } catch {
     return false;
   }

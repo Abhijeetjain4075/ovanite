@@ -47,6 +47,24 @@ describe("participant portal readiness", () => {
     ).toContain("DATABASE_URL (must be a valid MySQL connection URL)");
   });
 
+  it("rejects disabled or downgraded TLS parameters on DATABASE_URL in production", () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      for (const suffix of ["?ssl=false", "?ssl-mode=DISABLED", "?sslmode=preferred"]) {
+        expect(
+          missingPortalRuntimeConfig({
+            ...validEnv,
+            DATABASE_URL: `mysql://portal:test@db.example.invalid/portal${suffix}`,
+          }),
+        ).toContain("DATABASE_URL (must be a valid MySQL connection URL)");
+      }
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
   it("does not probe a database when required settings are missing", async () => {
     const probe = vi.fn(async () => {});
     const result = await checkPortalReadiness(

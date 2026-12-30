@@ -44,8 +44,10 @@ export function useIsOwnerClaimed() {
 }
 
 /**
- * One-time ownership claim. Succeeds only while no owner exists and `email`
- * matches the configured owner address; the backend traps otherwise.
+ * Ownership claim. Succeeds only when no active configured owner exists, the
+ * caller's principal matches the configured `ownerPrincipalText`, and `email`
+ * matches the configured owner address; stale unconfigured owners are cleared.
+ * The backend traps otherwise.
  */
 export function useClaimOwner() {
   const { actor } = useBackendActor();

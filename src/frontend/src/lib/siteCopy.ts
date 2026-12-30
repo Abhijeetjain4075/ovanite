@@ -44,11 +44,38 @@ function stored(value: string | undefined): string | undefined {
   return value.trim() === "" ? undefined : value;
 }
 
+function hasDangerousHrefEncoding(value: string): boolean {
+  for (let i = 0; i + 2 < value.length; i += 1) {
+    if (value[i] !== "%") continue;
+    const hex = value.slice(i + 1, i + 3);
+    if (!/^[0-9a-fA-F]{2}$/.test(hex)) continue;
+    const byteVal = Number.parseInt(hex, 16);
+    if (
+      byteVal === 0x2f ||
+      byteVal === 0x5c ||
+      byteVal === 0x2e ||
+      byteVal <= 0x1f ||
+      byteVal === 0x7f
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDotSegment(path: string): boolean {
+  const withoutQueryOrHash = path.split(/[?#]/, 1)[0] ?? "";
+  return withoutQueryOrHash
+    .split("/")
+    .some((segment) => segment === "." || segment === "..");
+}
+
 /**
  * Resolves a stored site-copy href to something safe to render as an anchor.
  * Only clean HTTPS URLs (returned normalized via `url.toString()`) and
- * same-origin root-relative paths without control chars or backslashes are
- * allowed; anything else falls back to the default route.
+ * same-origin root-relative paths without control chars, backslashes, dangerous
+ * percent-encoding, or dot segments are allowed; anything else falls back to
+ * the default route.
  */
 export function safeHref(value: string | undefined, fallback: string): string {
   const candidate = stored(value);
@@ -59,7 +86,13 @@ export function safeHref(value: string | undefined, fallback: string): string {
   const httpsUrl = parseSafeHttpsUrl(href);
   if (httpsUrl) return httpsUrl.toString();
 
-  if (href.startsWith("/") && !href.startsWith("//") && !href.includes("\\")) {
+  if (
+    href.startsWith("/") &&
+    !href.startsWith("//") &&
+    !href.includes("\\") &&
+    !hasDangerousHrefEncoding(href) &&
+    !hasDotSegment(href)
+  ) {
     try {
       const resolved = new URL(href, RELATIVE_BASE);
       if (resolved.origin === RELATIVE_BASE) {

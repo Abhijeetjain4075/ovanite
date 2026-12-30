@@ -546,7 +546,7 @@ export async function handleSubmission(request, deps) {
     if (error && error.code === "DUPLICATE") {
       const raced = await store.findByDedupe(kind, dedupeHash);
       if (raced) {
-        return json(200, { ok: true, status: "duplicate", reference: raced });
+        return json(200, { ok: true, status: "duplicate" });
       }
     }
     console.error(

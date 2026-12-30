@@ -1,4 +1,5 @@
 import { COOKIE_NAME } from "@shared/const";
+import * as db from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
@@ -21,7 +22,14 @@ export const appRouter = router({
       updatedAt: ctx.user.updatedAt,
       lastSignedIn: ctx.user.lastSignedIn,
     } : null),
-    logout: publicProcedure.mutation(({ ctx }) => {
+    logout: publicProcedure.mutation(async ({ ctx }) => {
+      if (ctx.user && !ctx.user.isCron && ctx.user.id > 0) {
+        try {
+          await db.incrementUserSessionVersion(ctx.user.id);
+        } catch {
+          console.warn("[Auth] Failed to increment sessionVersion on logout");
+        }
+      }
       const cookieOptions = getSessionCookieOptions(ctx.req);
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
       return {

@@ -50,6 +50,13 @@
       "when": 1798600000000,
       "tag": "0006_identity_collation_and_active_repo_unique",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "5",
+      "when": 1798700000000,
+      "tag": "0007_user_session_version",
+      "breakpoints": true
     }
   ]
 }

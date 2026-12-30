@@ -778,13 +778,17 @@ async function handleVacancies(request, deps, segments) {
     const nowIso = new Date(deps.now).toISOString();
     const publishedAt =
       definition.to === "published" ? (vacancy.publishedAt ?? nowIso) : null;
-    await deps.rec.updateVacancyStatus(
+    const updatedVacancy = await deps.rec.updateVacancyStatus(
       id,
       definition.to,
       publishedAt,
       auth.actor.email,
       nowIso,
+      { expectedStatus: vacancy.status },
     );
+    if (!updatedVacancy) {
+      return json(409, { ok: false, error: "conflict" });
+    }
     await deps.rec.insertVacancyEvent({
       id: crypto.randomUUID(),
       vacancyId: id,
@@ -1151,7 +1155,12 @@ async function handleApplications(request, deps, url, segments) {
     const note = cleanString(read.body.note).slice(0, 1000);
     const internalNote = cleanString(read.body.internalNote).slice(0, 2000);
     const nowIso = new Date(deps.now).toISOString();
-    await deps.rec.updateApplicationStatus(id, target, nowIso);
+    const transitioned = await deps.rec.updateApplicationStatus(id, target, nowIso, {
+      expectedStatus: application.status,
+    });
+    if (!transitioned) {
+      return json(409, { ok: false, error: "conflict" });
+    }
     await deps.rec.insertApplicationEvent({
       id: crypto.randomUUID(),
       applicationId: id,
@@ -1806,7 +1815,18 @@ async function handleRuns(request, deps, segments) {
       throw error;
     }
     if (run.status === "submitted") {
-      await deps.rec.updateRun(runId, { status: "reviewing" }, nowIso, { expectedStatus: "submitted" });
+      const transitioned = await deps.rec.updateRun(
+        runId,
+        { status: "reviewing" },
+        nowIso,
+        { expectedStatus: "submitted" },
+      );
+      if (transitioned === false) {
+        const latest = await deps.rec.findRunById(runId);
+        if (!latest || latest.status !== "reviewing") {
+          return json(409, { ok: false, error: "run_status_conflict" });
+        }
+      }
     }
     await audit(deps, auth.actor, "scorecard_submitted", "run", runId, {
       scorecardId,
@@ -1954,6 +1974,11 @@ async function handleGatesUpdate(request, deps, gateId) {
   if (!UUID_PATTERN.test(gateId)) return json(400, { ok: false, error: "invalid" });
   const gate = await deps.rec.findGateById(gateId);
   if (!gate) return json(404, { ok: false, error: "not_found" });
+  const parentRun = await deps.rec.findRunById(gate.runId);
+  if (!parentRun) return json(404, { ok: false, error: "not_found" });
+  if (parentRun.status === "cancelled") {
+    return json(409, { ok: false, error: "run_cancelled" });
+  }
   // Assignment is required for every reviewer, including the owner.
   const assignment = await deps.rec.findAssignment(gate.runId, auth.actor.email);
   if (!assignment) {
@@ -2150,7 +2175,13 @@ async function handleOffers(request, deps, offerId, action) {
     if (!updated) {
       return json(409, { ok: false, error: "conflict" });
     }
-    await deps.rec.updateApplicationStatus(application.id, "offer", nowIso);
+    const appIssued = await deps.rec.updateApplicationStatus(application.id, "offer", nowIso, {
+      expectedStatus: application.status,
+    });
+    if (!appIssued) {
+      await deps.rec.updateOffer(offerId, { status: "draft", issuedBy: null, issuedAt: null }, nowIso, { expectedStatus: "issued" });
+      return json(409, { ok: false, error: "conflict" });
+    }
     await deps.rec.insertApplicationEvent({
       id: crypto.randomUUID(),
       applicationId: application.id,
@@ -2193,7 +2224,13 @@ async function handleOffers(request, deps, offerId, action) {
     if (!updated) {
       return json(409, { ok: false, error: "conflict" });
     }
-    await deps.rec.updateApplicationStatus(application.id, applicationStatus, nowIso);
+    const appResponded = await deps.rec.updateApplicationStatus(application.id, applicationStatus, nowIso, {
+      expectedStatus: "offer",
+    });
+    if (!appResponded) {
+      await deps.rec.updateOffer(offerId, { status: "issued", respondedAt: null }, nowIso, { expectedStatus: offerStatus });
+      return json(409, { ok: false, error: "conflict" });
+    }
     await deps.rec.insertApplicationEvent({
       id: crypto.randomUUID(),
       applicationId: application.id,
@@ -2281,7 +2318,11 @@ async function handlePrivacy(request, deps, segments) {
         completedAt: status === "completed" || status === "refused" ? nowIso : null,
       },
       nowIso,
+      { expectedStatus: existing.status },
     );
+    if (!updated) {
+      return json(409, { ok: false, error: "conflict" });
+    }
     await audit(deps, auth.actor, "privacy_request_updated", "privacy", id, { status });
     return json(200, { ok: true, request: updated });
   }
@@ -2442,28 +2483,39 @@ async function handleReviewerExchange(request, deps) {
   );
   // Single use is claimed atomically; a concurrent exchange loses the race.
   if (claimed === false) return failed();
+  const activeStaff = await deps.rec.findStaffById(record.staffId);
+  if (!activeStaff || activeStaff.status !== "active" || activeStaff.role !== staff.role) {
+    return failed();
+  }
   const sessionToken = randomToken();
   const sessionHash = await sha256Hex(sessionToken);
   const ttl = STAFF_SESSION_TTL_MS;
   await deps.store.createAdminSession(
     sessionHash,
-    staff.email,
+    activeStaff.email,
     new Date(now).toISOString(),
     now + ttl,
-    staff.role,
+    activeStaff.role,
   );
+  const postStaff = await deps.rec.findStaffById(record.staffId);
+  if (!postStaff || postStaff.status !== "active" || postStaff.role !== activeStaff.role) {
+    if (typeof deps.store.deleteAdminSession === "function") {
+      await deps.store.deleteAdminSession(sessionHash);
+    }
+    return failed();
+  }
   await audit(
     deps,
-    { email: staff.email, role: staff.role },
+    { email: activeStaff.email, role: activeStaff.role },
     "reviewer_signed_in",
     "staff",
-    staff.email,
+    activeStaff.email,
     null,
   );
   await releaseRateSlot(deps.store, bucket, reservation);
   return json(
     200,
-    { ok: true, email: staff.email, role: staff.role },
+    { ok: true, email: activeStaff.email, role: activeStaff.role },
     { "set-cookie": sessionCookie(sessionToken, Math.floor(ttl / 1000)) },
   );
 }

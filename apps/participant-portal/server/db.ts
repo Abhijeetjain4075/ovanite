@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql, { type Pool, type PoolOptions } from "mysql2";
 import { InsertUser, users } from "../drizzle/schema";
@@ -217,4 +217,18 @@ export async function getUserByOpenId(openId: string) {
 
   if (result.length === 0 || result[0].openId !== openId) return undefined;
   return result[0];
+}
+
+export async function incrementUserSessionVersion(userId: number): Promise<boolean> {
+  if (!Number.isSafeInteger(userId) || userId <= 0) return false;
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Cannot increment sessionVersion: database not available");
+    return false;
+  }
+  await db
+    .update(users)
+    .set({ sessionVersion: sql`${users.sessionVersion} + 1` })
+    .where(eq(users.id, userId));
+  return true;
 }

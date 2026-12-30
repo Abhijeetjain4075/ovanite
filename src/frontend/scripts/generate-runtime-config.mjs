@@ -101,7 +101,9 @@ export function buildRuntimeConfig(env = process.env) {
   const isProductionVercel = env.VERCEL_ENV === "production";
   const publicFormsExplicitlyDisabled =
     typeof env.OVANITE_PUBLIC_FORMS_ENABLED === "string" &&
-    env.OVANITE_PUBLIC_FORMS_ENABLED.trim().toLowerCase() === "false";
+    ["false", "0", "no", "off"].includes(
+      env.OVANITE_PUBLIC_FORMS_ENABLED.trim().toLowerCase(),
+    );
 
   const intakeOriginRaw = clean(env.OVANITE_INTAKE_API_ORIGIN);
   const intakeApiOrigin = publicFormsExplicitlyDisabled
