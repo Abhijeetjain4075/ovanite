@@ -975,7 +975,10 @@ export function createRecruitmentStore(db) {
                  status, ratings, evidence, notes, total, scoring_version,
                  submitted_at, created_at)
                SELECT ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM rec_assessment_run WHERE id = ?)`,
+               WHERE EXISTS (
+                 SELECT 1 FROM rec_assessment_run
+                  WHERE id = ? AND status IN ('submitted', 'reviewing')
+               )`,
             )
             .bind(
               record.id,
@@ -1000,7 +1003,10 @@ export function createRecruitmentStore(db) {
                  status, ratings, evidence, notes, total, scoring_version,
                  submitted_at, created_at)
                SELECT ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM rec_assessment_run WHERE id = ?)`,
+               WHERE EXISTS (
+                 SELECT 1 FROM rec_assessment_run
+                  WHERE id = ? AND status IN ('submitted', 'reviewing')
+               )`,
             )
             .bind(
               record.id,
@@ -1019,15 +1025,24 @@ export function createRecruitmentStore(db) {
               record.runId,
             );
       if (record.supersedesId) {
-        await db.batch([
+        const results = await db.batch([
           db
-            .prepare("UPDATE rec_scorecard SET status = 'amended' WHERE id = ? AND status = 'submitted'")
-            .bind(record.supersedesId),
+            .prepare(
+              `UPDATE rec_scorecard
+                  SET status = 'amended'
+                WHERE id = ? AND status = 'submitted'
+                  AND EXISTS (
+                    SELECT 1 FROM rec_assessment_run
+                     WHERE id = ? AND status IN ('submitted', 'reviewing')
+                  )`,
+            )
+            .bind(record.supersedesId, record.runId),
           insertStmt,
         ]);
-      } else {
-        await insertStmt.run();
+        return Number(results?.[1]?.meta?.changes ?? 0) > 0;
       }
+      const result = await insertStmt.run();
+      return Number(result?.meta?.changes ?? 0) > 0;
     },
     async listScorecards(runId, { activeOnly = true } = {}) {
       const rows = await all(

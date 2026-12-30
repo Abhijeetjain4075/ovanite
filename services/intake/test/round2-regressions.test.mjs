@@ -242,4 +242,88 @@ describe("Round-2 intake security regressions", () => {
     assert.equal(res.status, 409);
     assert.equal((await res.json()).error, "conflict");
   });
+
+  it("returns 409 run_status_conflict when insertScorecard returns false or updateRun returns null", async () => {
+    const runId = "60000000-0000-4000-8000-000000000001";
+    const rubricId = "70000000-0000-4000-8000-000000000001";
+    const sessionToken = "s".repeat(32);
+    const store = {
+      async findAdminSession() {
+        return { email: "owner@example.test", role: "owner", expiresAt: Date.now() + 60_000 };
+      },
+    };
+    const baseRec = {
+      async findAssignment() { return { assignmentRole: "reviewer" }; },
+      async findRubricById() {
+        return {
+          id: rubricId,
+          criteria: [{ key: "clarity", label: "Clarity", weight: 100 }],
+        };
+      },
+      async listScorecards() { return []; },
+      async appendAudit() {},
+    };
+    const makeReq = () =>
+      new Request(`https://intake.example.test/api/admin/careers/runs/${runId}/scorecards`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://intake.example.test",
+          "x-ovanite-admin": "1",
+          cookie: `__Host-ovanite_admin=${sessionToken}`,
+        },
+        body: JSON.stringify({
+          ratings: { clarity: 4 },
+          evidence: { clarity: "Clear design and tests." },
+        }),
+      });
+
+    // Case 1: run cancelled before insertScorecard executes (SQL guard returns false).
+    const req1 = makeReq();
+    const res1 = await handleRecruitmentAdmin(
+      req1,
+      {
+        store,
+        rec: {
+          ...baseRec,
+          async findRunById() { return { id: runId, rubricVersionId: rubricId, status: "submitted" }; },
+          async insertScorecard() { return false; },
+          async updateRun() { throw new Error("must not call updateRun when insertScorecard returns false"); },
+        },
+        adminAuth: { ownerEmail: "owner@example.test" },
+        now: Date.now(),
+      },
+      new URL(req1.url),
+    );
+    assert.equal(res1.status, 409);
+    assert.equal((await res1.json()).error, "run_status_conflict");
+
+    // Case 2: updateRun returns null (D1 contract on 0 changed rows) and run is now cancelled.
+    let runReads = 0;
+    const req2 = makeReq();
+    const res2 = await handleRecruitmentAdmin(
+      req2,
+      {
+        store,
+        rec: {
+          ...baseRec,
+          async findRunById() {
+            runReads += 1;
+            return {
+              id: runId,
+              rubricVersionId: rubricId,
+              status: runReads === 1 ? "submitted" : "cancelled",
+            };
+          },
+          async insertScorecard() { return true; },
+          async updateRun() { return null; },
+        },
+        adminAuth: { ownerEmail: "owner@example.test" },
+        now: Date.now(),
+      },
+      new URL(req2.url),
+    );
+    assert.equal(res2.status, 409);
+    assert.equal((await res2.json()).error, "run_status_conflict");
+  });
 });

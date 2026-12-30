@@ -1792,8 +1792,9 @@ async function handleRuns(request, deps, segments) {
     const notes = cleanString(read.body.notes).slice(0, 4000);
     const nowIso = new Date(deps.now).toISOString();
     const scorecardId = crypto.randomUUID();
+    let inserted;
     try {
-      await deps.rec.insertScorecard({
+      inserted = await deps.rec.insertScorecard({
         id: scorecardId,
         runId,
         rubricVersionId: run.rubricVersionId,
@@ -1814,6 +1815,9 @@ async function handleRuns(request, deps, segments) {
       }
       throw error;
     }
+    if (inserted === false) {
+      return json(409, { ok: false, error: "run_status_conflict" });
+    }
     if (run.status === "submitted") {
       const transitioned = await deps.rec.updateRun(
         runId,
@@ -1821,7 +1825,7 @@ async function handleRuns(request, deps, segments) {
         nowIso,
         { expectedStatus: "submitted" },
       );
-      if (transitioned === false) {
+      if (!transitioned) {
         const latest = await deps.rec.findRunById(runId);
         if (!latest || latest.status !== "reviewing") {
           return json(409, { ok: false, error: "run_status_conflict" });
