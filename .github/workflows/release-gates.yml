@@ -70,7 +70,7 @@ jobs:
       - name: Enable Corepack and activate the pinned pnpm version
         run: |
           corepack enable
-          corepack prepare pnpm@10.18.0 --activate
+          corepack prepare pnpm@10.34.10 --activate
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile

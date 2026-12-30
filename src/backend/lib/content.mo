@@ -129,9 +129,13 @@ module {
     let lower = host.toLower();
     if (
       lower == "localhost" or
+      lower == "localhost.localdomain" or
+      lower == "home.arpa" or
       lower.endsWith(#text ".localhost") or
+      lower.endsWith(#text ".localhost.localdomain") or
       lower.endsWith(#text ".local") or
-      lower.endsWith(#text ".internal")
+      lower.endsWith(#text ".internal") or
+      lower.endsWith(#text ".home.arpa")
     ) {
       return false;
     };

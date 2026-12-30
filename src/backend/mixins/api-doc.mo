@@ -10,11 +10,11 @@ mixin () {
     "\n" #
     "## Security model\n" #
     "\n" #
-    "The `admins` map is the sole authority for Ovanite's content, submission, and team-management methods. The generic access-control mixin is retained for the Internet Identity challenge flow, but the standalone migration reserves its generic admin slot and demotes legacy generic admins to ordinary users. Calling `_initialize_access_control()` therefore cannot make a first visitor an administrator. The generic role API is not the Ovanite admin roster. Each protected canister method checks its caller on the backend; hiding a UI control is not authorization.\n" #
+    "The `admins` map is the sole authority for Ovanite's content, submission, and team-management methods. `HardenedAuthorization` replaces the template access-control mixin: `_internet_identity_sign_in_start()` traps, `_internet_identity_sign_in_finish()` returns `#err(#FrontendOriginsNotConfigured)`, `_initialize_access_control()` is a deliberate no-op, `assignCallerUserRole()` traps, `getCallerUserRole()` returns `#guest` for anonymous callers and `#user` otherwise, and `isCallerAdmin()` always returns `false`. The generic role API is never the Ovanite admin roster. Each protected canister method checks its caller on the backend; hiding a UI control is not authorization.\n" #
     "\n" #
     "### Owner bootstrap\n" #
     "\n" #
-    "Owner bootstrap is fail-closed. In the current source, `ownerPrincipalText` is `null`, so `claimOwner(email)` is deliberately unavailable and `isOwnerClaimed()` returns `true`. Before bootstrap can be enabled, the source must be configured with the exact verified principal derived from Ovanite's final Internet Identity origin. A claim additionally requires a non-anonymous caller, an empty admin map, and the configured owner email as a secondary consistency check. Email alone, a Caffeine project UUID, or a principal from a different origin is never sufficient to grant ownership.\n" #
+    "Owner bootstrap is fail-closed. In the current source, `ownerPrincipalText` is `null`, so `claimOwner(email)` is deliberately unavailable and `isOwnerClaimed()` returns `true`. Before bootstrap can be enabled, the source must be configured with the exact verified principal derived from Ovanite's final Internet Identity origin. A claim additionally requires a non-anonymous caller, no active configured owner (`not AdminLib.hasActiveOwner(admins)`), and the configured owner email as a secondary consistency check; claiming after an owner rotation clears any stale unconfigured owner entries. Email alone, a Caffeine project UUID, or a principal from a different origin is never sufficient to grant ownership.\n" #
     "\n" #
     "### Ovanite admin roles\n" #
     "\n" #
@@ -80,7 +80,7 @@ mixin () {
     "\n" #
     "## Independent-storage limitation\n" #
     "\n" #
-    "The exported backend retains the Caffeine object-storage adapter for legacy blob compatibility. Its gateway compatibility and upload/read/delete behavior have not been proven for an independently deployed canister. Do not enable blob uploads or configure a guessed storage gateway. The optional HTTPS `imageUrl` path is separate from the legacy `imageKey` blob reference.\n" #
+    "The exported backend replaces the template object-storage mixin with `DisabledStorage`, which fails closed on all upload, refill, gateway-update, liveness, listing, deletion, and certificate calls while preserving the `imageKey` field and Candid signatures for legacy compatibility. Do not enable blob uploads or configure a guessed storage gateway. The optional HTTPS `imageUrl` path is separate from the legacy `imageKey` blob reference.\n" #
     "\n" #
     "## Production status\n" #
     "\n" #

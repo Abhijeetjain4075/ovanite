@@ -1,10 +1,10 @@
 {
   "name": "@caffeine/template-app",
   "type": "module",
-  "packageManager": "pnpm@10.18.0",
+  "packageManager": "pnpm@10.34.10",
   "engines": {
     "node": ">=22.0.0 <26",
-    "pnpm": ">=10.18.0"
+    "pnpm": ">=10.34.10"
   },
   "scripts": {
     "build": "pnpm -r --if-present run build",
@@ -27,6 +27,6 @@
   "devDependencies": {
     "@dfinity/pic": "^0.23.0",
     "@icp-sdk/core": "^5.4.0",
-    "sharp": "^0.34.4"
+    "sharp": "^0.35.6"
   }
 }
